@@ -259,7 +259,7 @@ Alertmanager가 보낸 원인 알람을 판정해 Kafka `gpu.fault`로 낸다. �
   | kubectl --kubeconfig <모니터링 클러스터 admin.conf> -n monitoring apply -f -
   ```
 - **알람이 들어오는 길**: Alertmanager 라우트 `pipeline=failover` + `signal=~"xid|pod_exit|node_lost|site|job_failed|straggler"` → 웹훅 `http://classifier.monitoring.svc:8080/alerts`. 분류기 `ENABLED_SIGNALS`(Gitops)에 없는 신호는 받아서 버린다
-- **받는 신호**: Gitops overlay의 `ENABLED_SIGNALS=xid,pod_exit,node_lost`(11/24 19:07부터, Gitops #101). 라우트와 이 값이 둘 다 있어야 그 신호로 사건이 나간다. 복구 컨트롤러가 실행 모드라 `node_lost`는 GPU 노드가 1분 넘게 NotReady이거나 사라지면 그 노드 작업을 실제로 옮긴다. 사이트를 켤 때는 `xid,pod_exit,node_lost,site`
+- **받는 신호**: Gitops overlay의 `ENABLED_SIGNALS=xid,pod_exit,node_lost`(11/24 19:07부터, Gitops #101). 라우트와 이 값이 둘 다 있어야 그 신호로 사건이 나간다. 복구 컨트롤러가 실행 모드라 `node_lost`는 GPU 노드가 15초 넘게 NotReady이거나 사라지면 그 노드 작업을 실제로 다시 시작한다(11/27부터 15초 · 노드 고정 없는 재시작). 사이트를 켤 때는 `xid,pod_exit,node_lost,site`
 - **스트래글러**(11/26, GPU-296, **11/26 켬**): `FailoverStraggler`가 오면 분류기가 「남은 스텝 × (지금 step 시간 − 느려지기 직전 step 시간)」으로 손해를 계산해, 10분 이상 이어졌고 손해가 이전 비용(900초)의 2배 이상이면 `evacuate_preemptive`, 아니면 `hold`로 낸다(작업 · 세대 · 노드마다 1건, 근거는 사건의 `straggler_evidence`). Alertmanager 라우트의 `signal` 목록과 Gitops `ENABLED_SIGNALS`에 `straggler`가 둘 다 있어야 사건이 나간다(끄려면 둘 중 하나에서 뺀다). 복구 컨트롤러의 `straggler_auto_migration_enabled`가 꺼져 있는 동안은 어떤 사건이 가도 HOLD(#alerts-gpu `RecoveryHold`)다. 사건에 증거가 없으면 대장 Pod 로그의 `straggler.gain_unknown`을 본다
 - **작업 실패 사건의 죽은 노드**(11/26, GPU-288): `job_failed` 알람이 오면 분류기가 Loki(`LOKI_URL`)에 한 번 물어 그 작업 · 세대 trainer 로그에서 가장 먼저 찍힌 `failed (exitcode` 줄을 찾고, 그 줄의 노드를 사건 `node`에 넣는다. 못 찾거나 Loki가 3초 안에 답하지 않으면 노드 없이 낸다(사건은 그대로 나간다). 사건에 노드가 비어 있으면 대장 Pod 로그의 `enrich.failed`(`what=failed_pod`)와 Grafana Explore에서 `{k8s_namespace_name="training", k8s_container_name="trainer", k8s_pod_name=~"job-<작업>-g<세대 4자리>-.+"} |= "failed (exitcode"`를 본다. 알람은 여전히 Alertmanager 웹훅으로만 들어온다
 - **확인**: `kubectl -n monitoring get deploy classifier`(2/2) · `kubectl -n monitoring get lease classifier`(`HOLDER` = 지금 대장) · `kubectl -n monitoring logs <대장 Pod>` · 아래 지표
@@ -339,7 +339,7 @@ curl -sG "http://$V:9009/prometheus/api/v1/query" --data-urlencode 'query=kueue_
 
 - 객체마다 한 줄 `kube_customresource_multikueuecluster_info{name="eks-a"}`. 라벨이 있을 때만 `fenced="true"`가 붙는다. `fenced`를 info 안에 두면 라벨 없는 객체는 줄 자체가 안 나와 「안 붙음」과 「수집 안 됨」을 못 가린다(kind에서 확인)
 - KSM 권한에 `multikueueclusters` · `customresourcedefinitions` 읽기를 overlay에서 더했다. `--resources` 목록이 있어도 사용자 정의 리소스는 켜진다
-- **fence를 빼먹고 EKS를 내리면 사이트 알람이 울린다.** 펜싱 라벨은 사람이 지울 때까지 남는다(ON 때 `eks_gate.py on-check --unfence`)
+- **fence를 빼먹고 EKS를 내리면 사이트 알람이 울리고, 11/25부터는 분류기로 가서 그 EKS에 작업이 있으면 사이트 장애 사건(`fence_evacuate`)이 나간다.** 끌 때는 꼭 `eks_gate.py fence`로 붙인다: 이 명령이 `devoops/fenced-by=eks-off` 표시를 같이 붙여야 EKS를 다시 만들었을 때 디스패처가 펜싱을 스스로 푼다(디스패처 2.6.0, GPU-277). `kubectl label`로 손으로 붙인 펜싱은 표시가 없어 안 풀린다(11/26에 손으로 풀었다 → `eks_gate.py on-check --unfence`)
 
 확인:
 ```bash
@@ -424,7 +424,7 @@ pfSense의 IPsec 인바운드(EKS 172.28.0.0/16 → `172.30.0.35` 9009 · 3100 �
 cd classifier && MIMIR_URL=http://172.30.0.35:9009 .venv/bin/uvicorn classifier.app:create_app --factory --port 18080
 ```
 
-내릴 때: `FailoverSiteDown`이 클러스터마다 약 8분 뜬다(11/19 17:48 ~ 17:56). 받는 곳 없는 수신자로 가서 Slack · 분류기에는 오지 않는다. `MonitoringTargetDown`은 뜨지 않는다(대상이 사라질 뿐 `up == 0`이 생기지 않는다). 일부러 내린 것과 장애를 구분하는 방법은 아직 없다.
+내릴 때: 먼저 `eks_gate.py fence`(K8s `scheduling/ops/README.md` OFF 절차)로 펜싱한다. 펜싱된 EKS는 `FailoverSiteDown`에서 빠진다 = 이것이 일부러 내린 것과 장애를 구분하는 방법이다(11/24, 위 「MultiKueueCluster 펜싱 라벨」). 펜싱 없이 내리면 `FailoverSiteDown`이 뜨고(11/19에는 약 8분) 그 EKS에 작업이 있으면 분류기가 사이트 장애 사건을 낸다. `MonitoringTargetDown`은 뜨지 않는다(대상이 사라질 뿐 `up == 0`이 생기지 않는다).
 
 **11/19 첫 테스트 결과**: 1 ~ 10번 확인, 11번은 장애 주입 날. 값과 타임라인은 `docs/measurements/2026-11-19-eks-first-test.md`.
 
@@ -587,12 +587,13 @@ ID=$(aws ec2 describe-instances --profile devoops --region us-east-2 \
 date '+%T'; aws ec2 terminate-instances --instance-ids $ID --profile devoops --region us-east-2
 ```
 
-기대: 약 1분 뒤 `FailoverGpuNodeLost`(NotReady 15초 또는 Node 삭제) → `gpu.fault`는 `infra` · `isolate_migrate` **1건** → 새 세대. 그 작업의 Pod 종료 · 작업 실패 신호는 따로 나가지 않고 그 사건의 `correlated`에 들어간다(GPU-220, `docs/classifier.md` 4절).
+기대: 약 1분 뒤 `FailoverGpuNodeLost`(NotReady 15초 또는 Node 삭제) → `gpu.fault`는 `infra` · `isolate_migrate` **1건** → 컨트롤러가 `RETRY_GROUP`(사유 `native_node_restart_unpinned`) → RelocationRequest `restartInPlace`에 `spec.nodes` 없음 → 새 세대(11/27 GPU-304 · 306: 노드 소실은 격리 · `moveToSpare`가 아니라 노드 고정 없는 재시작, `docs/fault-event.md` 3.1). 그 작업의 Pod 종료 · 작업 실패 신호는 따로 나가지 않고 그 사건의 `correlated`에 들어간다(GPU-220, `docs/classifier.md` 4절).
 11/26 시험(고치기 전)에서는 작업 실패 신호가 먼저 `restart_in_place`로 나가 죽은 노드에 다시 제출됐다. 볼 것:
 
 - `gpu.fault`가 1건인지, `correlated`가 채워졌는지, 마지막 Ready 샘플에서 발행까지 몇 초인지(고치기 전 약 100초)
 - 분류기 로그 `exit.waiting_node_lost`(종료 신호가 노드 사건을 기다림)가 찍혔는지, `enrich.failed` `nodes_not_ready`(조회 시간 초과)가 없는지
-- 옮겨 간 곳(같은 클러스터 예비 노드인지 다른 클러스터인지)
+- 컨트롤러 결정이 `RETRY_GROUP`인지(`QUARANTINE_AND_RETRY`가 아니어야 한다), RelocationRequest에 `spec.nodes`가 없는지(`kubectl -n training get relocationrequests.scheduling.devoops.site <RR> -o yaml`)
+- 새 세대가 뜬 곳: 원래 클러스터의 예비 노드가 먼저여야 한다(예비가 모자라면 학습 노드, 자리가 없으면 다른 클러스터). 죽은 노드 이름에 다시 제출되지 않았는지
 
 ### ⑤ 클러스터 전체 (아직 실행 전 — 절차 초안, 11/25. 김성모 R6와 같이)
 
@@ -706,7 +707,23 @@ kubectl -n monitoring delete pod xid-test       # 끝나면 지운다
 1. `deploy/monitoring-cluster/values/alertmanager.yaml` 분류기 라우트의 `signal` 목록에 `spot` 추가 → main 머지 → Alertmanager `/api/v2/status`의 설정에서 라우트 확인
 2. Gitops `monitoring/onprem/classifier/kustomization.yaml`의 `ENABLED_SIGNALS`에 `spot` 추가
 
-주입(콘솔 메뉴 이름은 미확인 — 실행 때 맞춘다): AWS FIS 액션 `aws:ec2:send-spot-instance-interruptions`(ADR-33)를 학습 Pod가 도는 GPU 노드의 인스턴스에, 예고 시간 2분으로. 시작한 시각을 적는다(T0). FIS는 주입 즉시 rebalance 권고도 보낸다.
+주입: AWS FIS 액션 `aws:ec2:send-spot-instance-interruptions`(ADR-33)를 학습 Pod가 도는 GPU 노드의 인스턴스에, 예고 시간 2분으로. 시작한 시각을 적는다(T0). FIS는 주입 즉시 rebalance 권고도 보낸다.
+
+**FIS 실행 역할이 아직 없다**(11/29 IaC 레포에 FIS 관련 리소스 없음). 실험은 사람 권한이 아니라 FIS가 맡는 역할로 돈다 → 주입 전에 IaC(Terraform)로 만든다(손으로 만들지 않는다, 인프라 담당 박기현과): 신뢰 대상 `fis.amazonaws.com`, 권한 `ec2:SendSpotInstanceInterruptions` · `ec2:DescribeInstances`. 아래 명령은 **실행 전이라 미검증**이다.
+
+```bash
+NODE=<학습 Pod가 있는 GPU 노드 이름>
+ID=$(aws ec2 describe-instances --profile devoops --region us-east-2 \
+  --filters "Name=private-dns-name,Values=$NODE" --query 'Reservations[].Instances[].InstanceId' --output text); echo $ID
+cat > /tmp/spot-fis.json <<JSON
+{"description":"GPU-219 spot notice","roleArn":"<FIS 실행 역할 ARN>","stopConditions":[{"source":"none"}],
+ "targets":{"spot":{"resourceType":"aws:ec2:spot-instance","resourceArns":["arn:aws:ec2:us-east-2:947027666399:instance/$ID"],"selectionMode":"ALL"}},
+ "actions":{"interrupt":{"actionId":"aws:ec2:send-spot-instance-interruptions","parameters":{"durationBeforeInterruption":"PT2M"},"targets":{"SpotInstances":"spot"}}}}
+JSON
+TPL=$(aws fis create-experiment-template --cli-input-json file:///tmp/spot-fis.json --profile devoops --region us-east-2 --query experimentTemplate.id --output text)
+date '+%T'; aws fis start-experiment --experiment-template-id $TPL --profile devoops --region us-east-2
+aws fis delete-experiment-template --id $TPL --profile devoops --region us-east-2   # 끝난 뒤
+```
 
 볼 것
 
@@ -719,7 +736,7 @@ kubectl -n monitoring delete pod xid-test       # 끝나면 지운다
 | 5 | 중복 | `gpu.fault` · 분류기 로그(`kubectl logs`) | 같은 작업에 사건이 더 안 나간다: 노드가 종료된 뒤의 `FailoverGpuNodeLost`, EKS가 노드를 비우며 죽은 Pod의 `FailoverPodExit` · `FailoverJobFailed` |
 | 6 | 순서 | 학습 Pod 종료 시각 vs 알람 시작 시각 | EKS가 rebalance 권고만으로 노드를 먼저 비우는지. 먼저 비우면 예고 알람보다 Pod 종료가 앞선다 → 적어 둔다 |
 
-주입 직후 `data.injections`에 `kind='spot'`으로 넣는다.
+주입 직후 주입 시각을 `kind` `spot`으로 기록한다(아래 「시각 기록표」).
 
 ### HOLD가 나면
 
@@ -729,6 +746,14 @@ kubectl -n monitoring delete pod xid-test       # 끝나면 지운다
 
 주입마다 한 줄. 시각은 KST, 원 시각을 남기고 차이는 나중에 계산한다(정의가 바뀌어도 다시 계산할 수 있게).
 주입 시각을 기계가 남기는 곳은 없다(Kafka `fault.injection` 토픽은 11/20 삭제, ADR-33 사람이 CLI로 주입). T0은 주입 명령 바로 앞에 `date '+%H:%M:%S'`를 같이 쳐서 그 출력을 적는다.
+**주입 직후 T0을 `data.injections`에도 넣는다**(GPU-239). 넣어야 「장애 복구」 대시보드의 장애 목록(`data.v_incidents`)이 그 시각을 장애 시작으로 쓴다. 안 넣으면 분류기 첫 신호 시각이 장애 시작이 돼(`start_source` `signal`) 감지 시간을 잴 수 없다. 방법은 Data `collector/README.md`의 두 가지(결과는 같다), 팀 공용 시험 기록(Confluence 38994004)에도 한 줄 남긴다.
+
+```bash
+# DB에 붙을 수 있는 곳에서 (팀 시험 기록의 방법). 시간대가 없으면 KST
+python -m collector.injection add --at "2026-11-20 14:03:21" --node <노드> --kind trainer_kill --job <job_id> --note "rank 1 kill -9"
+# 맥에서는 DB에 바로 못 붙는다(pg_hba) → DB VM에서 SQL로
+ssh <DB VM> "sudo -u postgres psql -d gpuf_data -c \"SET ROLE data_app; INSERT INTO data.injections (injected_at, node, job_id, kind, note) VALUES ('2026-11-20 14:03:21+09', '<노드>', '<job_id>', 'trainer_kill', 'rank 1 kill -9')\""
+```
 
 | 주입 | 작업 · 세대 · 노드 | T0 주입 | 주입 해제 | T1 원본 신호(`dedup_key` epoch) | T2 알람 발화(Alertmanager) | T3 발행(Loki `event.published`) | T4 `recovery.decided` | T5 `job.resumed`(Pod 준비) | T6 첫 진행 step(`v_incidents` `resumed_at`) | 결과 · 메모 |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -749,7 +774,7 @@ kubectl -n monitoring delete pod xid-test       # 끝나면 지운다
 - dcgm-exporter · 엔진 메모리 최대값: `max by (cluster, container) (max_over_time(container_memory_working_set_bytes{container=~"dcgm-exporter|nv-hostengine"}[6h]))` → 두 컨테이너 한도 조정의 근거(내장일 때 합계 약 435MiB, 사이드카로 나눈 뒤 11/23 실측 exporter 99MiB · 엔진 40MiB)
 - 주입한 dcgm-exporter Pod를 지웠는지(③)
 - `POWER_VIOLATION` 원인: 학습 중 노드와 유휴(spare) 노드의 `rate(DCGM_FI_DEV_POWER_VIOLATION[10m])` 비교(11/19 측정 노트 3절) → 11/23 확인: 유휴에도 초당 약 0.8초씩 오른다. T4에서는 전력 제한 신호로 못 쓴다
-- 내릴 때 `FailoverSiteDown`이 약 8분 뜨는 것은 정상(위)
+- **내리기 전에 `eks_gate.py fence`**(K8s `scheduling/ops/README.md` OFF 절차: 예비 Pod 0 → `fence` → `off-check`). 펜싱 없이 내리면 `FailoverSiteDown`이 분류기로 가서, 남은 작업이 있으면 사이트 장애 사건이 나간다. 손으로 라벨만 붙이면 다시 켤 때 펜싱이 자동으로 안 풀린다(위 「MultiKueueCluster 펜싱 라벨」)
 
 ## 다음
 
