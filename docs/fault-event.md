@@ -99,18 +99,18 @@
 
 **이벤트를 만들지 않는 종료**: 펜싱(사이드카가 세대 불일치 · 승인 거부로 `/ckpt/STOP`을 만들어 trainer가 스스로 멈춤) · 사용자 취소 · 정상 완료(exit 0)는 장애가 아니므로 `source=pod` 사건을 만들지 않는다. 펜싱 · 취소는 종료 코드가 아니라 Kafka `job.lifecycle`(`job.fenced` · `job.cancelled`)로 구분한다 (ADR-43). 예전에 펜싱을 뜻하던 종료 코드 75는 없어졌다(trainer GPU-244, 분류기 GPU-223).
 
-### 3.1 세 문서의 액션 이름 대응 (매핑표, 2026-11-05 한송이 · 김성모 확인 · 2026-11-09 ADR-19 반영 · 2026-11-11 컨트롤러 contracts.md 기준 갱신 · 2026-11-17 ADR-38 · ADR-39 반영)
+### 3.1 세 문서의 액션 이름 대응 (매핑표, 2026-11-05 한송이 · 김성모 확인 · 2026-11-09 ADR-19 반영 · 2026-11-11 컨트롤러 contracts.md 기준 갱신 · 2026-11-17 ADR-38 · ADR-39 반영 · 2026-11-29 노드 고정 · 노드 소실 · 거절 알림 반영)
 
 분류기(이 문서) · 복구 컨트롤러(한송이 "3. GPU·드라이버 장애복구" 4절) · 재배치 실행기(김성모 "평소 학습, 장애복구 시 스케줄링 방식" RelocationRequest)가 서로 다른 이름을 쓴다. 변환은 **컨트롤러가 한다**: Kafka에서 `suggested_action`을 읽어 자기 액션으로 결정하고, 실행이 필요하면 RelocationRequest를 만든다. 분류기는 이 표의 왼쪽 열만 낸다.
 
 | `suggested_action` (분류기) | 컨트롤러 액션 (한송이) | RelocationRequest `action` (김성모) | 비고 |
 |---|---|---|---|
-| `restart_in_place` | `RETRY_GROUP` | `restartInPlace` | 세대 +1 · 새 JobSet은 공통. **원래 클러스터를 먼저 본다**(같은 노드 보장 아님), Recovery 큐로 4·5·7단계를 밟는다. 원래 클러스터 빈 GPU가 잡 크기보다 적으면 디스패처가 기다리지 않고 다른 클러스터로 보낸다(ADR-38, action 이름은 그대로). 어디에도 자리가 없어 15분을 넘기면 `AdmitDelayed`로 표시하고 계속 지켜보며, JobSet이 사라졌을 때만 Failed (김성모 11/11) |
-| `isolate_migrate` | `QUARANTINE_AND_RETRY` | `moveToSpare` | 노드 cordon + `devoops/faulty` → 같은 클러스터 예비로. 예비가 없거나 고장 노드가 여럿이어도 이 action 그대로이고, 자리가 모자라면 디스패처가 다른 클러스터로 보낸다(ADR-38). GPU 노드 여러 대가 사라지면(`source: node`) 노드마다 1건이 나가고, 같은 작업의 둘째 건부터는 컨트롤러가 이미 복구 중이라 STALE로 닫는다(2026-11-24) |
+| `restart_in_place` | `RETRY_GROUP` | `restartInPlace` | 세대 +1 · 새 JobSet은 공통, Recovery 큐로 4·5·7단계를 밟는다. **Pod만 죽은 경우(`source: pod`)는 옛 세대가 돌던 노드에 고정**한다: 컨트롤러가 RelocationRequest `spec.nodes`로 옛 노드를 주고, 재제출본은 그 클러스터 · 그 노드에만 뜬다(GPU-280, K8s `scheduling/README.md`). `spec.nodes`가 없는 요청(노드 소실 — 아래 `isolate_migrate` 행)은 고정하지 않고 **원래 클러스터를 먼저 보며 예비 노드를 먼저 쓴다**. 이때 원래 클러스터 빈 GPU가 잡 크기보다 적으면 디스패처가 기다리지 않고 다른 클러스터로 보낸다(ADR-38, action 이름은 그대로). 어디에도 자리가 없어 15분을 넘기면 `AdmitDelayed`로 표시하고 계속 지켜보며, JobSet이 사라졌을 때만 Failed (김성모 11/11) |
+| `isolate_migrate` | `QUARANTINE_AND_RETRY` | `moveToSpare` | 노드 cordon + `devoops/faulty` → 같은 클러스터 예비로. 예비가 없거나 고장 노드가 여럿이어도 이 action 그대로이고, 자리가 모자라면 디스패처가 다른 클러스터로 보낸다(ADR-38). GPU 노드 여러 대가 사라지면(`source: node`) 노드마다 1건이 나가고, 같은 작업의 둘째 건부터는 컨트롤러가 이미 복구 중이라 STALE로 닫는다(2026-11-24). **예외 — 노드 소실(`source: node`)**: 분류기는 그대로 `isolate_migrate`를 내지만 컨트롤러가 `RETRY_GROUP` → **노드 목록 없는 `restartInPlace`**로 바꾼다(2026-11-27 GPU-304 · GPU-306, K8s `recovery-controller/recovery/policy.py`). 노드가 이미 없어 격리할 것이 없으므로 격리하지 않고, 원래 클러스터 우선 · 예비 노드 우선으로 다시 시작한다. 사건에 `node`가 비어 있으면 HOLD(`node_identity_unresolved`). `QUARANTINE_AND_RETRY` → `moveToSpare`로 가는 것은 GPU · 드라이버 고장(`source: dcgm` · `dmesg` 등)과 스팟 회수 예고(`source: spot`)다 |
 | `reset_then_migrate` | `QUARANTINE_AND_RETRY` | `moveToSpare` | 컨트롤러 입장에선 `isolate_migrate`와 같다. GPU 리셋은 한송이 6절대로 **별도 운영 액션**(격리 뒤 수동 · 후속), 자동 리셋 안 함 |
 | `evacuate_preemptive` | `QUARANTINE_AND_RETRY` | `moveToSpare` | 스팟 2분 통보 · 스트래글러. 세대를 먼저 올리고 **마지막 승인본에서 재개**한다 (ADR-19 v5, 컨트롤러 contracts.md). 사전 저장 뒤 옮기는 `PLANNED_MIGRATE`는 **보류**(컨트롤러에서 현재 HOLD). 스팟 회수 예고의 이 순서(승인본 확정 → 세대 +1 → 옛 실행 종료 → 재개)는 ADR-36(11/13)으로 확정됐다. ADR-28은 폐기. **스트래글러는 조건부**(ADR-37, 11/16): 분류기는 느린 상태가 600초 이상 이어지고 「그대로 둘 때 손해 ≥ 2 × 이전 비용 C」일 때만 이 값을 내고, 아니면 `category: straggler` + `hold`로 낸다. C(실측 전 900초 가정)와 안전 계수 2는 **분류기**가 계산해 `straggler_evidence.estimated_gain_seconds`에 순절감으로 넣고, 컨트롤러는 양수인지만 본다. 예비 용량 · 작업당 1회 · 수집 정상 · 정책 활성화(기본 OFF)는 **컨트롤러**가 최종 확인한다 |
 | `fence_evacuate` | `FENCE_AND_EVACUATE` | `evacuateCluster` | 클러스터 펜싱(`devoops/fenced=true`) → 옛 실행 권한 차단. 펜싱 확인은 `devoops/old-execution-stopped=true` 어노테이션만이 아니라 **실제 차단 근거**(세대 +1 반영 · 하트비트 끊김)까지. `evacuateCluster`는 이 행 전용 |
-| `refuse` | `NEEDS_CONFIG_FIX` (결과 state `REJECTED`) | 없음 (복구 안 함) | 사용자에게 실패 알림. 분류기가 메모리 부족으로 직접 낸 `refuse`(2026-11-26, GPU-222)는 재시도 없이 바로 이 상태가 된다. 자동 복구 한도(3회) 초과 · init 종료 코드 5 · 6도 같은 `REJECTED`로 끝난다. Slack 알림은 HOLD만 있고 `REJECTED` 알림은 협의 중(11/11, 카운터 추가되면 MON-STD-25에 포함). 자동 재시작이 전부 꺼져 있어 JobSet이 Failed → Kueue Workload 종료 → 쿼터 자동 반납될 것으로 봄(김성모, 미검증). 멈춘 채 안 죽는 Job만 별도 처리 |
+| `refuse` | `NEEDS_CONFIG_FIX` (결과 state `REJECTED`) | 없음 (복구 안 함) | 사용자에게 실패 알림. 분류기가 메모리 부족으로 직접 낸 `refuse`(2026-11-26, GPU-222)는 재시도 없이 바로 이 상태가 된다. 자동 복구 한도(3회) 초과 · init 종료 코드 5 · 6도 같은 `REJECTED`로 끝난다. Slack은 Mimir 룰 `RecoveryRejected`(MON-STD-25, 2026-11-29 GPU-284, 컨트롤러 지표 `recovery_rejected_total{job_id, reason}`). 자동 재시작이 전부 꺼져 있어 JobSet이 Failed → Kueue Workload 종료 → 쿼터 자동 반납될 것으로 봄(김성모, 미검증). 멈춘 채 안 죽는 Job만 별도 처리 |
 | `hold` | `HOLD` | 없음 | 상태 저장 · 알림. Kafka `recovery.action` `type=recovery.held`, Slack은 Mimir 룰 `RecoveryHold`(MON-STD-25, ADR-27). HOLD는 그 사건의 최종 상태이고 자동 재개하지 않는다 |
 | `none` | `NONE` (결과 state `IGNORED`) | 없음 | 기록만. 컨트롤러는 Kafka에서 읽어도 처리하지 않는다 |
 
@@ -138,6 +138,7 @@ RelocationRequest `action`은 `restartInPlace` · `moveToSpare` · `evacuateClus
 |---|---|---|
 | 같은 클러스터에 예비 GPU가 없다 | `isolate_migrate` | 추천을 바꾸지 않는다. `moveToSpare` 그대로 요청하고, 원래 클러스터에 자리가 모자라면 디스패처가 다른 클러스터에 둔다. 어디에도 없으면 복구 큐에서 기다린다 (ADR-38, 3.1절) |
 | `confidence`가 낮다 (예: 0.5 미만) | `isolate_migrate` | `hold`로 낮춤 |
+| GPU 노드가 사라졌다(`source: node`) | `isolate_migrate` | `RETRY_GROUP`으로 바꿔 노드 고정 없는 `restartInPlace`를 요청한다(격리 없음). `node`가 비면 `hold` (3.1절, 2026-11-27) |
 | 이 Job이 이미 복구 중이다 | 무엇이든 | 무시 (중복 처리 방지) |
 | VPN 단절인지 AZ 장애인지 아직 모른다 | `fence_evacuate` | `hold` 후 VPN 터널을 우회하는 별도 경로(DynamoDB `heartbeat_at` · progress 갱신, EC2 상태 조회)를 보고 결정. 워커는 프라이빗 서브넷이라 공인망에서 직접 probe할 수 없다. 이 경로도 pfSense · 회선은 VPN과 공유하므로, 조회 자체가 실패하면 하트비트가 멈춘 것으로 보지 않고 `hold`를 유지한다 (MON-STD-18) |
 | 자동 복구를 3번(확정, 한송이 2026-11-26) 다 쓴 뒤 또 같은 에러 | `restart_in_place` | 4번째 요청은 `REJECTED`로 닫는다. 횟수는 컨트롤러만 센다(분류기는 반복이어도 `restart_in_place` 그대로 보낸다) |
