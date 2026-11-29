@@ -35,7 +35,7 @@ resources:
 configmapReload:
   enabled: false
 
-# 라우팅: Watchdog → healthchecks.io (데드맨), RecoveryHold → Slack(해결 알림 없음), 나머지 → Slack #alerts-gpu
+# 라우팅: Watchdog → healthchecks.io (데드맨), RecoveryHold · RecoveryRejected → Slack(해결 알림 없음), 나머지 → Slack #alerts-gpu
 # 분류기용 원인 알람(pipeline=failover)은 Slack으로 보내지 않는다. Xid · Pod 종료는 분류기 웹훅으로, 사이트는 아직 받는 곳 없는 수신자로
 config:
   global:
@@ -68,7 +68,8 @@ config:
         receiver: classifier-pending
       # HOLD는 "일어난 사건"이라 룰이 약 5분 발화하고 꺼진다. 꺼짐 = 해결이 아니므로 resolved를 보내지 않는 수신자로.
       # job·사유별로 따로 묶어 여러 HOLD가 한 메시지에 뭉치지 않게 한다 (MON-STD-25)
-      - matchers: ["alertname = RecoveryHold"]
+      # 거절(RecoveryRejected)도 같은 "일어난 사건"이라 같은 길로 보낸다
+      - matchers: ['alertname =~ "RecoveryHold|RecoveryRejected"']
         receiver: slack-event
         group_by: [alertname, cluster, job_id, reason]
   receivers:
@@ -90,7 +91,7 @@ config:
       slack_configs:
         - channel: "#alerts-gpu"
           send_resolved: false
-          title: '[HOLD] {{ .CommonLabels.alertname }}'
+          title: '[{{ if eq .CommonLabels.alertname "RecoveryRejected" }}REJECTED{{ else }}HOLD{{ end }}] {{ .CommonLabels.alertname }}'
           text: >-
             {{ range .Alerts }}• {{ .Annotations.summary }}
             {{ end }}
