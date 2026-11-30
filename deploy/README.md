@@ -829,6 +829,7 @@ kubectl -n monitoring delete pod net-block
 **11/30 결과**: 체인은 통신 경로에 있다(패킷 수가 늘었다). 둘 다 step이 바로 멈추고 **Pod는 한참 뒤에 죽는다.**
 버리기 = 10분 뒤 `Watchdog caught collective operation timeout`(PyTorch의 통신 대기 한도 600초) → 5분 뒤 `exitcode: -6` → 주입 15분 45초 뒤 `gpu.fault`. 그 전에 울리는 것은 `TrainingStalled`(약 12분)뿐이다.
 끊기 = 2초 뒤 `ncclRemoteError … Connection closed by remote peer` → 5분 뒤 `exitcode: -6` → 주입 5분 41초 뒤 `gpu.fault`. 이 줄은 강제 종료(①)에서도 나온다.
+**11/30 오후 재시험**(trainer에서 코어 덤프를 끈 뒤): 「taking the entire process down」 뒤 5분 기다리던 것이 없어졌다. 끊기 = 주입 47.9초 · 39.9초 뒤 `gpu.fault`(2회), 버리기 = 10분 41초 뒤(남은 10분은 PyTorch의 타임아웃). 버리기는 두 랭크가 같은 초에 죽어 사건이 2건 나갔다(Pod마다 1건, 컨트롤러는 세대를 한 번만 올림).
 「taking the entire process down」 뒤의 5분은 노드의 코어 덤프 수집이 시간 제한(5분)에 걸릴 때까지 프로세스를 붙잡는 것이다 → **오류 줄을 봤으면 되돌리고 5분을 기다린다**(되돌려도 빨라지지 않는다). 새 세대는 Pod IP가 바뀌어 남은 규칙에 걸리지 않았다.
 
 ### ⑪ S3 권한 회수
@@ -884,6 +885,7 @@ kubectl -n training exec $POD -c trainer -- rm -f /ckpt/gpu191.fill
 
 **11/30 결과**(한도 40Gi에 42G): 약 91초 뒤 `Evicted`(`Usage of EmptyDir volume "ckpt" exceeds the limit "40Gi"`), trainer는 종료 코드 137 · `ContainerStatusUnknown`. **`No space left` 줄은 없다**(남는 것은 `Process 1 got signal: 15`뿐).
 `FailoverPodExit`는 안 울린다(쫓겨난 Pod에는 `kube_pod_completion_time`이 없다) → `FailoverJobFailed`가 잡아 주입 171초 뒤 `gpu.fault`(`app` · `restart_in_place`, `node` 없음). 컨트롤러는 옛 노드에 다시 띄웠고 마지막 승인 step부터 이어 갔다. 쫓겨난 Pod는 `kubectl get pods`에 `Init:Error`로 보인다.
+**11/30 오후 재시험**(분류기 1.56.0): 약 40초 뒤 `Evicted`, 주입 68.6초 뒤 `gpu.fault`가 **`infra` · `restart_in_place` · 쫓겨난 Pod의 노드**로 나갔다(알람은 그대로 `FailoverJobFailed`).
 
 ### HOLD가 나면
 
@@ -898,8 +900,8 @@ kubectl -n training exec $POD -c trainer -- rm -f /ckpt/gpu191.fill
 ```bash
 # DB에 붙을 수 있는 곳에서 (팀 시험 기록의 방법). 시간대가 없으면 KST
 python -m collector.injection add --at "2026-11-20 14:03:21" --node <노드> --kind trainer_kill --job <job_id> --note "rank 1 kill -9"
-# 맥에서는 DB에 바로 못 붙는다(pg_hba) → DB VM에서 SQL로
-ssh <DB VM> "sudo -u postgres psql -d gpuf_data -c \"SET ROLE data_app; INSERT INTO data.injections (injected_at, node, job_id, kind, note) VALUES ('2026-11-20 14:03:21+09', '<노드>', '<job_id>', 'trainer_kill', 'rank 1 kill -9')\""
+# 맥에서는 DB에 바로 못 붙는다(pg_hba) → DB VM에서 SQL로. `-t`가 없으면 sudo가 비밀번호를 못 물어 실패한다(비밀번호는 SSH · sudo 두 번)
+ssh -t <DB VM> "sudo -u postgres psql -d gpuf_data -c \"SET ROLE data_app; INSERT INTO data.injections (injected_at, node, job_id, kind, note) VALUES ('2026-11-20 14:03:21+09', '<노드>', '<job_id>', 'trainer_kill', 'rank 1 kill -9')\""
 ```
 
 | 주입 | 작업 · 세대 · 노드 | T0 주입 | 주입 해제 | T1 원본 신호(`dedup_key` epoch) | T2 알람 발화(Alertmanager) | T3 발행(Loki `event.published`) | T4 `recovery.decided` | T5 `job.resumed`(Pod 준비) | T6 첫 진행 step(`v_incidents` `resumed_at`) | 결과 · 메모 |
