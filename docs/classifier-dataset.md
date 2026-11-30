@@ -3,7 +3,7 @@
 분류기의 AI 판정 모델(ADR-45)을 학습 · 평가할 데이터를 어디서 얻고, 각 출처의 라벨을 우리 `category`로 어떻게 옮기는지 적는다.
 모델 출력은 `hw` · `driver` · `app` · `infra` · `network` · `none`(장애 아님) 여섯 가지다. `hw_warn` · `site` · `straggler`는 룰 전용이라 모델에 없다.
 
-- 확인한 날: 2026-11-26. 줄 수 · 라벨 값은 **파일을 받아 센 값**이다. 못 센 칸은 「미확인」으로 적었다.
+- 확인한 날: 2026-11-26(외부 데이터) · 2026-11-30(우리 주입, 3 · 4절). 줄 수 · 라벨 값은 **파일을 받아 센 값**이다. 못 센 칸은 「미확인」으로 적었다.
 - 대응이 분명하지 않은 것은 「미정」으로 두고 이유를 적었다.
 
 ## 1. 샘플 형식
@@ -95,35 +95,49 @@ Hugging Face(검색어 25개: `nccl` · `xid` · `gpu failure` · `cuda error` �
 ## 3. 우리 장애 주입 → 라벨
 
 주입 종류가 곧 라벨이다. 주입 시각 ~ 복구 구간의 줄에 붙인다. 절차는 `deploy/README.md` 「장애 주입」.
+⑩ ~ ⑫ · ④는 2026-11-30에 각 1회 실행했다. 줄 원문과 비교표는 `docs/measurements/2026-11-30-fault-injection.md` 3 · 4절.
 
 | 주입 | category | 남는 줄 | 상태 |
 |---|---|---|---|
-| ① trainer 강제 종료 | **미정** (`app` 또는 `network`) | 죽은 Pod: `failed (exitcode: -9)` · 살아 있던 랭크: `NCCL error: remote process exited or there was a network error` | 실행함 (11/23 · 11/25) |
+| ① trainer 강제 종료 | `app` | 죽은 Pod: `failed (exitcode: -9)` · `Signal 9 (SIGKILL) received` / 살아 있던 랭크: `ncclRemoteError … Connection closed by remote peer` | 실행함 (11/23 · 11/25 · 11/30) |
 | ② · ③ `dcgmi` Xid 주입 | 라벨할 줄 없음 | `dcgmi` 주입은 커널 로그를 남기지 않는다 | 실행함 |
-| ④ GPU 노드 종료 | `infra` (`rules.yaml` `node_lost`) | 미확인 | 미실행 |
+| ④ GPU 노드 종료 | 안 씀 (`infra`, 룰 `node_lost`가 맞게 냄) | 죽는 노드의 랭크: `Received 15 death signal, shutting down workers` 2줄(인스턴스 종료가 SIGTERM으로 온다) / 살아 있던 랭크: `ncclRemoteError … Connection closed by remote peer` | 실행함 (11/30) |
 | ⑤ 클러스터 전체 | 안 씀 (`site`는 룰 전용) | — | 미실행 |
 | ⑥ OOM 두 가지 | `app` | `CUDA out of memory` · 컨테이너 `OOMKilled` | 미실행 |
 | ⑦ 스트래글러 | 안 씀 (룰 전용) | — | 미실행 |
 | (계획) NaN · 예외 | `app` | traceback | 장애 주입 CLI에 없음 |
-| ⑩ 랭크 사이 통신 차단 (버리기 · 끊기) | `network` (줄이 ①과 다를 때만) | 예상: 버리면 죽지 않고 멈춤(줄 없음 → `TrainingStalled`), 끊으면 ①과 같은 NCCL 문구일 수 있다 | 미실행 (절차 11/30) |
-| ⑪ S3 권한 회수 | `infra` | 예상: 학습 중에는 `ckpt-sidecar`의 `AccessDenied`(trainer는 안 죽음), 재시작 뒤 `ckpt-init`의 `init.download_failed` | 미실행 (절차 11/30) |
-| ⑫ 디스크 채우기 (`/ckpt`) | `infra` (줄이 남을 때만) | 예상: `No space left` 줄 없이 Pod `Evicted`(종료 사유 → 룰 몫) | 미실행 (절차 11/30) |
+| ⑩ 통신 차단 — 버리기 | `network` | 10분 뒤 `Watchdog caught collective operation timeout … Timeout(ms)=600000` → `exitcode: -6`. **이 주입에만 나오는 줄** | 실행함 (11/30) |
+| ⑩ 통신 차단 — 끊기 | `network` (줄 하나로는 ①과 못 가름) | 2초 뒤 `ncclRemoteError … Connection closed by remote peer` → `exitcode: -6`. 앞 줄은 ① · ⑫에서도 나온다 | 실행함 (11/30) |
+| ⑪ S3 권한 회수 | `infra` | 학습 중 `ckpt-sidecar`: `sidecar.error … (AccessDenied) when calling the PutObject operation`(trainer는 안 죽음) / 재시작 뒤 `ckpt-init`: `init.download_failed … (403) when calling the HeadObject operation: Forbidden` | 실행함 (11/30) |
+| ⑫ 디스크 채우기 (`/ckpt`) | 안 씀 (`infra`, 룰 몫) | **원인 줄 없음**. `No space left`는 안 찍히고 Pod `Evicted` · trainer `ContainerStatusUnknown`. 남는 줄은 `Process 1 got signal: 15`뿐 | 실행함 (11/30) |
 | (계획) `/dev/kmsg`에 `NVRM: Xid` 줄 | `hw` (`origin: synthetic`) | 합성 Xid 줄 | 장애 주입 CLI에 없음 |
 
-⑩ ~ ⑫의 「예상」은 Data · Backend 코드를 읽고 적은 것이다(사이드카는 업로드 실패로 죽지 않음 · NCCL 소켓 타임아웃 설정 없음 · `/ckpt`는 크기 한도가 있는 emptyDir). 실행하면 실측으로 바꾼다.
-**모델에 넣는 조건**: trainer가 죽고, ①과 다른 줄이 남는 주입만 그 클래스의 학습 데이터로 쓴다. 종료 사유나 멈춤으로만 드러나는 것은 룰 · 기존 알람이 맡는다(ADR-45 v5의 갈림길). ⑪의 줄은 `trainer`가 아니라 `ckpt-init` · `ckpt-sidecar` 컨테이너에 남으므로, 쓰기로 하면 분류기가 읽는 컨테이너 범위(지금 `trainer`만)도 같이 넓혀야 한다.
+**모델에 넣는 조건**: trainer가 죽고, ①과 다른 줄이 남는 주입만 그 클래스의 학습 데이터로 쓴다. 종료 사유나 멈춤으로만 드러나는 것은 룰 · 기존 알람이 맡는다(ADR-45 v5의 갈림길).
 
-**①이 미정인 이유**: ADR-45 주입 표는 「rank 하나 SIGKILL」을 `network` 주입으로 적었지만, 분류기 룰(`pod_exit`)은 같은 장애를 `app`으로 낸다. 살아 있던 랭크에 남는 `NCCL error: remote process exited or there was a network error`는 진짜 통신 장애에서도 똑같이 찍히는 문구라, 이 줄만으로는 둘을 가를 수 없다. 포트 차단 주입을 해 보고 두 경우의 줄이 실제로 다른지 본 뒤 정한다.
+**11/30 실측으로 갈린 것**
 
-## 4. 지금 가진 양 (2026-11-26)
+| 원인 | 판정 | 근거 |
+|---|---|---|
+| 통신 무응답(버리기) | 모델로 가른다 | trainer에 고유한 줄이 있다 |
+| 통신 끊김(끊기) | 지금 형식(한 줄)으로는 못 가른다 | `Connection closed by remote peer`는 「상대 랭크가 사라졌다」는 결과라 ① · ⑫에서도 나온다. 차이는 줄이 아니라 누가 어떻게 죽었나다: ① = 죽은 랭크에 `-9`, NCCL 오류는 다른 랭크 / 끊기 = NCCL 오류를 찍은 그 랭크가 `-6` |
+| S3 권한 | 모델로 가를 수 있다 | 고유한 줄이 있다. 다만 `trainer`가 아니라 `ckpt-sidecar` · `ckpt-init` 컨테이너다 |
+| 디스크 | 룰 | 줄이 없다. `kube_pod_status_reason{reason="Evicted"}`로 본다 |
+
+**검토 중 — 샘플 형식 넓히기**(1절, 결정 전): 끊기와 강제 종료를 가르려면 줄에 더해 **랭크별 종료 코드 · 종료 사유 · 먼저 죽은 랭크**가 입력에 있어야 하고, S3 권한을 쓰려면 읽는 컨테이너를 `ckpt-sidecar` · `ckpt-init`까지 넓혀야 한다(지금 분류기는 `trainer`만 읽는다). 모델을 붙이는 단계에서 정한다.
+
+**①의 라벨 = `app`**(11/30 확정): ADR-45 주입 표는 「rank 하나 SIGKILL」을 `network` 주입으로 적었지만, 죽은 랭크에 `SIGKILL`이 찍히는 것으로 진짜 통신 장애(⑩)와 구별된다. 살아 있던 랭크의 NCCL 줄만 보면 구별되지 않는다는 점은 위 표와 같다.
+
+**알아 둘 것**: `SIGABRT`로 죽는 경우(⑩ 둘 다)는 오류 줄이 찍힌 뒤 Pod가 끝나기까지 5분이 걸린다(노드의 코어 덤프 수집 제한). 줄을 모을 때 구간을 그만큼 길게 잡는다. `normalize()`는 `Signal 6 (SIGABRT) received by PID 61`의 PID를 지우지 않는다(고칠 것).
+
+## 4. 지금 가진 양 (2026-11-30)
 
 | category | 우리 주입 로그 | 외부 보조 |
 |---|---|---|
-| `app` | 주입 ① 5회(11/23 2회 · 11/25 3회) + 주입이 아닌 코드 오류 1건(11/25 dtype 불일치) | GF-Bench OOM 2회 · Denpex 21건 |
+| `app` | 주입 ① 6회(11/23 2회 · 11/25 3회 · 11/30 1회) + 주입이 아닌 코드 오류 1건(11/25 dtype 불일치) | GF-Bench OOM 2회 · Denpex 21건 |
 | `none` | 정상 실행 로그 (Loki 30일 보존) | GF-Bench 정상 4회 |
-| `network` | 0 (①의 NCCL 줄은 미정) | 0 |
-| `infra` | 0 | 0 |
+| `network` | 2회(11/30 버리기 1 · 끊기 1). 끊기는 지금 형식으로는 `app`과 같은 줄 | 0 |
+| `infra` | 1회(11/30 S3 권한, 사이드카 · 초기화 컨테이너 줄). 디스크 1회는 줄이 없어 못 씀 | 0 |
 | `hw` | 0 (실제 `NVRM: Xid` 줄이 한 건도 없음, GPU-218) | 0 (합성만 가능) |
 | `driver` | 0 | 0 |
 
-**`app` · `none` 말고는 학습할 줄이 없다.** 여섯 클래스 모델을 만들려면 `network` · `infra` 주입이 먼저 있어야 하고, `hw` · `driver`는 합성 줄뿐이다.
+**`network` · `infra`가 0에서 벗어났지만 각 1 ~ 2회다.** 학습하려면 방법을 바꿔 가며 반복 주입해야 하고(ADR-45 4단계), `hw` · `driver`는 여전히 합성 줄뿐이다.

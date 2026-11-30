@@ -485,6 +485,7 @@ aws sso login --profile devoops                 # 로그인은 하루쯤 지나�
 ssh -N -D 1080 master1@172.30.0.11              # 별도 터미널에서 띄워 둔다. 비밀번호를 물으므로 Claude Code의 !로는 안 된다.
                                                 # 비밀번호 뒤 아무것도 안 나오고 멈춘 것처럼 보이면 열린 것(-N = 통로만). 닫으면 끊긴다
 aws eks update-kubeconfig --name devoops-prod-eks-a --region us-east-2 --profile devoops --kubeconfig ~/.kube/eks-a.yaml
+# EKS를 내렸다 올리면 API 주소가 바뀐다. 옛 파일로는 터널 쪽에 `open failed: … Name or service not known`만 찍힌다 → 옛 파일을 치우고 위 줄부터 다시
 # 프록시는 환경 변수가 아니라 kubeconfig에 넣는다: HTTPS_PROXY로 걸면 토큰을 받는 aws eks get-token까지 SOCKS를 타다 실패한다
 kubectl --kubeconfig ~/.kube/eks-a.yaml config set-cluster \
   "$(kubectl --kubeconfig ~/.kube/eks-a.yaml config view -o jsonpath='{.clusters[0].name}')" \
@@ -590,9 +591,10 @@ kubectl -n monitoring delete pod "$DCGM"     # DaemonSet이 새로 띄운다 →
 # 확인: 그 노드의 DCGM_FI_DEV_XID_ERRORS가 사라진다(Xid가 없으면 시계열이 없다) · DCGM_FI_DEV_GPU_TEMP는 다시 나온다
 ```
 
-### ④ 학습 중인 GPU 노드 종료 (아직 실행 전 — 절차 초안, 11/25)
+### ④ 학습 중인 GPU 노드 종료 (11/30 첫 실행 — 통과)
 
-`FailoverGpuNodeLost`(노드 소실) 첫 실전 검증이다. 학습 Pod가 있는 GPU 인스턴스를 종료한다. 관리형 노드그룹이 새 인스턴스를 띄운다(새 이름).
+학습 Pod가 있는 GPU 인스턴스를 종료한다. 관리형 노드그룹이 새 인스턴스를 띄운다(새 이름, 11/30에는 약 9분 뒤 Ready).
+옮겨 갈 예비 노드가 비어 있고 Ready인지 먼저 본다(`kubectl get nodes -L devoops/node-role`). 되돌릴 수 없는 주입이다.
 
 ```bash
 NODE=<학습 Pod가 있는 GPU 노드 이름, ip-…compute.internal>
@@ -608,6 +610,8 @@ date '+%T'; aws ec2 terminate-instances --instance-ids $ID --profile devoops --r
 - 분류기 로그 `exit.waiting_node_lost`(종료 신호가 노드 사건을 기다림)가 찍혔는지, `enrich.failed` `nodes_not_ready`(조회 시간 초과)가 없는지
 - 컨트롤러 결정이 `RETRY_GROUP`인지(`QUARANTINE_AND_RETRY`가 아니어야 한다), RelocationRequest에 `spec.nodes`가 없는지(`kubectl -n training get relocationrequests.scheduling.devoops.site <RR> -o yaml`)
 - 새 세대가 뜬 곳: 원래 클러스터의 예비 노드가 먼저여야 한다(예비가 모자라면 학습 노드, 자리가 없으면 다른 클러스터). 죽은 노드 이름에 다시 제출되지 않았는지
+
+**11/30 결과**(eks-b, 2랭크 작업의 랭크 1 노드): 종료 61초 뒤 `gpu.fault` 1건(`infra` · `isolate_migrate` · `correlated` 1), 분류기 로그에 `exit.waiting_node_lost`가 찍혔고 `enrich.failed`는 없었다. 죽은 랭크만 예비 노드로 가고 살아 있던 랭크는 옛 노드에 남았으며, 마지막 승인 step부터 이어 갔다(발행 → step 진행 약 5분). 노드가 `Unknown`으로 남은 약 7분 동안 `FailoverGpuNodeLost`가 계속 울렸지만 사건은 다시 나가지 않았다. 재배치 요청의 `spec.nodes`는 보지 못했다(다음에 확인). 값과 타임라인은 `docs/measurements/2026-11-30-fault-injection.md` 2절.
 
 ### ⑤ 클러스터 전체 (아직 실행 전 — 절차 초안, 11/25. 김성모 R6와 같이)
 
@@ -755,10 +759,11 @@ aws fis delete-experiment-template --id $TPL --profile devoops --region us-east-
 
 주입 직후 주입 시각을 `kind` `spot`으로 기록한다(아래 「시각 기록표」).
 
-### ⑩ ~ ⑫ 공통 — 분류기 모델 학습용 주입 (아직 실행 전 — 절차 초안, 11/30, GPU-191)
+### ⑩ ~ ⑫ 공통 — 분류기 모델 학습용 주입 (11/30 첫 실행, GPU-191)
 
 ADR-45의 모델은 Xid 없이 죽은 학습 Pod의 원인(`app` · `infra` · `network`)을 로그 줄로 가른다. `infra` · `network` 줄이 한 건도 없어 직접 만든다.
-목적은 복구 시험이 아니라 **「무슨 줄이 남는가」 · 「Pod가 죽기는 하는가」를 보는 것**이다. 아래 「예상」은 코드를 읽고 적은 것이고 전부 미검증이다.
+목적은 복구 시험이 아니라 **「무슨 줄이 남는가」 · 「Pod가 죽기는 하는가」를 보는 것**이다. 아래 「예상」은 코드를 읽고 적은 것이고, 절마다 **11/30 결과**(각 1회)를 붙였다. 값과 줄 비교는 `docs/measurements/2026-11-30-fault-injection.md`.
+주입마다 작업을 따로 쓴다(작업당 자동 복구는 3회까지). 기다리는 시간이 겹치게 다음 작업을 미리 하나 띄워 둔다.
 순서는 ⑫ → ⑩(버리기) → ⑩(끊기) → ⑪(되돌리기 쉬운 것부터, 작업 하나를 버리는 ⑪은 마지막). 하기 전 확인(컨트롤러 모드 · 소비 지연 0)과 주입 시각 기록은 다른 주입과 같다.
 
 주입마다 끝난 뒤 그 작업 · 세대의 줄을 뽑아 측정 노트에 원문으로 남긴다(컨테이너 셋 다: `trainer` · `ckpt-sidecar` · `ckpt-init`).
@@ -801,9 +806,14 @@ kubectl -n monitoring delete pod net-block
 | 3 | 남는 줄 | 위 Loki 조회 | NCCL 오류 줄 원문. ①의 줄과 글자 단위로 비교한다 |
 | 4 | 사건 | `gpu.fault` | 죽으면 `FailoverPodExit` → `app` / `restart_in_place`(지금 룰). 새 세대도 규칙이 남아 있는 동안은 같은 노드에서 다시 막힌다 → 줄을 본 뒤 바로 되돌린다 |
 
+**11/30 결과**: 체인은 통신 경로에 있다(패킷 수가 늘었다). 둘 다 step이 바로 멈추고 **Pod는 한참 뒤에 죽는다.**
+버리기 = 10분 뒤 `Watchdog caught collective operation timeout`(PyTorch의 통신 대기 한도 600초) → 5분 뒤 `exitcode: -6` → 주입 15분 45초 뒤 `gpu.fault`. 그 전에 울리는 것은 `TrainingStalled`(약 12분)뿐이다.
+끊기 = 2초 뒤 `ncclRemoteError … Connection closed by remote peer` → 5분 뒤 `exitcode: -6` → 주입 5분 41초 뒤 `gpu.fault`. 이 줄은 강제 종료(①)에서도 나온다.
+「taking the entire process down」 뒤의 5분은 노드의 코어 덤프 수집이 시간 제한(5분)에 걸릴 때까지 프로세스를 붙잡는 것이다 → **오류 줄을 봤으면 되돌리고 5분을 기다린다**(되돌려도 빨라지지 않는다). 새 세대는 Pod IP가 바뀌어 남은 규칙에 걸리지 않았다.
+
 ### ⑪ S3 권한 회수
 
-학습 Pod는 Pod Identity로 `<클러스터>-trainer-role`을 쓴다(IaC `modules/eks/roles.tf`). 그 역할에 S3 거부 정책을 잠깐 붙인다. **그 클러스터의 모든 학습 작업이 영향을 받는다. 인프라 담당(박기현)에게 미리 알리고, Terraform apply가 없는 시간에 한다.**
+학습 Pod는 Pod Identity로 `<클러스터>-trainer-role`을 쓴다(IaC `modules/eks/roles.tf`). 그 역할에 S3 거부 정책을 잠깐 붙인다. **그 클러스터의 모든 학습 작업이 영향을 받는다 → 그 클러스터에 대상 작업 하나만 남기고 하고, 붙어 있는 동안 새 작업을 내지 않는다.** Terraform apply가 없는 시간에 한다.
 예상: 학습 중인 trainer는 안 죽는다(체크포인트 사이드카가 업로드 실패를 삼키고 그 step만 미승인). 재시작하면 새 세대의 `ckpt-init`이 승인본을 못 받아 실패하고, 재시작 3회 뒤 REJECTED로 끝난다 → **작업 하나를 버린다.**
 
 ```bash
@@ -825,6 +835,10 @@ aws iam list-role-policies --role-name $ROLE $P          # 후: `gpu191-deny-s3`
 | 2 | 재시작 뒤 | Loki `ckpt-init` 줄 · Pod 상태 | `init.download_failed` · `AccessDenied`, Pod `Init:Error` |
 | 3 | 어떤 알람이 잡나 | Alertmanager | `FailoverPodExit`는 trainer만 봐서 안 울릴 것 → `FailoverJobFailed`가 잡는지 |
 | 4 | 끝 | `recovery_rejected_total` · Slack | 재시작 3회 뒤 `RecoveryRejected`(헛된 재시작 = ADR-45가 줄이려는 것). 횟수와 걸린 시간을 적는다 |
+
+**11/30 결과**: 학습 중에는 예상대로다 — trainer는 계속 돌고, 두 랭크의 `ckpt-sidecar`가 5초마다 `sidecar.error … (AccessDenied) when calling the PutObject operation`을 남기며, 알람은 없다(`train_last_checkpoint_step`은 저장 기준이라 계속 오른다).
+재시작 뒤는 예상과 다르다: 새 세대 `ckpt-init`이 `init.download_failed … (403) when calling the HeadObject operation: Forbidden`으로 실패하자 **컨트롤러가 재시작 1회 만에 HOLD**했다(`RecoveryHold`, 워커를 죽인 지 약 2분 20초 뒤. REJECTED 아님). 분류기는 두 번 다 `app` · `restart_in_place`를 냈다.
+끝나면 HOLD로 남은 작업을 UI에서 중단한다.
 
 ### ⑫ 디스크 채우기
 
@@ -848,6 +862,9 @@ kubectl -n training exec $POD -c trainer -- rm -f /ckpt/gpu191.fill
 | 2 | 남는 줄 | 위 Loki 조회 | trainer에 `No space left`가 찍히는지(쫓겨나기 전에 저장이 실패하면) · 사이드카 줄 |
 | 3 | 어떤 알람이 잡나 | Alertmanager · `gpu.fault` | `FailoverPodExit`의 `reason` 값, 안 울리면 `FailoverJobFailed` |
 
+**11/30 결과**(한도 40Gi에 42G): 약 91초 뒤 `Evicted`(`Usage of EmptyDir volume "ckpt" exceeds the limit "40Gi"`), trainer는 종료 코드 137 · `ContainerStatusUnknown`. **`No space left` 줄은 없다**(남는 것은 `Process 1 got signal: 15`뿐).
+`FailoverPodExit`는 안 울린다(쫓겨난 Pod에는 `kube_pod_completion_time`이 없다) → `FailoverJobFailed`가 잡아 주입 171초 뒤 `gpu.fault`(`app` · `restart_in_place`, `node` 없음). 컨트롤러는 옛 노드에 다시 띄웠고 마지막 승인 step부터 이어 갔다. 쫓겨난 Pod는 `kubectl get pods`에 `Init:Error`로 보인다.
+
 ### HOLD가 나면
 
 `RecoveryHold` 알람이 Slack `#alerts-gpu`에 와야 한다(Slack 화면은 사용자가 확인). `recovery_hold_total{job_id, reason}`가 늘었는지 같이 적는다.
@@ -856,7 +873,7 @@ kubectl -n training exec $POD -c trainer -- rm -f /ckpt/gpu191.fill
 
 주입마다 한 줄. 시각은 KST, 원 시각을 남기고 차이는 나중에 계산한다(정의가 바뀌어도 다시 계산할 수 있게).
 주입 시각을 기계가 남기는 곳은 없다(Kafka `fault.injection` 토픽은 11/20 삭제, ADR-33 사람이 CLI로 주입). T0은 주입 명령 바로 앞에 `date '+%H:%M:%S'`를 같이 쳐서 그 출력을 적는다.
-**주입 직후 T0을 `data.injections`에도 넣는다**(GPU-239). 넣어야 「장애 복구」 대시보드의 장애 목록(`data.v_incidents`)이 그 시각을 장애 시작으로 쓴다. 안 넣으면 분류기 첫 신호 시각이 장애 시작이 돼(`start_source` `signal`) 감지 시간을 잴 수 없다. 방법은 Data `collector/README.md`의 두 가지(결과는 같다), 팀 공용 시험 기록(Confluence 38994004)에도 한 줄 남긴다.
+**주입 직후 T0을 `data.injections`에도 넣는다**(GPU-239). 넣어야 「장애 복구」 대시보드의 장애 목록(`data.v_incidents`)이 그 시각을 장애 시작으로 쓴다. 안 넣으면 분류기 첫 신호 시각이 장애 시작이 돼(`start_source` `signal`) 감지 시간을 잴 수 없다. 방법은 Data `collector/README.md`의 두 가지(결과는 같다), 팀 공용 시험 기록(Confluence 38994004)에도 한 줄 남긴다. `node` 칸은 비울 수 없다 — 노드가 대상이 아닌 주입(⑪)은 워커를 죽일 랭크의 노드를 넣고 메모에 적는다.
 
 ```bash
 # DB에 붙을 수 있는 곳에서 (팀 시험 기록의 방법). 시간대가 없으면 KST
@@ -876,6 +893,7 @@ ssh <DB VM> "sudo -u postgres psql -d gpuf_data -c \"SET ROLE data_app; INSERT I
 
 **11/23 결과**(① 두 번 · ③ 한 번, observe): ① 88.9초 → 평가 지연을 15초로 줄인 뒤 33.8초, ③ 36.9초. 다른 랭크는 Job이 삭제해 `gpu.fault`는 한 건만 나가고, 죽은 Pod는 약 37초 뒤 지워지며, 워커를 죽여도 Xid 45는 나지 않았다. 값과 타임라인은 `docs/measurements/2026-11-23-fault-injection.md`.
 **11/25 결과**(① 세 번, 실행 모드): 1차는 죽은 Pod가 14초 만에 지워져(JobSet Failed → MultiKueue가 EKS 쪽 JobSet 정리) `FailoverPodExit`가 못 봤고 `gpu.fault`가 안 나갔다 → `FailoverJobFailed`(관리 클러스터 JobSet 실패)를 더한 뒤 2차 47.9초 · 3차 38.9초에 발행. 3차에서 처음 자동 재제출이 됐지만 새 세대 trainer가 옛 세대 주소를 기다리며 멈췄다(relocator 2.5.3에서 고침, 다음 EKS에서 확인). `job.resumed`는 Pod Ready 기준이라 복구 시간의 끝이 아니다. 값과 타임라인은 `docs/measurements/2026-11-25-fault-injection.md`.
+**11/30 결과**(① · ⑫ · ⑩ 2가지 · ④ · ⑪ 각 1회, 실행 모드): ① 35.8초 발행 · 옛 노드에서 재개, ④ 61초 · 사건 1건 · 예비 노드, 나머지는 위 절마다. 값과 타임라인은 `docs/measurements/2026-11-30-fault-injection.md`.
 「주입 해제」는 클럭 제한(`nvidia-smi -lgc`) · stress-ng · tc netem처럼 걸어 두는 주입을 푼 시각이다. 한 번에 끝나는 주입(kill -9 · Xid)은 비워 둔다.
 **기준선에서 빼는 구간 = T0 ~ (주입 해제와 T6 중 늦은 쪽)** (monitoring-standard.md 2절).
 

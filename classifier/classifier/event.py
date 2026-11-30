@@ -27,6 +27,8 @@ class Context:
     node: str | None = None
     log_line: str | None = None     # Pod 종료 · 작업 실패에서 메모리 부족 줄을 찾았으면 그 줄
     oom: bool = False               # trainer 로그에서 GPU 메모리 부족을 확인했다 → refuse (rules.py)
+    # job_failed 전용: 그 작업의 Pod가 쫓겨났다(Evicted). "pod" = 그 Pod의 한도 초과, "node" = 그 노드가 디스크 · 메모리 압박(또는 모름)
+    evicted: str | None = None
     # straggler 전용: 그 작업 · 세대의 평균 step 시간 (지금, 느려지기 직전). 하나라도 못 구하면 None
     step_seconds: tuple[float, float] | None = None
     evidence: dict[str, Any] | None = None      # straggler 전용: 사건에 넣을 straggler_evidence (pipeline.py가 채운다)
