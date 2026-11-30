@@ -697,29 +697,42 @@ kubectl -n monitoring exec "$DCGM" -c nv-hostengine -- nvidia-smi -rgc
 # 확인: 비율이 1.0 근처로 돌아오고 FailoverStraggler가 꺼진다
 ```
 
-### ⑧ 실제 Xid 내기 — 커널 로그 경로 확인 (아직 실행 전 — 절차 초안, 11/27, GPU-218)
+### ⑧ 실제 Xid 내기 — 커널 로그 경로 확인 (11/30 첫 실행 — 통과, GPU-218)
 
-③의 `dcgmi` 주입은 커널 로그를 안 남겨 커널 로그 경로 룰(`FailoverXidKernel`, `deploy/monitoring-cluster/storage/loki/rules/xid.yml`)을 시험하지 못한다. 이 Pod는 GPU에서 잘못된 주소에 써서 드라이버가 **진짜 Xid**(기대 31)를 보고하게 한다. 하드웨어는 안 건드리고, 죽는 것은 시험 Pod의 프로세스뿐이다.
-두 경로가 다 울리고 분류기까지 간다(31 · 13 · 43 = `restart_in_place`). **GPU를 1장 요청하므로 학습이 안 도는 GPU 노드(예비 노드 등)에서 한다.** T4에서 실제로 Xid가 나는지는 미검증이다.
+③의 `dcgmi` 주입은 커널 로그를 안 남겨 커널 로그 경로 룰(`FailoverXidKernel`, `deploy/monitoring-cluster/storage/loki/rules/xid.yml`)을 시험하지 못한다. 이 Pod는 GPU에서 범위 밖 인덱스를 읽어 드라이버가 **진짜 Xid**(T4에서 43)를 보고하게 한다. 하드웨어는 안 건드리고, 죽는 것은 시험 프로세스뿐이다.
+두 경로가 다 울리고 분류기까지 간다(43 = `restart_in_place`). 두 가지로 할 수 있다.
+
+- **빈 노드에서(Pod)**: GPU를 1장 요청하므로 학습이 안 도는 GPU 노드에서 한다. 작업이 없어 사건의 `job_id`가 비고, **컨트롤러가 HOLD + `RecoveryHold` Slack을 낸다**(미리 알린다). 감지 경로만 본다
+- **학습 중인 GPU에서(exec)**: 학습 Pod의 trainer 컨테이너 안에서 같은 코드를 돌린다. 사건에 작업 · 세대가 실려 **실제로 재시작된다**(작업당 복구 3회 중 1회를 쓴다). 복구까지 본다
 
 ```bash
 NODE=<학습 Pod가 없는 GPU 노드>
 date '+%T'; sed "s/NODE_NAME/$NODE/" deploy/eks/fault-injection/xid-pod.yaml | kubectl apply -f -
 kubectl -n monitoring logs -f xid-test          # `inject` 줄의 시각(UTC) = 주입 시각. 이미지가 없던 노드면 받는 데 몇 분 걸린다
 kubectl -n monitoring delete pod xid-test       # 끝나면 지운다
-# Xid가 안 나면: 매니페스트의 METHOD를 assert로 바꿔 한 번 더(비교용)
+
+# 학습 중인 GPU에서: 그 Pod의 trainer 컨테이너에서 직접. Xid 줄 시각 = T0
+kubectl -n training exec <학습 Pod> -c trainer -- python -u -c '
+import torch
+torch.zeros(1, device="cuda")
+torch.zeros(4, device="cuda")[torch.tensor([10], device="cuda")]; torch.cuda.synchronize()'
 ```
 
 볼 것
 
 | # | 무엇 | 어디서 | 기대 |
 |---|---|---|---|
-| 1 | **원문** | Loki `{k8s_cluster_name="eks-a", service_name="kernel"} \|= "NVRM"` | `NVRM: Xid (PCI:…): 31, pid=…` 줄. **원문 그대로 측정 노트에 보관**(몇 줄이 몇 초 사이에 찍히는지도) |
+| 1 | **원문** | Loki `{k8s_cluster_name="eks-a", service_name="kernel"} \|= "NVRM"` | `NVRM: Xid (PCI:…): 43, pid=…` 줄. **원문 그대로 측정 노트에 보관**(몇 줄이 몇 초 사이에 찍히는지도) |
 | 2 | 룰 형식 | 1번 줄과 `xid.yml`의 정규식 | 줄이 `NVRM: Xid (PCI:주소): 번호`로 시작한다. 다르면 정규식 · `scripts/loki-rules-e2e.sh`의 합성 줄 · `classifier/classifier/normalize.py`의 Xid 패턴을 원문에 맞춘다. 같으면 정규식을 줄 맨 앞(`^`)에 고정한다 |
 | 3 | 커널 로그 알람 | Alertmanager | `FailoverXidKernel`, `source="dmesg"` · `xid` · `node`, annotation `event_ts` · `log_line`. 2분 울린다. 줄이 여러 개면 알람도 그만큼(몇 개인지 적는다 — 묶을지 결정의 근거) |
 | 4 | dcgm 알람 | Alertmanager | `FailoverXidDcgm`, 같은 `xid` · `node` |
 | 5 | 한 건으로 묶임 | `gpu.fault` · 분류기 로그(`kubectl logs`) | 사건 1건, 나머지는 `duplicate`. 2건이면 두 경로의 `event_ts` 차이가 45초를 넘었는지 본다 |
 | 6 | 어느 경로가 빨랐나 | 두 알람의 시작 시각 − Pod 로그 `inject` 시각 | 커널 로그 쪽이 먼저일 것(평가 15초). 값을 측정 노트에 |
+
+**11/30 결과**(eks-a, 빈 노드 1회 + 학습 중 1회): `METHOD=mmu`는 Xid가 나지 않았고(PyTorch가 주소를 거부) `assert`가 **Xid 43**을 냈다 → 기본값을 `assert`로 바꿨다.
+줄은 `NVRM: Xid (PCI:0000:00:1e): 43, pid=…, name=python, channel 0x…`로 룰의 정규식과 맞는다(줄 맨 앞 고정은 아직 안 했다). Xid 1번에 NVRM 줄 3개 · Xid 줄 1개 · 알람 1개.
+`FailoverXidKernel`이 Xid 줄 11초 뒤 발화해 `gpu.fault`가 나갔고(빈 노드 11.2초 · 학습 중 7.6초), 약 8초 뒤에 온 `FailoverXidDcgm`은 `duplicate`로 걸러져 사건은 1건이다.
+학습 중인 GPU에서는 `restart_in_place` → 세대 +1 → 승인 step부터 재개했다(Xid → 복구 완료 판정 약 2분 13초). 값과 원문은 `docs/measurements/2026-11-30-fault-injection.md` 8절.
 
 ### ⑨ 스팟 회수 예고 (아직 실행 전 — 절차 초안, 11/27, GPU-219)
 
@@ -816,6 +829,7 @@ kubectl -n monitoring delete pod net-block
 **11/30 결과**: 체인은 통신 경로에 있다(패킷 수가 늘었다). 둘 다 step이 바로 멈추고 **Pod는 한참 뒤에 죽는다.**
 버리기 = 10분 뒤 `Watchdog caught collective operation timeout`(PyTorch의 통신 대기 한도 600초) → 5분 뒤 `exitcode: -6` → 주입 15분 45초 뒤 `gpu.fault`. 그 전에 울리는 것은 `TrainingStalled`(약 12분)뿐이다.
 끊기 = 2초 뒤 `ncclRemoteError … Connection closed by remote peer` → 5분 뒤 `exitcode: -6` → 주입 5분 41초 뒤 `gpu.fault`. 이 줄은 강제 종료(①)에서도 나온다.
+**11/30 오후 재시험**(trainer에서 코어 덤프를 끈 뒤): 「taking the entire process down」 뒤 5분 기다리던 것이 없어졌다. 끊기 = 주입 47.9초 · 39.9초 뒤 `gpu.fault`(2회), 버리기 = 10분 41초 뒤(남은 10분은 PyTorch의 타임아웃). 버리기는 두 랭크가 같은 초에 죽어 사건이 2건 나갔다(Pod마다 1건, 컨트롤러는 세대를 한 번만 올림).
 「taking the entire process down」 뒤의 5분은 노드의 코어 덤프 수집이 시간 제한(5분)에 걸릴 때까지 프로세스를 붙잡는 것이다 → **오류 줄을 봤으면 되돌리고 5분을 기다린다**(되돌려도 빨라지지 않는다). 새 세대는 Pod IP가 바뀌어 남은 규칙에 걸리지 않았다.
 
 ### ⑪ S3 권한 회수
@@ -871,6 +885,7 @@ kubectl -n training exec $POD -c trainer -- rm -f /ckpt/gpu191.fill
 
 **11/30 결과**(한도 40Gi에 42G): 약 91초 뒤 `Evicted`(`Usage of EmptyDir volume "ckpt" exceeds the limit "40Gi"`), trainer는 종료 코드 137 · `ContainerStatusUnknown`. **`No space left` 줄은 없다**(남는 것은 `Process 1 got signal: 15`뿐).
 `FailoverPodExit`는 안 울린다(쫓겨난 Pod에는 `kube_pod_completion_time`이 없다) → `FailoverJobFailed`가 잡아 주입 171초 뒤 `gpu.fault`(`app` · `restart_in_place`, `node` 없음). 컨트롤러는 옛 노드에 다시 띄웠고 마지막 승인 step부터 이어 갔다. 쫓겨난 Pod는 `kubectl get pods`에 `Init:Error`로 보인다.
+**11/30 오후 재시험**(분류기 1.56.0): 약 40초 뒤 `Evicted`, 주입 68.6초 뒤 `gpu.fault`가 **`infra` · `restart_in_place` · 쫓겨난 Pod의 노드**로 나갔다(알람은 그대로 `FailoverJobFailed`).
 
 ### HOLD가 나면
 
@@ -885,8 +900,8 @@ kubectl -n training exec $POD -c trainer -- rm -f /ckpt/gpu191.fill
 ```bash
 # DB에 붙을 수 있는 곳에서 (팀 시험 기록의 방법). 시간대가 없으면 KST
 python -m collector.injection add --at "2026-11-20 14:03:21" --node <노드> --kind trainer_kill --job <job_id> --note "rank 1 kill -9"
-# 맥에서는 DB에 바로 못 붙는다(pg_hba) → DB VM에서 SQL로
-ssh <DB VM> "sudo -u postgres psql -d gpuf_data -c \"SET ROLE data_app; INSERT INTO data.injections (injected_at, node, job_id, kind, note) VALUES ('2026-11-20 14:03:21+09', '<노드>', '<job_id>', 'trainer_kill', 'rank 1 kill -9')\""
+# 맥에서는 DB에 바로 못 붙는다(pg_hba) → DB VM에서 SQL로. `-t`가 없으면 sudo가 비밀번호를 못 물어 실패한다(비밀번호는 SSH · sudo 두 번)
+ssh -t <DB VM> "sudo -u postgres psql -d gpuf_data -c \"SET ROLE data_app; INSERT INTO data.injections (injected_at, node, job_id, kind, note) VALUES ('2026-11-20 14:03:21+09', '<노드>', '<job_id>', 'trainer_kill', 'rank 1 kill -9')\""
 ```
 
 | 주입 | 작업 · 세대 · 노드 | T0 주입 | 주입 해제 | T1 원본 신호(`dedup_key` epoch) | T2 알람 발화(Alertmanager) | T3 발행(Loki `event.published`) | T4 `recovery.decided` | T5 `job.resumed`(Pod 준비) | T6 첫 진행 step(`v_incidents` `resumed_at`) | 결과 · 메모 |

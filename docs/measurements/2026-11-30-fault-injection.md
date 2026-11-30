@@ -144,3 +144,61 @@ trainer 컨테이너 줄을 `normalize()`로 정규화해 주입별로 비교했
 - `normalize()`가 `Signal 6 (SIGABRT) received by PID 61`의 PID를 지우지 않는다(같은 줄이 PID마다 다른 줄로 세어진다)
 - 이날 14:04:00 ~ 14:04:45에 온프레 외부 프로브(1.1.1.1)가 실패했다(④ 직후). `FailoverSiteDown`은 울리지 않았다. 같은 시각 관리 클러스터 worker3 부하가 9까지 올랐고 복구 컨트롤러 Pod 1개가 잠깐 준비 안 됨이었다(복구는 진행됐다). 같은 때 박기현의 VPN 단절 시험이 있었다(김성모 전달). 프로브 실패가 그 시험 때문인지는 확인하지 않았다. worker3 부하는 그 뒤로도 2 ~ 11 사이였는데, 15:34에 노드에서 보니 CPU 사용(4코어 중 약 1.5)과 CPU 대기 비율(17 ~ 19%, 평소 15 ~ 16%)은 그대로였고 부하 숫자만 컸다. 13:40에 뜬 디스패처 2.14.0이 몇 초마다 일을 몰아서 하는 것이 유력하나 확정하지 않았다
 - 주입 ② · ③ · ⑤ ~ ⑨는 하지 않았다
+
+## 8. 오후 재시험 · 2회차 · 실제 Xid (16:54 ~ 17:46)
+
+- 달라진 조건: 분류기 1.56.0(쫓겨난 Pod 판정 · trace), trainer에서 코어 덤프 끔(노찬경), 복구 컨트롤러 2.14.0 → 2.15.0
+- 작업 2개(`c7d4c678` eks-a · `b2011d47` eks-b, 2랭크)를 세대를 바꿔 가며 썼다. 작업당 자동 복구는 3회까지라 각각 3번 넣었다
+- 원문 로그는 `lab/adr45-injection-2026-11-30/round2/`. 주입 시각은 `data.injections`에 넣었다(⑧ 빈 노드 건 · ⑩ 버리기 2회차는 아직)
+
+### 8.1 시각표
+
+| 주입 | 작업 · 세대 | T0 주입 | T3 발행 | 감지 T3 − T0 | 첫날 | 잡은 알람 | 분류 · 조치 | 결과 |
+|---|---|---|---|---|---|---|---|---|
+| ⑫ 디스크 42G | `c7d4c678` g1 | 16:54:28 | 16:55:36.6 | **68.6초** | 171초 | `FailoverJobFailed` | **`infra`** · `restart_in_place` · **node 실림** | 약 40초 안에 `Evicted`, 옛 노드에서 step 300부터 |
+| ⑩ 끊기 (랭크 1 노드) | `b2011d47` g1 | 16:58:17 | 16:59:04.9 | **47.9초** | 5분 41초 | `FailoverPodExit` | `app` · `restart_in_place` | 7초 뒤 오류 줄, 8초 뒤 `exitcode -6`. step 300부터 |
+| ① 강제 종료 (랭크 0) | `c7d4c678` g2 | 17:08:51 | 17:09:34.9 | 43.9초 | 35.8초 | `FailoverJobFailed` | `app` · `restart_in_place` | step 700부터 |
+| ⑩ 끊기 (랭크 0 노드) | `b2011d47` g2 | 17:09:10 | 17:09:49.9 | 39.9초 | - | `FailoverPodExit` | `app` · `restart_in_place` | step 600부터 |
+| ⑧ 실제 Xid (빈 노드) | 작업 없음 | 17:16:49.6 | 17:17:00.8 | **11.2초** | - | `FailoverXidKernel` | `app` · `restart_in_place`, `job_id` 없음 | 컨트롤러 HOLD(`job_identity_unresolved`) |
+| ⑧ 실제 Xid (학습 중) | `c7d4c678` g3 | 17:24:53.2 | 17:25:00.8 | **7.6초** | - | `FailoverXidKernel` | `app` · `restart_in_place` | 세대 4, step 1200부터. 17:27:06 복구 완료 판정 |
+| ⑩ 버리기 | `b2011d47` g3 | 17:33:38 | 17:44:19.9 | **10분 41초** | 15분 45초 | `FailoverPodExit` | `app` · `restart_in_place` **2건** | 세대 4, step 1400부터 |
+
+- ⑧의 T0은 커널 로그의 Xid 줄 시각이다(주입 명령을 넣은 시각이 아니다)
+- 재시작은 모두 옛 노드 2대 그대로였다
+
+### 8.2 확인된 것
+
+- **쫓겨난 Pod 판정(v1.55.0)**: 사건이 `infra`로 나가고 쫓겨난 Pod의 노드가 실렸다. 알람 경로는 그대로 `FailoverJobFailed`다. 감지가 줄어든 것은 이번에 Pod가 더 빨리 쫓겨난 영향이 크다(첫날 약 91초, 이번 약 40초)
+- **코어 덤프를 끈 효과**: 「taking the entire process down」 줄에서 종료까지가 5분 1초 → 1초 안. 끊기의 감지가 5분 41초 → 47.9초, 버리기가 15분 45초 → 10분 41초(남은 10분은 PyTorch의 collective 타임아웃이다)
+- **커널 로그 경로 Xid 룰의 첫 실전(GPU-218)**
+
+| 시각 | 무슨 일 |
+|---|---|
+| 17:16:49.638 | `NVRM: GPU at PCI:0000:00:1e: GPU-e34a62f7-…` |
+| 17:16:49.639 | `NVRM: GPU Board Serial Number: 1322822029296` |
+| 17:16:49.639 | `NVRM: Xid (PCI:0000:00:1e): 43, pid=45097, name=python, channel 0x00000010` |
+| 17:17:00.75 | Loki 룰 `FailoverXidKernel` 발화 → Alertmanager(수신자 `classifier`) |
+| 17:17:00.79 | `gpu.fault` 발행 |
+| 17:17:08 | Mimir 룰 `FailoverXidDcgm` 발화 → 분류기 `duplicate` |
+
+  - 줄은 `NVRM: Xid (PCI:주소): 번호`로 시작한다. 룰의 정규식 · 합성 줄과 같은 모양이다. Xid 1번에 NVRM 줄은 3개, Xid 줄은 1개, 알람도 1개였다
+  - 두 경로가 모두 울렸고 사건은 1건이다. 커널 로그 쪽이 약 8초 빨랐다. `dedup_key`의 대상이 GPU UUID로 채워졌다(커널 줄에는 PCI 주소만 있다)
+  - Loki ruler → Alertmanager 실제 전송도 이번이 처음이다
+  - 학습 중인 GPU에서 낸 Xid(17:24:53)는 작업 · 세대가 실려 `restart_in_place` → 세대 4 재개까지 갔다. Xid를 낸 것은 따로 띄운 프로세스라 학습 프로세스는 죽지 않았고, 컨트롤러가 사건을 보고 재시작시켰다
+- **trace(GPU-325)**: 발행한 사건마다 Tempo에 trace가 남았고 `detect` + `classify`가 신호 → 발행 시간과 같았다. 전송 실패 0
+
+| 사건 | `detect` | `classify` | 합 = 신호 → 발행 |
+|---|---|---|---|
+| ⑫ 디스크 | 28.82초 | 1.77초(대기함) | 30.58초 |
+| ⑩ 끊기 | 38.81초 | 0.04초 | 38.85초 |
+| ⑧ 빈 노드 | 11.77초 | 0.02초 | 11.79초 |
+| ⑧ 학습 중 | 7.77초 | 0.03초 | 7.79초 |
+
+  - 복구 컨트롤러의 span도 같은 trace에 이어진다: `decide` → `recovery.claim` → `recovery.stop` → `recovery.resume` → `recovery.finalize`. ⑧ 학습 중 건은 Xid 17:24:53 → `recovery.finalize` 끝 17:27:08
+
+### 8.3 예상과 달랐던 것 · 새로 본 것
+
+- **⑧ 첫 방법은 Xid를 못 냈다.** 가짜 GPU 주소를 넘기는 방법(`METHOD=mmu`, 기대 Xid 31)은 PyTorch가 주소를 검사해 `The specified pointer resides on host memory and is not registered with any CUDA device`로 거부한다. 범위 밖 인덱스(`METHOD=assert`)가 Xid 43을 냈다
+- **두 랭크가 같은 초에 죽으면 사건이 2건 나간다**(⑩ 버리기, 17:44:19.87 · 17:44:19.90). Pod 종료 사건의 중복 제거 대상이 Pod라서다. 컨트롤러는 세대를 한 번만 올렸다. 14:51 · 14:53 팀원 시험에서도 같았다. 고칠지는 정하지 않았다
+- **같은 방식으로 다시 넣으면 장애 줄은 글자까지 같다.** 1회차와 다음 회차의 trainer 줄을 정규화해 비교하면 새로 나오는 것은 체크포인트 저장 경고(`FutureWarning`)뿐이다(강제 종료 34종 · 끊기 18종 · 디스크 15종, 모두 장애와 무관). 죽이는 랭크 · 차단하는 노드를 바꾼 것은 정규화하면 차이가 없다 → 모델 데이터로는 같은 방식의 반복이 아니라 방식이 다른 주입이 필요하다
+- 빈 노드의 Xid 사건은 `job_id`가 비어 컨트롤러가 HOLD하고 `RecoveryHold`가 울린다. 시험할 때는 학습 중인 노드에서 하거나 HOLD 알림이 오는 것을 미리 알린다
