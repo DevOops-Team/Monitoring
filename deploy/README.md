@@ -590,9 +590,10 @@ kubectl -n monitoring delete pod "$DCGM"     # DaemonSet이 새로 띄운다 →
 # 확인: 그 노드의 DCGM_FI_DEV_XID_ERRORS가 사라진다(Xid가 없으면 시계열이 없다) · DCGM_FI_DEV_GPU_TEMP는 다시 나온다
 ```
 
-### ④ 학습 중인 GPU 노드 종료 (아직 실행 전 — 절차 초안, 11/25)
+### ④ 학습 중인 GPU 노드 종료 (11/30 첫 실행 — 통과)
 
-`FailoverGpuNodeLost`(노드 소실) 첫 실전 검증이다. 학습 Pod가 있는 GPU 인스턴스를 종료한다. 관리형 노드그룹이 새 인스턴스를 띄운다(새 이름).
+학습 Pod가 있는 GPU 인스턴스를 종료한다. 관리형 노드그룹이 새 인스턴스를 띄운다(새 이름, 11/30에는 약 9분 뒤 Ready).
+옮겨 갈 예비 노드가 비어 있고 Ready인지 먼저 본다(`kubectl get nodes -L devoops/node-role`). 되돌릴 수 없는 주입이다.
 
 ```bash
 NODE=<학습 Pod가 있는 GPU 노드 이름, ip-…compute.internal>
@@ -608,6 +609,8 @@ date '+%T'; aws ec2 terminate-instances --instance-ids $ID --profile devoops --r
 - 분류기 로그 `exit.waiting_node_lost`(종료 신호가 노드 사건을 기다림)가 찍혔는지, `enrich.failed` `nodes_not_ready`(조회 시간 초과)가 없는지
 - 컨트롤러 결정이 `RETRY_GROUP`인지(`QUARANTINE_AND_RETRY`가 아니어야 한다), RelocationRequest에 `spec.nodes`가 없는지(`kubectl -n training get relocationrequests.scheduling.devoops.site <RR> -o yaml`)
 - 새 세대가 뜬 곳: 원래 클러스터의 예비 노드가 먼저여야 한다(예비가 모자라면 학습 노드, 자리가 없으면 다른 클러스터). 죽은 노드 이름에 다시 제출되지 않았는지
+
+**11/30 결과**(eks-b, 2랭크 작업의 랭크 1 노드): 종료 61초 뒤 `gpu.fault` 1건(`infra` · `isolate_migrate` · `correlated` 1), 분류기 로그에 `exit.waiting_node_lost`가 찍혔고 `enrich.failed`는 없었다. 죽은 랭크만 예비 노드로 가고 살아 있던 랭크는 옛 노드에 남았으며, 마지막 승인 step부터 이어 갔다(발행 → step 진행 약 5분). 노드가 `Unknown`으로 남은 약 7분 동안 `FailoverGpuNodeLost`가 계속 울렸지만 사건은 다시 나가지 않았다. 재배치 요청의 `spec.nodes`는 보지 못했다(다음에 확인). 값과 타임라인은 `docs/measurements/2026-11-30-fault-injection.md` 2절.
 
 ### ⑤ 클러스터 전체 (아직 실행 전 — 절차 초안, 11/25. 김성모 R6와 같이)
 
