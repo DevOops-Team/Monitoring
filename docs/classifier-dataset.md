@@ -101,7 +101,7 @@ Hugging Face(검색어 25개: `nccl` · `xid` · `gpu failure` · `cuda error` �
 |---|---|---|---|
 | ① trainer 강제 종료 | `app` | 죽은 Pod: `failed (exitcode: -9)` · `Signal 9 (SIGKILL) received` / 살아 있던 랭크: `ncclRemoteError … Connection closed by remote peer` | 실행함 (11/23 · 11/25 · 11/30) |
 | ② · ③ `dcgmi` Xid 주입 | 라벨할 줄 없음 | `dcgmi` 주입은 커널 로그를 남기지 않는다 | 실행함 |
-| ④ GPU 노드 종료 | 안 씀 (`infra`, 룰 `node_lost`가 맞게 냄) | 살아 있던 랭크의 줄만 남는다(죽은 노드의 줄은 없다) | 실행함 (11/30) |
+| ④ GPU 노드 종료 | 안 씀 (`infra`, 룰 `node_lost`가 맞게 냄) | 죽는 노드의 랭크: `Received 15 death signal, shutting down workers` 2줄(인스턴스 종료가 SIGTERM으로 온다) / 살아 있던 랭크: `ncclRemoteError … Connection closed by remote peer` | 실행함 (11/30) |
 | ⑤ 클러스터 전체 | 안 씀 (`site`는 룰 전용) | — | 미실행 |
 | ⑥ OOM 두 가지 | `app` | `CUDA out of memory` · 컨테이너 `OOMKilled` | 미실행 |
 | ⑦ 스트래글러 | 안 씀 (룰 전용) | — | 미실행 |
