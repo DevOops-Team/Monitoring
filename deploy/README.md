@@ -763,17 +763,18 @@ NODE=<랭크 1의 노드>; A=<랭크 1 Pod IP>; B=<랭크 0 Pod IP>
 sed "s/NODE_NAME/$NODE/" deploy/eks/fault-injection/net-block-pod.yaml | kubectl apply -f -
 X() { kubectl -n monitoring exec net-block -- iptables "$@"; }
 
+X -S GPU191                           # Pod가 뜨면서 만든 빈 체인이 보여야 한다 (`-N GPU191` 한 줄)
+
 # 주입 (버리기). 끊기는 끝의 `-j DROP`을 `-j REJECT --reject-with tcp-reset`으로
 date '+%T'
-X -I FORWARD 1 -s $A -d $B -p tcp -m comment --comment gpu191 -j DROP
-X -I FORWARD 1 -s $B -d $A -p tcp -m comment --comment gpu191 -j DROP
-X -L FORWARD -v -n | grep gpu191      # 패킷 수가 늘어야 한다. 0에서 안 늘면 통신이 이 체인을 안 타는 것 → 멈추고 되돌린다
+X -A GPU191 -s $A -d $B -p tcp -j DROP
+X -A GPU191 -s $B -d $A -p tcp -j DROP
+X -L GPU191 -v -n                     # 패킷 수가 늘어야 한다. 0에서 안 늘면 통신이 이 체인을 안 타는 것 → 멈추고 되돌린다
 
-# 되돌리기: 넣은 것과 같은 줄을 -D로. **Pod만 지우면 규칙이 노드에 남는다**
-X -D FORWARD -s $A -d $B -p tcp -m comment --comment gpu191 -j DROP
-X -D FORWARD -s $B -d $A -p tcp -m comment --comment gpu191 -j DROP
-X -S FORWARD | grep gpu191            # 0줄이어야 한다
+# 되돌리기: 체인을 비운다. Pod를 지우면 체인째 사라진다(강제 삭제 --force는 쓰지 않는다 — 치우는 단계를 건너뛴다)
+X -F GPU191
 kubectl -n monitoring delete pod net-block
+# 강제 삭제 · 노드 문제로 못 치웠을 것 같으면: 그 노드에 Pod를 다시 올렸다 지운다(뜰 때 남은 것부터 치운다)
 ```
 
 | # | 무엇 | 어디서 | 예상 |
