@@ -368,7 +368,7 @@
       "gridPos": {
         "x": 0,
         "y": 4,
-        "w": 8,
+        "w": 6,
         "h": 4
       }
     },
@@ -428,9 +428,9 @@
       },
       "id": 23,
       "gridPos": {
-        "x": 8,
+        "x": 6,
         "y": 4,
-        "w": 8,
+        "w": 6,
         "h": 4
       }
     },
@@ -490,9 +490,75 @@
       },
       "id": 5,
       "gridPos": {
-        "x": 16,
+        "x": 12,
         "y": 4,
-        "w": 8,
+        "w": 6,
+        "h": 4
+      }
+    },
+    {
+      "type": "stat",
+      "title": "차례 미룸",
+      "description": "쿼터 예약(ADR-41)으로 디스패처가 차례를 미뤄 둔 대기 Workload 수. 오래 굶은 잡이 먼저 쿼터를 받도록 잠시 비활성(spec.active=false)으로 둔 것이라 고장이 아니다. 이 잡들은 「대기」 수에서 빠진다. 굶던 잡이 쿼터를 받으면 0으로 돌아온다. 관리 클러스터 기준",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "count(max by (namespace, name) (kube_customresource_workload_held_time{cluster=\"onprem-manager\", active=\"false\"})) or vector(0)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "-",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "#73BF69",
+                "value": null
+              },
+              {
+                "color": "#FF9830",
+                "value": 1
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "auto",
+        "justifyMode": "auto",
+        "text": {
+          "valueSize": 36
+        }
+      },
+      "id": 26,
+      "gridPos": {
+        "x": 18,
+        "y": 4,
+        "w": 6,
         "h": 4
       }
     },
@@ -635,6 +701,116 @@
       }
     },
     {
+      "type": "table",
+      "title": "차례 미룸 (쿼터 예약)",
+      "description": "디스패처가 차례를 미뤄 둔 Workload와 그 이유가 된 잡(지켜 주는 잡 = 오래 굶어 먼저 쿼터를 받아야 하는 잡). 미뤄진 잡이 없으면 비어 있다. 굶던 잡이 쿼터를 받거나 사라지면 디스패처가 되돌리고 줄이 없어진다",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (namespace, name, queue, held_for) (kube_customresource_workload_held_time{cluster=\"onprem-manager\", active=\"false\"}) * 1000",
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "time() - max by (namespace, name, queue, held_for) (kube_customresource_workload_held_time{cluster=\"onprem-manager\", active=\"false\"})",
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "renameByName": {
+              "namespace": "네임스페이스",
+              "name": "미뤄진 Workload",
+              "queue": "큐",
+              "held_for": "지켜 주는 잡",
+              "Value #A": "미룬 시각",
+              "Value #B": "미뤄진 시간"
+            },
+            "indexByName": {
+              "namespace": 0,
+              "name": 1,
+              "queue": 2,
+              "held_for": 3,
+              "Value #A": 4,
+              "Value #B": 5
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto"
+          },
+          "noValue": "-"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "미룬 시각"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "dateTimeAsIso"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "미뤄진 시간"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "dtdurations"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      },
+      "id": 27,
+      "gridPos": {
+        "x": 0,
+        "y": 17,
+        "w": 24,
+        "h": 6
+      }
+    },
+    {
       "type": "row",
       "title": "Workload",
       "collapsed": false,
@@ -642,7 +818,7 @@
       "id": 9,
       "gridPos": {
         "x": 0,
-        "y": 17,
+        "y": 23,
         "w": 24,
         "h": 1
       }
@@ -713,7 +889,7 @@
       "id": 10,
       "gridPos": {
         "x": 0,
-        "y": 18,
+        "y": 24,
         "w": 12,
         "h": 8
       }
@@ -784,7 +960,7 @@
       "id": 11,
       "gridPos": {
         "x": 12,
-        "y": 18,
+        "y": 24,
         "w": 12,
         "h": 8
       }
@@ -855,7 +1031,7 @@
       "id": 12,
       "gridPos": {
         "x": 0,
-        "y": 26,
+        "y": 32,
         "w": 12,
         "h": 8
       }
@@ -935,7 +1111,7 @@
       "id": 13,
       "gridPos": {
         "x": 12,
-        "y": 26,
+        "y": 32,
         "w": 12,
         "h": 8
       }
@@ -948,7 +1124,7 @@
       "id": 14,
       "gridPos": {
         "x": 0,
-        "y": 34,
+        "y": 40,
         "w": 24,
         "h": 1
       }
@@ -1058,7 +1234,7 @@
       "id": 15,
       "gridPos": {
         "x": 0,
-        "y": 35,
+        "y": 41,
         "w": 12,
         "h": 8
       }
@@ -1129,7 +1305,7 @@
       "id": 16,
       "gridPos": {
         "x": 12,
-        "y": 35,
+        "y": 41,
         "w": 12,
         "h": 8
       }
@@ -1142,7 +1318,7 @@
       "id": 17,
       "gridPos": {
         "x": 0,
-        "y": 43,
+        "y": 49,
         "w": 24,
         "h": 1
       }
@@ -1231,7 +1407,7 @@
       "id": 18,
       "gridPos": {
         "x": 0,
-        "y": 44,
+        "y": 50,
         "w": 12,
         "h": 8
       }
@@ -1320,7 +1496,7 @@
       "id": 19,
       "gridPos": {
         "x": 12,
-        "y": 44,
+        "y": 50,
         "w": 12,
         "h": 8
       }
@@ -1418,7 +1594,7 @@
       "id": 24,
       "gridPos": {
         "x": 0,
-        "y": 52,
+        "y": 58,
         "w": 12,
         "h": 8
       }
@@ -1502,7 +1678,7 @@
       "id": 25,
       "gridPos": {
         "x": 12,
-        "y": 52,
+        "y": 58,
         "w": 12,
         "h": 8
       }
@@ -1515,7 +1691,7 @@
       "id": 20,
       "gridPos": {
         "x": 0,
-        "y": 60,
+        "y": 66,
         "w": 24,
         "h": 1
       }
@@ -1586,7 +1762,7 @@
       "id": 21,
       "gridPos": {
         "x": 0,
-        "y": 61,
+        "y": 67,
         "w": 12,
         "h": 8
       }
@@ -1657,7 +1833,7 @@
       "id": 22,
       "gridPos": {
         "x": 12,
-        "y": 61,
+        "y": 67,
         "w": 12,
         "h": 8
       }

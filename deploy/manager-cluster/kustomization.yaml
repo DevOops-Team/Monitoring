@@ -6,7 +6,7 @@ resources:
   - ../cluster-common
   - prometheus-agent-statefulset.yaml
 configMapGenerator:
-  # KSM 사용자 정의 리소스 지표 설정(MultiKueueCluster 펜싱 라벨 · JobSet 실패 시각). 관리 클러스터에만 있는 리소스라 base가 아니라 여기
+  # KSM 사용자 정의 리소스 지표 설정(MultiKueueCluster 펜싱 라벨 · JobSet 실패 시각 · Workload 차례 미룸). 관리 클러스터에만 있는 리소스라 base가 아니라 여기
   - name: ksm-custom-resources
     namespace: monitoring
     files: [ksm-custom-resources.yaml]
@@ -27,7 +27,7 @@ patches:
     patch: |-
       - op: add
         path: /rules/-
-        value: {apiGroups: [kueue.x-k8s.io], resources: [multikueueclusters], verbs: [list, watch]}
+        value: {apiGroups: [kueue.x-k8s.io], resources: [multikueueclusters, workloads], verbs: [list, watch]}
       - op: add
         path: /rules/-
         value: {apiGroups: [jobset.x-k8s.io], resources: [jobsets], verbs: [list, watch]}
