@@ -738,6 +738,98 @@ aws fis delete-experiment-template --id $TPL --profile devoops --region us-east-
 
 주입 직후 주입 시각을 `kind` `spot`으로 기록한다(아래 「시각 기록표」).
 
+### ⑩ ~ ⑫ 공통 — 분류기 모델 학습용 주입 (아직 실행 전 — 절차 초안, 11/30, GPU-191)
+
+ADR-45의 모델은 Xid 없이 죽은 학습 Pod의 원인(`app` · `infra` · `network`)을 로그 줄로 가른다. `infra` · `network` 줄이 한 건도 없어 직접 만든다.
+목적은 복구 시험이 아니라 **「무슨 줄이 남는가」 · 「Pod가 죽기는 하는가」를 보는 것**이다. 아래 「예상」은 코드를 읽고 적은 것이고 전부 미검증이다.
+순서는 ⑫ → ⑩(버리기) → ⑩(끊기) → ⑪(되돌리기 쉬운 것부터, 작업 하나를 버리는 ⑪은 마지막). 하기 전 확인(컨트롤러 모드 · 소비 지연 0)과 주입 시각 기록은 다른 주입과 같다.
+
+주입마다 끝난 뒤 그 작업 · 세대의 줄을 뽑아 측정 노트에 원문으로 남긴다(컨테이너 셋 다: `trainer` · `ckpt-sidecar` · `ckpt-init`).
+
+```
+{k8s_cluster_name="eks-a", k8s_namespace_name="training", k8s_pod_name=~"job-<job_id>-.*"}
+```
+
+판정(주입마다): ①(강제 종료)의 줄과 **다른 줄이 있는가** · **trainer가 죽는가**. 줄이 아니라 종료 사유(`Evicted`)나 멈춤(`TrainingStalled`)으로만 드러나면 모델이 아니라 룰 · 기존 알람 몫이다 → `docs/classifier-dataset.md` 3절 표를 실측으로 고친다.
+
+### ⑩ 랭크 사이 통신 차단
+
+한 랭크가 도는 노드에서 그 랭크와 다른 랭크 사이의 TCP를 막는다. 두 가지를 **따로** 한다: 조용히 버리기(`DROP`)와 끊기(`REJECT`, 상대에게 RST).
+예상: 버리면 죽지 않고 멈춘다(NCCL에 소켓 타임아웃 설정이 없다) → `TrainingStalled`. 끊으면 ①과 같은 `NCCL error: remote process exited or there was a network error`가 찍힐 수 있다.
+
+```bash
+kubectl -n training get pods -o wide -L batch.kubernetes.io/job-completion-index     # 랭크 · Pod IP · 노드
+NODE=<랭크 1의 노드>; A=<랭크 1 Pod IP>; B=<랭크 0 Pod IP>
+sed "s/NODE_NAME/$NODE/" deploy/eks/fault-injection/net-block-pod.yaml | kubectl apply -f -
+X() { kubectl -n monitoring exec net-block -- iptables "$@"; }
+
+# 주입 (버리기). 끊기는 끝의 `-j DROP`을 `-j REJECT --reject-with tcp-reset`으로
+date '+%T'
+X -I FORWARD 1 -s $A -d $B -p tcp -m comment --comment gpu191 -j DROP
+X -I FORWARD 1 -s $B -d $A -p tcp -m comment --comment gpu191 -j DROP
+X -L FORWARD -v -n | grep gpu191      # 패킷 수가 늘어야 한다. 0에서 안 늘면 통신이 이 체인을 안 타는 것 → 멈추고 되돌린다
+
+# 되돌리기: 넣은 것과 같은 줄을 -D로. **Pod만 지우면 규칙이 노드에 남는다**
+X -D FORWARD -s $A -d $B -p tcp -m comment --comment gpu191 -j DROP
+X -D FORWARD -s $B -d $A -p tcp -m comment --comment gpu191 -j DROP
+X -S FORWARD | grep gpu191            # 0줄이어야 한다
+kubectl -n monitoring delete pod net-block
+```
+
+| # | 무엇 | 어디서 | 예상 |
+|---|---|---|---|
+| 1 | 막혔나 | 위 패킷 수 · `train_current_step{job_id="…"}` | 패킷 수 증가, step이 멈춘다 |
+| 2 | trainer가 죽나 · 몇 초 뒤 | `kube_pod_container_status_terminated_reason{namespace="training", container="trainer"}` | 버리기: 안 죽을 수 있다(10분 뒤 `TrainingStalled`). 끊기: 곧 `Error` |
+| 3 | 남는 줄 | 위 Loki 조회 | NCCL 오류 줄 원문. ①의 줄과 글자 단위로 비교한다 |
+| 4 | 사건 | `gpu.fault` | 죽으면 `FailoverPodExit` → `app` / `restart_in_place`(지금 룰). 새 세대도 규칙이 남아 있는 동안은 같은 노드에서 다시 막힌다 → 줄을 본 뒤 바로 되돌린다 |
+
+### ⑪ S3 권한 회수
+
+학습 Pod는 Pod Identity로 `<클러스터>-trainer-role`을 쓴다(IaC `modules/eks/roles.tf`). 그 역할에 S3 거부 정책을 잠깐 붙인다. **그 클러스터의 모든 학습 작업이 영향을 받는다. 인프라 담당(박기현)에게 미리 알리고, Terraform apply가 없는 시간에 한다.**
+예상: 학습 중인 trainer는 안 죽는다(체크포인트 사이드카가 업로드 실패를 삼키고 그 step만 미승인). 재시작하면 새 세대의 `ckpt-init`이 승인본을 못 받아 실패하고, 재시작 3회 뒤 REJECTED로 끝난다 → **작업 하나를 버린다.**
+
+```bash
+ROLE=devoops-prod-eks-a-trainer-role; P="--profile devoops"
+aws iam list-role-policies --role-name $ROLE $P          # 전: 원래 정책 이름을 적어 둔다
+date '+%T'
+aws iam put-role-policy --role-name $ROLE --policy-name gpu191-deny-s3 $P \
+  --policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:*","Resource":"*"}]}'
+# 1) 다음 체크포인트 저장까지 기다려 사이드카 줄을 본다  2) ①처럼 워커를 죽여 재시작을 일으킨다 → ckpt-init 줄을 본다
+
+# 되돌리기
+aws iam delete-role-policy --role-name $ROLE --policy-name gpu191-deny-s3 $P
+aws iam list-role-policies --role-name $ROLE $P          # 후: `gpu191-deny-s3`가 없고 원래 이름만 남아야 한다
+```
+
+| # | 무엇 | 어디서 | 예상 |
+|---|---|---|---|
+| 1 | 학습 중 | Loki 그 작업의 `ckpt-sidecar` 줄 · `train_current_step` | `AccessDenied` 줄, step은 계속 오른다 |
+| 2 | 재시작 뒤 | Loki `ckpt-init` 줄 · Pod 상태 | `init.download_failed` · `AccessDenied`, Pod `Init:Error` |
+| 3 | 어떤 알람이 잡나 | Alertmanager | `FailoverPodExit`는 trainer만 봐서 안 울릴 것 → `FailoverJobFailed`가 잡는지 |
+| 4 | 끝 | `recovery_rejected_total` · Slack | 재시작 3회 뒤 `RecoveryRejected`(헛된 재시작 = ADR-45가 줄이려는 것). 횟수와 걸린 시간을 적는다 |
+
+### ⑫ 디스크 채우기
+
+trainer 컨테이너에서 체크포인트 볼륨(`/ckpt`, 크기 한도가 있는 emptyDir)을 한도 넘게 채운다. 노드 디스크 전체는 채우지 않는다(다른 Pod까지 영향).
+예상: `No space left` 줄이 아니라 kubelet이 Pod를 쫓아낸다(`Evicted`).
+
+```bash
+POD=<랭크 1 Pod>
+kubectl -n training get pod $POD -o jsonpath='{range .spec.volumes[?(@.name=="ckpt")]}{.emptyDir.sizeLimit}{"\n"}{end}'   # 한도
+kubectl -n training exec $POD -c trainer -- df -h /ckpt
+date '+%T'
+kubectl -n training exec $POD -c trainer -- sh -c 'fallocate -l <한도보다 조금 크게, 예 21G> /ckpt/gpu191.fill || dd if=/dev/zero of=/ckpt/gpu191.fill bs=1M count=<MiB>'
+
+# 되돌리기 (Pod가 쫓겨났으면 볼륨째 사라져 할 것이 없다)
+kubectl -n training exec $POD -c trainer -- rm -f /ckpt/gpu191.fill
+```
+
+| # | 무엇 | 어디서 | 예상 |
+|---|---|---|---|
+| 1 | Pod 상태 | `kubectl -n training get pod $POD` · `kubectl -n training get events` | `Evicted`(사유에 `ephemeral local storage` · `ckpt`). 몇 초 뒤인지 적는다 |
+| 2 | 남는 줄 | 위 Loki 조회 | trainer에 `No space left`가 찍히는지(쫓겨나기 전에 저장이 실패하면) · 사이드카 줄 |
+| 3 | 어떤 알람이 잡나 | Alertmanager · `gpu.fault` | `FailoverPodExit`의 `reason` 값, 안 울리면 `FailoverJobFailed` |
+
 ### HOLD가 나면
 
 `RecoveryHold` 알람이 Slack `#alerts-gpu`에 와야 한다(Slack 화면은 사용자가 확인). `recovery_hold_total{job_id, reason}`가 늘었는지 같이 적는다.
