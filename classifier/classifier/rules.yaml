@@ -44,6 +44,13 @@ straggler: {min_duration_seconds: 600, migration_cost_seconds: 900, safety_facto
 # 다시 띄워도 같은 자리에서 죽으므로 재시도 없이 실패로 확정한다(GPU-222, 한송이 합의 11/26)
 oom: {category: app, action: refuse, confidence: 0.9}
 
+# 학습 Pod가 쫓겨남(Evicted). 로그에 원인 줄이 없어 Pod 상태로 가른다(11/30 주입 ⑫, GPU-191).
+# evicted = 그 Pod의 한도 초과(체크포인트 볼륨 등): 다시 띄우면 볼륨이 비워진다 → 그 자리에서 재시작
+# evicted_node = 그 노드가 디스크 · 메모리 압박(또는 확인 못 함): 같은 노드에 다시 띄우면 또 쫓겨나는데
+#   컨트롤러는 Pod 사건을 다른 노드로 보내지 못한다 → 사람이 보게 hold. 이 경우는 실제로 본 적이 없다(미검증)
+evicted: {category: infra, action: restart_in_place, confidence: 0.8}
+evicted_node: {category: infra, action: hold, confidence: 0.5}
+
 # 표에 없는 Xid
 unmatched: {category: hw, action: hold, confidence: 0.3}
 

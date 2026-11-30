@@ -522,6 +522,26 @@ def test_oom_without_lifecycle_is_hold(env):
     assert fake.sent[0]["payload"]["suggested_action"] == "hold"
 
 
+# ---------- 쫓겨난(Evicted) Pod: infra로 내고 노드를 싣는다 (GPU-191) ----------
+def test_evicted_job_failure_is_published_as_infra_with_the_node(env):
+    pipe, fake, _ = env
+    found = pipe.enrich
+    pipe.enrich = lambda s: replace(found(s), evicted="pod", node="n7")
+    assert pipe.handle(job_failed(), at(45)) == p.PUBLISHED
+    payload = fake.sent[0]["payload"]
+    assert (payload["category"], payload["suggested_action"], payload["node"], payload["source"]) == \
+        ("infra", "restart_in_place", "n7", "pod")
+
+
+def test_evicted_from_a_pressured_node_is_published_as_hold(env):
+    pipe, fake, _ = env
+    found = pipe.enrich
+    pipe.enrich = lambda s: replace(found(s), evicted="node", node="n7")
+    assert pipe.handle(job_failed(), at(45)) == p.PUBLISHED
+    payload = fake.sent[0]["payload"]
+    assert (payload["category"], payload["suggested_action"]) == ("infra", "hold")
+
+
 # ── 스트래글러 (3.3절). T0 = 느려지기 시작한 시각, 알람은 10분 뒤부터 온다
 
 def straggler(rank=3, ts=T0, generation=GEN):

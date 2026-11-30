@@ -38,12 +38,14 @@ class Rules:
         ignore = self.table["ignore"]
         return s.xid in ignore["xid"] or s.exit_code in ignore["exit_code"] or s.reason in ignore["reason"]
 
-    def judge(self, s: Signal, collector_healthy: bool, oom: bool = False, worth: bool = True) -> Verdict | None:
+    def judge(self, s: Signal, collector_healthy: bool, oom: bool = False, worth: bool = True,
+              evicted: str | None = None) -> Verdict | None:
         """None = 이벤트를 만들지 않는다. oom = 신호 밖(trainer 로그)에서 메모리 부족을 확인했다.
-        worth = 스트래글러를 옮길 만하다(straggler_evidence). 아니면 category는 두고 hold."""
+        worth = 스트래글러를 옮길 만하다(straggler_evidence). 아니면 category는 두고 hold.
+        evicted = 그 작업의 Pod가 쫓겨났다("pod" = 그 Pod의 한도 초과, "node" = 노드 압박). enrich.py가 찾는다."""
         if self.ignored(s):
             return None
-        v = self._match(s, oom) or self.unmatched(s)
+        v = self._match(s, oom, evicted) or self.unmatched(s)
         if s.signal == "straggler" and not worth:
             v = replace(v, action="hold")
         if not collector_healthy and v.category != "site":
@@ -55,7 +57,7 @@ class Rules:
         down = self.table["collector_down"]
         return replace(v, action=down["action"], confidence=float(down["confidence"]))
 
-    def _match(self, s: Signal, oom: bool = False) -> Verdict | None:
+    def _match(self, s: Signal, oom: bool = False, evicted: str | None = None) -> Verdict | None:
         if s.signal == "xid":
             for row in self.table["xid"]:
                 if s.xid in row["xids"]:
@@ -63,6 +65,8 @@ class Rules:
             return None
         if s.signal in EXIT_SIGNALS and (oom or s.reason == "OOMKilled"):
             return _verdict(self.table["oom"])
+        if s.signal in EXIT_SIGNALS and evicted:
+            return _verdict(self.table["evicted_node" if evicted == "node" else "evicted"])
         return _verdict(self.table["signal"][s.signal])
 
     def straggler_evidence(self, node: str, duration: int, remaining_steps: int | None,

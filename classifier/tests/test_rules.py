@@ -160,3 +160,32 @@ def test_straggler_without_inputs_has_no_evidence_and_holds(remaining, steps):
 
 def test_worth_does_not_touch_other_signals():
     assert rules.judge(signal(xid=79), True, worth=False).action == "isolate_migrate"
+
+
+# ---------- 쫓겨난(Evicted) Pod: 줄이 없는 장애라 Pod 상태로 가른다 (GPU-191) ----------
+JOB_FAILED = dict(signal="job_failed", source="pod", node=None, job_id="3f9a1c2e", generation=3)
+
+
+def test_evicted_for_its_own_limit_is_infra_and_restarts():
+    # 볼륨 한도 초과: 다시 띄우면 볼륨이 비워진다(11/30 주입 ⑫에서 같은 노드 재시작으로 복구)
+    v = rules.judge(signal(**JOB_FAILED), True, evicted="pod")
+    assert (v.category, v.action, v.confidence, v.matched) == ("infra", "restart_in_place", 0.8, True)
+
+
+def test_evicted_from_a_node_under_pressure_is_held():
+    # 노드 디스크 · 메모리 부족: 같은 노드에 다시 띄우면 또 쫓겨난다. 컨트롤러는 Pod 사건을 다른 노드로 못 보낸다
+    v = rules.judge(signal(**JOB_FAILED), True, evicted="node")
+    assert (v.category, v.action, v.confidence) == ("infra", "hold", 0.5)
+
+
+def test_oom_wins_over_evicted():
+    assert rules.judge(signal(**JOB_FAILED), True, oom=True, evicted="pod").action == "refuse"
+
+
+def test_evicted_does_not_touch_other_signals():
+    assert rules.judge(signal(xid=79), True, evicted="pod").action == "isolate_migrate"
+
+
+def test_evicted_with_collector_down_is_hold():
+    v = rules.judge(signal(**JOB_FAILED), False, evicted="pod")
+    assert (v.category, v.action) == ("infra", "hold")

@@ -1,5 +1,6 @@
 """신호에 없는 값을 Mimir에서 채운다 (docs/fault-event.md 2절 job_id · collector_healthy).
 작업 실패(job_failed)만 Loki도 본다: 죽은 Pod가 지워져 지표에 없으므로 trainer 로그에서 죽은 노드를 찾는다(GPU-288).
+작업 실패는 그 작업의 Pod가 쫓겨났는지(Evicted)도 본다: 쫓겨난 Pod는 로그에 원인 줄을 남기지 않는다(GPU-191).
 Pod 종료 · 작업 실패는 같은 로그에서 GPU 메모리 부족 줄도 찾는다. 있으면 재시도 없이 실패로 확정한다(GPU-222).
 
 EKS API를 부르지 않는다. 각 클러스터의 kube-state-metrics · up 지표가 remote_write로 Mimir에 와 있다.
@@ -106,9 +107,13 @@ class Enricher:
             node, line = oom or self._trainer_line(s, s.job_id, s.generation, FAILED_LINE) or (None, None)
             if node is None and oom is None:    # 실패 줄은 노드를 찾으려고 보는 것이라 노드 라벨이 없으면 쓰지 않는다
                 line = None
+            evicted = None if oom else self._evicted(s)     # 메모리 부족이 먼저다(rules.py). 그때는 묻지 않는다
+            if evicted:     # 원인은 쫓겨난 Pod다. 다른 랭크의 실패 줄(결과)이 아니라 그 Pod의 노드를 싣는다
+                (node, kind), line = evicted, None
             return Context(az=self._az(s, at=s.ts, node=node) if node else UNKNOWN_AZ,
                            collector_healthy=self._collector_healthy(s, node_path=False),
-                           job_id=s.job_id, generation=s.generation, node=node, log_line=line, oom=oom is not None)
+                           job_id=s.job_id, generation=s.generation, node=node, log_line=line, oom=oom is not None,
+                           evicted=kind if evicted else None)
         if s.signal == "straggler":     # 작업 · 세대 · 노드는 알람에 있다(trainer 지표 라벨)
             return Context(az=self._az(s), collector_healthy=self._collector_healthy(s), job_id=s.job_id,
                            generation=s.generation, gpu_uuid=self._gpu_uuid(s), step_seconds=self._step_seconds(s))
@@ -143,6 +148,27 @@ class Enricher:
             log("enrich.failed", what="nodes_not_ready", reason=str(e), cluster=cluster, job_id=job_id)
             return None
         return tuple(sorted(n for r in rows if (n := r.get("node"))))
+
+    def _evicted(self, s: Signal) -> tuple[str | None, str] | None:
+        """그 작업 · 세대의 Pod 가운데 최근 10분 안에 쫓겨난(Evicted) 것이 있으면 (그 노드, "pod" | "node"). 없거나 조회 실패면 None.
+        쫓겨난 Pod는 곧 지워지고 종료 시각 지표가 없어 Pod 종료 알람이 못 본다(11/30 주입 ⑫) → 작업 실패를 판정할 때 지금 시각으로 묻는다.
+        "node" = 그 노드가 같은 10분 안에 디스크 · 메모리 압박이었다(같은 노드에 다시 띄우면 또 쫓겨난다). 압박을 못 물어봤어도 "node".
+        쫓겨난 Pod가 여러 노드에 있으면 노드는 비운다."""
+        c = _q(s.cluster)
+        rows = self._try("evicted", s,
+                         f'group by (node) (last_over_time(kube_pod_info{{cluster="{c}", namespace="training"}}[10m])'
+                         f' and on (namespace, pod) last_over_time(kube_pod_labels{{cluster="{c}", namespace="training",'
+                         f' label_devoops_job_id="{_q(s.job_id)}", label_devoops_generation="{s.generation}"}}[10m])'
+                         f' and on (namespace, pod) (max_over_time(kube_pod_status_reason{{cluster="{c}",'
+                         f' namespace="training", reason="Evicted"}}[10m]) == 1))', None)
+        nodes = sorted({n for r in rows or [] if (n := r.get("node"))})
+        if not nodes:
+            return None
+        pressured = self._try("node_pressure", s,
+                              f'group by (node) (max_over_time(kube_node_status_condition{{cluster="{c}",'
+                              f' condition=~"DiskPressure|MemoryPressure", status="true"}}[10m]) == 1)', None)
+        under = pressured is None or any(r.get("node") in nodes for r in pressured)
+        return (nodes[0] if len(nodes) == 1 else None), ("node" if under else "pod")
 
     def _try(self, what: str, s: Signal, expr: str, at: datetime | None) -> list[dict[str, Any]] | None:
         try:
