@@ -1,5 +1,6 @@
 """웹훅 JSON을 넣으면 이벤트가 나오는지 끝에서 끝까지 본다 (Kafka는 가짜 프로듀서)."""
 import json
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -325,3 +326,19 @@ def test_forward_refuses_bad_address(monkeypatch):
     with pytest.raises(HTTPException) as e:
         forward("169.254.169.254:80", {"alerts": []})
     assert e.value.status_code == 503
+
+
+def test_otlp_endpoint_turns_tracing_on(monkeypatch, capsys):
+    """OTLP_ENDPOINT가 있을 때만 trace를 보낸다. 보낼 곳이 죽어 있어도 발행은 그대로다."""
+    for name in ("KAFKA_BOOTSTRAP", "REQUIRE_KAFKA", "MIMIR_URL", "OTLP_ENDPOINT"):
+        monkeypatch.delenv(name, raising=False)
+    assert pipeline_from_env()[0].tracer is None
+    monkeypatch.setenv("OTLP_ENDPOINT", "http://127.0.0.1:9")       # 닫힌 포트
+    pipeline, _ = pipeline_from_env()
+    assert pipeline.tracer is not None
+    client = TestClient(create_app(pipeline))
+    assert post(client, alert(ts(30))).json() == {"published": 1}
+    deadline = time.monotonic() + 5
+    while pipeline.trace_failed._value.get() == 0 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert pipeline.trace_failed._value.get() == 1
