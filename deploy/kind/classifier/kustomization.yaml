@@ -26,4 +26,5 @@ patches:
                 env:
                   - {name: KAFKA_BOOTSTRAP, value: "kafka:9092"}
                   - {name: MIMIR_URL, value: "http://172.30.0.35:9009"}
+                  - {name: OTLP_ENDPOINT, $patch: delete}      # kind에는 Tempo가 없다 → trace를 끈다
                   - {name: ENABLED_SIGNALS, value: "xid,pod_exit,node_lost"}   # 9단계(GPU 노드 소실). 운영 값은 Gitops

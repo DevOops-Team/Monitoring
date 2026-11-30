@@ -5,7 +5,7 @@
 
 - 위치: 온프레 모니터링 클러스터(ADR-18 · ADR-29), 코드 `classifier/`(Python · FastAPI)
 - 판정은 표(룰)로만 한다. 표에 없는 신호는 `hold`로 내고, 나중에 모델을 꽂을 자리 하나만 둔다(5절)
-- 이번 범위 밖: 원인 알람 룰(Loki Xid 룰 · DCGM 룰), 스트래글러 판정, 실 클러스터 배포, Tempo span 전송, 2중화
+- 이번 범위 밖: 원인 알람 룰(Loki Xid 룰 · DCGM 룰), 스트래글러 판정, 실 클러스터 배포, 2중화
 - 검증: 단위 테스트 `classifier/tests/`, kind 종단 검증 `scripts/classifier-e2e-kind.sh`(런북 `deploy/README.md` 「분류기」). 실 클러스터에는 아직 올리지 않았다
 
 ## 1. 흐름
@@ -28,6 +28,7 @@ Alertmanager 웹훅 ─▶ signals ─▶ enrich ─▶ intended ─▶ rules �
 | `publish.py` | v1 스키마 검증 → 봉투 → Kafka 발행(6절) |
 | `pipeline.py` | 위 단계를 알람 1건마다 순서대로 부르고 결과를 카운터 `classifier_alerts_total{outcome}`로 센다 |
 | `app.py` | `POST /alerts` · `/healthz` · `/metrics`. Kafka 전달에 실패한 알람이 있으면 503을 돌려줘 Alertmanager가 다시 보내게 한다(이미 낸 것은 중복 제거로 걸러짐). 대장이 아니면 받은 웹훅을 대장에게 넘긴다(7.1절) |
+| `trace.py` | 발행한 사건 1건을 trace 1개(span 3개)로 만들어 Tempo로 보낸다(6.1절). 판정 · 발행과는 따로 돈다 |
 | `lease.py` | 대장 선출. 쿠버네티스 Lease를 잡은 Pod 하나만 위 흐름을 돈다(7.1절) |
 
 `enrich.py`가 묻는 것 (site 신호는 작업 목록만 묻는다: `collector_healthy=false` · `az=unknown`. node_lost는 그 노드의 작업 목록 · 신호 시각의 `az` · 클러스터 수집 경로(Agent · 게이트웨이, 그 노드의 Fluent Bit은 빼고)):
@@ -195,6 +196,23 @@ Alertmanager 웹훅 ─▶ signals ─▶ enrich ─▶ intended ─▶ rules �
 
 - 파티션 키는 `node`(site는 `cluster`), 헤더 `rule_version`은 `rules.yaml`의 git SHA 앞 7자.
 - 프로듀서 설정은 감시기와 같다: `acks=all` · `enable.idempotence=true`.
+
+### 6.1 trace (2026-11-30, GPU-325)
+
+발행에 성공한 사건 1건마다 trace 1개를 Tempo로 보낸다. trace-id는 사건의 `event_id`다. 감지와 분류에 각각 몇 초가 걸렸는지가 사건마다 남는다.
+
+| span | 시작 → 끝 | 무엇이 들어 있나 | 속성 |
+|---|---|---|---|
+| `gpu.fault` (뿌리) | 원본 신호 시각(`ts`) → 발행 완료 | 사건 전체. span-id가 사건 `traceparent`의 parent-id라서, 받는 쪽이 `traceparent`를 부모로 span을 내면 이 아래에 달린다 | `cluster` · `node` · `job_id` · `generation` · `source` · `category` · `suggested_action` · `dedup_key` · `alert` · `type` |
+| `detect` | 원본 신호 시각 → 분류기가 그 알람을 처음 받은 시각 | 수집 + 룰 평가 + Alertmanager | `alert` |
+| `classify` | 처음 받은 시각 → 발행 완료 | 대기(Pod 종료 30초 · 노드 사건 대기) + Mimir · Loki 조회 + 판정 + Kafka | `correlated`(묶은 신호 수) · `waited`(대기했는가) |
+
+- **안 내는 것**: 중복 · 흡수 · 무시 · 의도된 종료로 버린 알람. 사건이 안 나갔으면 trace도 없다. 사이트 장애처럼 알람 1건이 사건 여러 건이 되면 trace도 사건마다 하나다
+- **처음 받은 시각**: 대기 중에 Alertmanager가 같은 알람을 다시 보내도 바꾸지 않는다. Kafka 전달 실패로 다시 받은 알람은 다시 받은 시각이 된다
+- **보내는 방법**: OTLP/HTTP JSON을 `OTLP_ENDPOINT`(운영 `http://tempo-distributor.monitoring.svc:4318`)의 `/v1/traces`로 직접 보낸다. OpenTelemetry SDK는 쓰지 않는다 — trace-id와 뿌리 span-id가 이미 정해진 값이고 시작 시각이 과거라서다
+- **판정을 막지 않는다**: 발행이 끝난 뒤 큐(100건)에 넣고 별도 스레드가 보낸다(제한 3초). 큐가 찼거나 전송이 실패하면 버리고 `classifier_trace_export_failed_total`과 로그 `trace.export_failed`만 남긴다. 다시 보내지 않는다
+- **끄기**: `OTLP_ENDPOINT`가 없으면 아무것도 안 한다(로컬 · 테스트 · kind)
+- 복구 컨트롤러 · relocator는 아직 span을 내지 않는다(요청함). 그 전까지 trace에는 분류기 구간만 있다
 
 ## 7. 상태와 재시작
 

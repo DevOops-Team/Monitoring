@@ -735,3 +735,43 @@ def test_exit_is_not_delayed_when_nodes_are_ready_or_unknown(answer):
     pipe.handle(job_failed(), at(10))
     pipe.flush(at(30))
     assert [m["payload"]["suggested_action"] for m in fake.sent] == ["restart_in_place"]
+
+
+# --- trace (GPU-325): 발행한 사건만, 알람을 처음 받은 시각과 함께 넘긴다 ---
+
+def traced(pipe):
+    calls = []
+    pipe.tracer = lambda event, alert, type_, received, waited: calls.append((event, alert, type_, received, waited))
+    return calls
+
+
+def test_trace_gets_first_arrival_of_a_waited_signal(env):
+    pipe, fake, _ = env
+    calls = traced(pipe)
+    pipe.handle(pod_exit(), at(10))
+    pipe.handle(pod_exit(), at(12))             # 재전송은 처음 받은 시각을 바꾸지 않는다
+    assert calls == []                          # 기다리는 동안에는 낸 사건이 없다
+    pipe.flush(at(30))
+    ((event, alert, type_, received, waited),) = calls
+    assert event == fake.sent[0]["payload"] and (alert, type_) == ("TrainerExited", fake.sent[0]["type"])
+    assert (received, waited) == (at(10), True)
+
+
+def test_trace_of_an_immediate_event_arrives_now(env):
+    pipe, _, _ = env
+    calls = traced(pipe)
+    assert pipe.handle(xid(), at(20)) == p.PUBLISHED
+    assert pipe.handle(xid(), at(21)) == p.DUPLICATE            # 중복은 trace가 없다
+    ((_, alert, _, received, waited),) = calls
+    assert (alert, received, waited) == ("GpuXid", at(20), False)
+
+
+def test_trace_failure_does_not_change_the_outcome(env):
+    pipe, fake, _ = env
+
+    def boom(*_):
+        raise RuntimeError("trace broke")
+
+    pipe.tracer = boom
+    assert pipe.handle(xid(), at(20)) == p.PUBLISHED and len(fake.sent) == 1
+    assert pipe.trace_failed._value.get() == 1
