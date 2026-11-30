@@ -6,6 +6,7 @@
   MIMIR_URL        예 http://mimir:9009. 없으면 수집 경로를 확인할 수 없어 전부 hold로 낸다
   LOKI_URL         예 http://loki:3100. trainer 로그에서 작업 실패 사건의 죽은 노드와 GPU 메모리 부족 줄을 찾는다.
                    없으면 노드 없이, 메모리 부족은 종료 사유(OOMKilled)로만 판정한다
+  OTLP_ENDPOINT    예 http://tempo-distributor:4318. 있으면 발행한 사건마다 trace를 보낸다(trace.py). 없으면 안 보낸다
   RULE_VERSION     rules.yaml의 git SHA 앞 7자 (이미지 빌드 때 넣음). Kafka 헤더로 나간다
   LEASE_NAME       대장 선출에 쓸 Lease 이름. 있으면 Lease를 잡은 Pod만 알람을 처리한다(7절). 없으면 혼자 도는 것으로 본다
   POD_IP           LEASE_NAME과 같이 쓴다. 대기 쪽이 받은 알람을 넘겨줄 대장 주소로 Lease에 적힌다
@@ -26,7 +27,7 @@ from typing import Any, Callable
 from fastapi import Body, FastAPI, HTTPException, Request, Response
 from prometheus_client import CONTENT_TYPE_LATEST, Gauge, generate_latest
 
-from . import dedup, intended
+from . import dedup, intended, trace
 from . import pipeline as p
 from .enrich import Enricher, loki_first_line, mimir_query
 from .event import Context
@@ -59,13 +60,32 @@ def pipeline_from_env() -> tuple[p.Pipeline, Callable[[], None]]:
     loki = os.environ.get("LOKI_URL")
     enrich = Enricher(mimir_query(mimir), loki_first_line(loki) if loki else None) if mimir else _unknown_context
     signals = enabled_signals()
-    p.log("startup", kafka=bootstrap or "stdout", mimir=mimir or "none", loki=loki or "none", signals=sorted(signals))
+    p.log("startup", kafka=bootstrap or "stdout", mimir=mimir or "none", loki=loki or "none", signals=sorted(signals),
+          otlp=os.environ.get("OTLP_ENDPOINT") or "none")
     lifecycle = intended.Lifecycle()
     pipeline = p.Pipeline(Rules.load(), Publisher(producer, os.environ.get("RULE_VERSION", "dev")), enrich, lifecycle,
                           signals, enrich.nodes_not_ready if mimir else None)
+    otlp = os.environ.get("OTLP_ENDPOINT")
+    if otlp:
+        pipeline.tracer = tracer(trace.http_send(otlp), pipeline)
     if not bootstrap:
         return pipeline, lambda: None
     return pipeline, lambda: restore_from_kafka(bootstrap, pipeline, lifecycle)
+
+
+def tracer(send: Callable[[dict[str, Any]], None], pipeline: p.Pipeline):
+    """발행 직후 불린다. 끝 시각을 지금으로 찍어 큐에 넣기만 하고 돌아온다(전송은 별도 스레드)."""
+    def failed(reason: str) -> None:
+        pipeline.trace_failed.inc()
+        p.log("trace.export_failed", reason=reason)
+
+    exporter = trace.Exporter(send, failed)
+
+    def submit(event: dict[str, Any], alert: str, type_: str, received: datetime, waited: bool) -> None:
+        exporter.submit(trace.build(event, alert=alert, type_=type_, received_at=received,
+                                    published_at=datetime.now(timezone.utc), waited=waited))
+
+    return submit
 
 
 def restore_from_kafka(bootstrap: str, pipeline: p.Pipeline, lifecycle: intended.Lifecycle) -> None:

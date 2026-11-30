@@ -291,6 +291,13 @@ Alertmanager가 보낸 원인 알람을 판정해 Kafka `gpu.fault`로 낸다. �
 
 분류기 자체를 볼 지표(`/metrics`): `classifier_alerts_total{outcome}` · `classifier_events_published_total` · `classifier_lifecycle_healthy`(0이면 Pod 종료 신호가 전부 `hold`로 나간다) · `classifier_pending_pod_exits` · `classifier_leader`(1 = 대장. 대기 쪽은 0이고 `classifier_lifecycle_healthy`도 0이다). 모니터링 클러스터 Agent가 긁어(`job="classifier"`) Mimir에서 조회한다. 이상 알람은 위 「알람이 울리면」.
 
+**사건의 trace 보기**(11/30, GPU-325): 분류기가 발행한 사건마다 trace 1개를 Tempo로 보낸다(span `gpu.fault` · `detect` · `classify`, 뜻은 `docs/classifier.md` 6.1절). trace-id = 사건의 `event_id`다.
+
+- `event_id`는 분류기 로그 `event.published`나 `gpu.fault` 메시지에서 얻는다
+- Grafana → Explore → 데이터소스 Tempo → TraceQL 칸에 `event_id`를 그대로 넣는다. 작업으로 찾으려면 `{ resource.service.name = "classifier" && span.job_id = "<작업 ID>" }`
+- 맥에서 직접 조회는 안 된다. Tempo 조회 포트(3200)는 `172.30.0.35`에 열려 있지 않다(OTLP 4317 · 4318만). 필요하면 `kubectl get --raw "/api/v1/namespaces/monitoring/services/tempo-query-frontend:3200/proxy/api/traces/<event_id>"`
+- trace가 안 보이면 `classifier_trace_export_failed_total`이 올랐는지, 분류기 시작 로그 `startup`의 `otlp`가 `none`이 아닌지 본다. trace가 없어도 판정 · 발행에는 영향이 없다
+
 ## 수집 층 (`deploy/cluster-common/` + 클러스터별 폴더) — 관리 클러스터 · EKS · 모니터링 클러스터(Fluent Bit만)에 올리는 것
 
 저장소(위)가 아니라 **클러스터마다 하나씩 붙이는 쪽**. 배치 규약과 이유는 `docs/worker-agents.md`.
