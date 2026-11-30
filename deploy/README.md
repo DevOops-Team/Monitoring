@@ -138,7 +138,7 @@ Alertmanager가 뜨면: healthchecks.io 체크가 Up, `http://172.30.0.35:9093`�
 | `postgres` | PostgreSQL | DB 접속(pg_up) · 연결 수(상태 · 사용자별) · 잠금 · 트랜잭션 · 캐시 적중률 · gpuf_data 테이블 크기 · 삽입 속도 · 죽은 행 · WAL · 체크포인트 | - |
 | `gpu` | GPU | dcgm-exporter 지표를 노드 · GPU별로: 온도와 한계 3단(최대 동작 · 감속 · 차단) · 감속 사유 · 감속 시간 비율 · ECC · 페이지 폐기 · Xid(지표 + 커널 로그) · 사용률 · 메모리 · 전력 · 클럭 · PCIe 재시도 (MON-STD-01 ~ 05) | cluster · node |
 | `training-jobs` | 학습 작업 | trainer :8000 지표를 작업 · 세대 · 랭크별로: 단계 · 현재 step과 체크포인트 step · 스텝 시간(평균) · loss · 스트래글러 비율(1.5 · 2.0 선) · 랭크별 계산 · 통신 · 데이터 대기 (MON-STD-08) | cluster · job_id · generation |
-| `kueue` | Kueue | 관리 클러스터 + EKS의 큐: 대기 · 입장 Workload · 입장 못 한 사유 · GPU 쿼터 사용 · 입장 대기 · 실행 시간 · LocalQueue. 리더 Pod 지표만 읽는다 | cluster |
+| `kueue` | Kueue | 관리 클러스터 + EKS의 큐: 대기 · 입장 Workload · 쿼터 예약으로 차례가 미뤄진 Workload · 입장 못 한 사유 · GPU 쿼터 사용 · 입장 대기 · 실행 시간 · LocalQueue. 리더 Pod 지표만 읽는다 | cluster |
 | `failover` | 장애 복구 | 장애 1건마다 감지 · 분류 · 복구 시간(PostgreSQL `data.v_incidents`) · HOLD 목록(`data.v_recovery_held`) · 복구 컨트롤러 Ready · 재시작 · `gpu.fault` 소비 지연 · 분류기 처리 현황 · 펜싱 하트비트 (MON-STD-25 · 27 · 28 · 29) | - |
 
 - **화면에서 고친 것은 저장되지 않는다**(`allowUiUpdates: false`). 고치는 흐름: 화면에서 편집 → 「Export → JSON」 → 레포 파일 교체 → 커밋 → 적용
@@ -344,6 +344,20 @@ curl -sG "http://$V:9009/prometheus/api/v1/query" --data-urlencode 'query=kueue_
 확인:
 ```bash
 curl -sG "http://$V:9009/prometheus/api/v1/query" --data-urlencode 'query=kube_customresource_multikueuecluster_info{cluster="onprem-manager"}'   # eks-a · b · c 3줄, 펜싱된 것만 fenced="true"
+```
+
+### 쿼터 예약으로 차례가 미뤄진 Workload (11/30, GPU-251)
+
+디스패처의 쿼터 예약(ADR-41, K8s `scheduling/dispatcher/quota_hold.py`)은 오래 굶은 잡이 먼저 쿼터를 받도록 다른 대기 잡의 차례를 잠시 미룬다. 미룰 때 그 Workload에 `spec.active=false`와 어노테이션 `devoops/held-for`(지켜 주는 잡의 `namespace/name`) · `devoops/held-at`을 한 번에 붙이고, 굶던 잡이 쿼터를 받으면 되돌린다. `active=false`인 잡은 `kueue_pending_workloads`에서 빠지므로 관리 클러스터 KSM이 따로 지표로 낸다(`manager-cluster/ksm-custom-resources.yaml`).
+
+- 미뤄진 Workload만 한 줄 `kube_customresource_workload_held_time{name, namespace, queue, held_for, active}`, 값 = 미룬 시각(초). `held-at`이 없는 Workload는 줄이 없다
+- **조회할 때 `active="false"`를 같이 건다.** 해제 도중 어노테이션만 남은 순간은 `active="true"`로 나온다. backoff 초과처럼 `held-for` 없이 비활성인 잡은 줄이 없다(kind에서 Workload 4개로 확인)
+- 「Kueue」 대시보드의 타일 「차례 미룸」과 표 「차례 미룸 (쿼터 예약)」이 이 지표를 쓴다. 고장이 아니라서 알림 룰은 없다
+- KSM 권한에 `workloads` 읽기를 overlay에서 더했다
+
+확인:
+```bash
+curl -sG "http://$V:9009/prometheus/api/v1/query" --data-urlencode 'query=kube_customresource_workload_held_time{cluster="onprem-manager", active="false"}'   # 미뤄진 잡마다 1줄, 없으면 빈 결과
 ```
 
 ### 모니터링 클러스터 자신의 로그 (`monitoring-cluster/logs`)
@@ -709,14 +723,17 @@ kubectl -n monitoring delete pod xid-test       # 끝나면 지운다
 
 주입: AWS FIS 액션 `aws:ec2:send-spot-instance-interruptions`(ADR-33)를 학습 Pod가 도는 GPU 노드의 인스턴스에, 예고 시간 2분으로. 시작한 시각을 적는다(T0). FIS는 주입 즉시 rebalance 권고도 보낸다.
 
-**FIS 실행 역할이 아직 없다**(11/29 IaC 레포에 FIS 관련 리소스 없음). 실험은 사람 권한이 아니라 FIS가 맡는 역할로 돈다 → 주입 전에 IaC(Terraform)로 만든다(손으로 만들지 않는다, 인프라 담당 박기현과): 신뢰 대상 `fis.amazonaws.com`, 권한 `ec2:SendSpotInstanceInterruptions` · `ec2:DescribeInstances`. 아래 명령은 **실행 전이라 미검증**이다.
+FIS 실행 역할은 IaC가 만든다(`terraform/live/base/fis.tf`, 설명 `terraform/docs/FIS-SPOT.md`, 11/30 생성 확인): `arn:aws:iam::947027666399:role/devoops-prod-fis-spot-interruptions`. 실험은 사람 권한이 아니라 이 역할로 돈다.
+이 역할은 **태그가 맞는 스팟 인스턴스에만** 예고를 보낼 수 있다: `Project=devoops` · `Environment=prod` · `EKSCluster=devoops-prod-eks-(a|b|c)` · `NodeRole=training|spare`. 대상 인스턴스에 이 태그가 붙어 있는지 주입 전에 본다(아래 두 번째 명령). 아래 명령은 **실행 전이라 미검증**이다.
 
 ```bash
 NODE=<학습 Pod가 있는 GPU 노드 이름>
 ID=$(aws ec2 describe-instances --profile devoops --region us-east-2 \
   --filters "Name=private-dns-name,Values=$NODE" --query 'Reservations[].Instances[].InstanceId' --output text); echo $ID
+aws ec2 describe-instances --profile devoops --region us-east-2 --instance-ids $ID \
+  --query 'Reservations[].Instances[].[InstanceLifecycle, Tags[?Key==`Project`||Key==`Environment`||Key==`EKSCluster`||Key==`NodeRole`]]' --output json   # spot + 태그 4개
 cat > /tmp/spot-fis.json <<JSON
-{"description":"GPU-219 spot notice","roleArn":"<FIS 실행 역할 ARN>","stopConditions":[{"source":"none"}],
+{"description":"GPU-219 spot notice","roleArn":"arn:aws:iam::947027666399:role/devoops-prod-fis-spot-interruptions","stopConditions":[{"source":"none"}],
  "targets":{"spot":{"resourceType":"aws:ec2:spot-instance","resourceArns":["arn:aws:ec2:us-east-2:947027666399:instance/$ID"],"selectionMode":"ALL"}},
  "actions":{"interrupt":{"actionId":"aws:ec2:send-spot-instance-interruptions","parameters":{"durationBeforeInterruption":"PT2M"},"targets":{"SpotInstances":"spot"}}}}
 JSON
