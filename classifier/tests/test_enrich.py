@@ -162,7 +162,8 @@ def test_job_failed_takes_job_from_the_alert_and_checks_cluster_collectors_only(
     mimir = FakeMimir(up=UP[:2])
     ctx = Enricher(mimir)(s)
     assert (ctx.job_id, ctx.generation, ctx.collector_healthy, ctx.az) == ("3f9a1c2e", 3, True, "unknown")
-    assert all("fluent-bit" not in e and "kube_pod_labels" not in e for e, _ in mimir.calls)
+    # 작업을 찾는 조회(label_devoops_job_id!="")는 없다. 쫓겨난 Pod 조회는 알람의 작업 값으로 묻는다
+    assert all("fluent-bit" not in e and 'label_devoops_job_id!=""' not in e for e, _ in mimir.calls)
     assert Enricher(FakeMimir(up=UP[:1]))(s).collector_healthy is False
 
 
@@ -326,3 +327,58 @@ def test_nodes_not_ready_lists_the_jobs_nodes_that_are_not_ready():
 def test_nodes_not_ready_is_empty_when_all_ready_and_none_when_the_query_fails():
     assert Enricher(FakeMimir()).nodes_not_ready("eks-a", "3f9a1c2e", 3) == ()
     assert Enricher(FakeMimir(kube_node_status_condition=RuntimeError("down"))).nodes_not_ready("eks-a", "3f9a1c2e", 3) is None
+
+
+# ---------- 작업 실패: 쫓겨난(Evicted) Pod를 Mimir에서 찾는다 (GPU-191) ----------
+# 쫓겨난 Pod는 로그에 원인 줄이 없고(11/30 주입 ⑫) 종료 시각 지표도 없어 Pod 종료 알람이 못 본다
+EVICTED = [{"node": "n7", "__value__": 1.0}]
+PRESSURE = [{"node": "n7", "__value__": 1.0}]
+
+
+def test_job_failed_with_an_evicted_pod_takes_its_node():
+    mimir = FakeMimir(kube_pod_status_reason=EVICTED, kube_node_status_condition=[], up=UP[:2],
+                      kube_node_labels=[{"label_topology_kubernetes_io_zone": "us-east-2b", "__value__": 1.0}])
+    ctx = Enricher(mimir, FakeLogs(None))(signal(**JOB_FAILED))
+    assert (ctx.evicted, ctx.node, ctx.log_line, ctx.az, ctx.oom) == ("pod", "n7", None, "us-east-2b", False)
+    expr, at = next((e, t) for e, t in mimir.calls if "kube_pod_status_reason" in e)
+    assert at is None and 'reason="Evicted"' in expr and "[10m]" in expr      # 지금 시각에서 최근 10분(Pod는 곧 지워진다)
+    assert 'label_devoops_job_id="3f9a1c2e"' in expr and 'label_devoops_generation="3"' in expr
+
+
+def test_evicted_from_a_node_under_pressure_is_marked_node():
+    mimir = FakeMimir(kube_pod_status_reason=EVICTED, kube_node_status_condition=PRESSURE, up=UP[:2])
+    assert Enricher(mimir)(signal(**JOB_FAILED)).evicted == "node"
+    expr = next(e for e, _ in mimir.calls if "kube_node_status_condition" in e)
+    assert "DiskPressure|MemoryPressure" in expr and 'status="true"' in expr
+
+
+def test_pressure_on_another_node_does_not_count():
+    mimir = FakeMimir(kube_pod_status_reason=EVICTED, kube_node_status_condition=[{"node": "n9", "__value__": 1.0}])
+    assert Enricher(mimir)(signal(**JOB_FAILED)).evicted == "pod"
+
+
+def test_unknown_pressure_is_treated_as_node():
+    """압박 조회가 실패하면 같은 노드에 다시 띄워도 되는지 모른다 → 사람이 보게(hold) 노드 문제로 둔다."""
+    mimir = FakeMimir(kube_pod_status_reason=EVICTED, kube_node_status_condition=TimeoutError("timed out"))
+    ctx = Enricher(mimir)(signal(**JOB_FAILED))
+    assert (ctx.evicted, ctx.node) == ("node", "n7")
+
+
+@pytest.mark.parametrize("answer", [[], TimeoutError("timed out")])
+def test_no_evicted_pod_or_failed_lookup_changes_nothing(answer):
+    logs = FakeLogs(({"k8s_node_name": "n3"}, FAILED_LINE))
+    ctx = Enricher(FakeMimir(kube_pod_status_reason=answer, up=UP[:2]), logs)(signal(**JOB_FAILED))
+    assert (ctx.evicted, ctx.node, ctx.log_line) == (None, "n3", FAILED_LINE)
+
+
+def test_evicted_pods_on_two_nodes_leave_the_node_empty():
+    mimir = FakeMimir(kube_pod_status_reason=EVICTED + [{"node": "n8", "__value__": 1.0}], kube_node_status_condition=[])
+    ctx = Enricher(mimir)(signal(**JOB_FAILED))
+    assert (ctx.evicted, ctx.node) == ("pod", None)
+
+
+def test_oom_wins_over_evicted_and_skips_the_lookup():
+    mimir = FakeMimir(kube_pod_status_reason=EVICTED, up=UP[:2])
+    ctx = Enricher(mimir, FakeLogs(None, oom=({"k8s_node_name": "n3"}, OOM_LINE)))(signal(**JOB_FAILED))
+    assert (ctx.oom, ctx.evicted, ctx.node) == (True, None, "n3")
+    assert all("kube_pod_status_reason" not in e for e, _ in mimir.calls)

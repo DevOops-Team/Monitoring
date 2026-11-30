@@ -20,7 +20,7 @@ Alertmanager 웹훅 ─▶ signals ─▶ enrich ─▶ intended ─▶ rules �
 | 모듈 | 하는 일 |
 |---|---|
 | `signals.py` | 웹훅의 알람 1건을 내부 신호로 바꾼다. `ts`는 annotation `event_ts`만 쓴다(수신 시각 금지). resolved 알람은 버린다 |
-| `enrich.py` | Mimir 조회로 신호에 없는 값을 채운다. 조회가 실패하면 모르는 값으로 둔다(`collector_healthy=false` · `job_id=null`). 아래 표. `job_failed`는 Loki도 조회한다(죽은 노드, 2026-11-26 GPU-288). `pod_exit` · `job_failed`는 같은 로그에서 GPU 메모리 부족 줄도 찾는다(GPU-222) — 신호가 들어오는 길은 그대로 Alertmanager 웹훅 하나다 |
+| `enrich.py` | Mimir 조회로 신호에 없는 값을 채운다. 조회가 실패하면 모르는 값으로 둔다(`collector_healthy=false` · `job_id=null`). 아래 표. `job_failed`는 Loki도 조회한다(죽은 노드, 2026-11-26 GPU-288). `pod_exit` · `job_failed`는 같은 로그에서 GPU 메모리 부족 줄도 찾는다(GPU-222). `job_failed`는 그 작업의 Pod가 쫓겨났는지와 그 노드의 압박 상태도 Mimir에 묻는다(GPU-191, 3.3절) — 신호가 들어오는 길은 그대로 Alertmanager 웹훅 하나다 |
 | `intended.py` | `job.lifecycle`을 읽어 「의도된 종료」 표와 작업별 최신 세대를 유지한다(4절). `job.progress`의 `step` · `total_steps`로 작업 · 세대의 남은 스텝도 기억한다(스트래글러 이득 계산, 3.3절) |
 | `rules.py` · `rules.yaml` | 3절 표로 `category` · `suggested_action` · `confidence`를 정한다 |
 | `dedup.py` | 같은 사건을 한 번만 낸다. 규칙은 fault-event.md 2.1절(±45초 창, 키와 action이 둘 다 같으면 재발행 안 함). `pod_exit`의 대상은 노드가 아니라 Pod 이름이다(같은 노드에서 거의 동시에 끝난 다른 Pod를 삼키지 않게) |
@@ -122,6 +122,8 @@ Alertmanager 웹훅 ─▶ signals ─▶ enrich ─▶ intended ─▶ rules �
 | `pod_exit` | 종료 사유가 `Completed`가 아님, 의도된 종료 아님 | `app` | `restart_in_place` | 0.6 | 반복이어도 그대로 보낸다. 횟수는 컨트롤러만 센다(3회, 4번째는 `REJECTED`) |
 | `pod_exit` | 종료 사유가 `OOMKilled` (컨테이너 메모리 한도) | `app` | `refuse` | 0.9 | 한도는 제출본 값이라 다시 띄워도 같은 자리에서 죽는다 → 재시도 없이 실패 확정(한송이 합의 2026-11-26, GPU-222). 컨트롤러 `NEEDS_CONFIG_FIX` |
 | `pod_exit` · `job_failed` | 그 작업 · 세대 trainer 로그에 `CUDA out of memory` (GPU 메모리, 종료 사유는 `Error`) | `app` | `refuse` | 0.9 | GPU는 전부 T4 16GB라 옮겨도 같다. **Pod 하나가 아니라 작업 전체 로그**를 본다(Pod 종료 사건은 랭크마다 나가는데 한 랭크만 메모리 부족이면 판정이 갈린다). `raw.log_line` = 그 줄. 줄이 없거나 조회가 실패하면 위 행대로. 수집 경로가 죽었거나 `job.lifecycle`을 못 읽으면 `hold`가 우선 |
+| `job_failed` | 그 작업 · 세대의 Pod가 최근 10분 안에 쫓겨남(`Evicted`), 그 노드는 디스크 · 메모리 압박 없음 | `infra` | `restart_in_place` | 0.8 | 2026-11-30 GPU-191. 쫓겨난 Pod는 **로그에 원인 줄이 없고**(`No space left`가 안 찍힌다) `kube_pod_completion_time`도 없어 `FailoverPodExit`가 못 본다 → 작업 실패를 판정할 때 Mimir에 묻는다(`kube_pod_status_reason{reason="Evicted"}`, 지금 시각에서 10분 창 — Pod는 곧 지워진다). `node` = 쫓겨난 Pod의 노드(여러 노드면 null), `raw.log_line`은 null. Pod의 한도 초과(체크포인트 볼륨 등)라 다시 띄우면 볼륨이 비워진다(11/30 주입 ⑫: 같은 노드 재시작으로 복구). 메모리 부족 줄이 같이 있으면 위 `refuse`가 우선. 쫓겨난 Pod가 없거나 조회가 실패하면 아래 행대로 |
+| `job_failed` | 위와 같은데 그 노드가 같은 10분 안에 `DiskPressure` · `MemoryPressure`였음(또는 압박 조회 실패) | `infra` | `hold` | 0.5 | 같은 노드에 다시 띄우면 또 쫓겨난다. 컨트롤러는 `source: pod` 사건을 옛 노드 고정 재시작으로만 처리해(K8s `recovery/policy.py`) 다른 노드로 보내지 못한다 → 사람이 본다. 옮기게 하려면 컨트롤러 변경이 필요하다(한송이와 협의). **이 경우는 실제로 본 적이 없다**(단위 테스트만) |
 | `job_failed` | 관리 클러스터 JobSet이 실패로 끝남, 의도된 종료 아님 | `app` | `restart_in_place` | 0.6 | **작업 · 세대마다 1건.** `pod_exit`와 같은 일을 다른 곳에서 본다: JobSet이 Failed가 되면 MultiKueue가 EKS 쪽 JobSet을 바로 지워 죽은 Pod가 약 14초만 보이고, 수집 15초에 한 번도 안 잡히면 `pod_exit`가 안 온다(11/25 주입에서 워커 `kill -9`를 놓침). 관리 클러스터 JobSet은 Failed로 남아 놓치지 않는다. `node`는 trainer 로그에서 찾는다(2026-11-26 GPU-288, 1절 표): 랭크마다 Pod가 따로 `torchrun`을 돌려 **죽은 Pod의 로그에만** `failed (exitcode: N)` 줄이 남는다. 여러 Pod에 줄이 있으면(전 랭크가 코드 오류로 같이 죽음) 가장 먼저 찍힌 줄의 노드다 — 「먼저 죽은 노드」이지 「원인 노드」라는 뜻은 아니다. 못 찾으면 null. `raw.exit_code`는 채우지 않는다(로그의 `-9`는 시그널 번호라 컨테이너 종료 코드 137과 뜻이 다르다). 같은 (job_id, generation)에 `pod_exit` 사건과 겹치면 먼저 낸 쪽만 사건 |
 
 ## 4. 의도된 종료 거르기
@@ -243,6 +245,7 @@ Pod 2개가 서로 다른 노드에 뜨고, 쿠버네티스 Lease `classifier`�
 - [x] (나 · 한송이) `OOMKilled`를 따로 판정할지 — 2026-11-26 확정 · 구현(GPU-222): 컨테이너 `OOMKilled` · trainer 로그의 `CUDA out of memory`는 `refuse`(3.3절). **남은 것**: `CUDA out of memory` 줄 원문과 `OOMKilled` 사유가 실제로 붙는지를 EKS 주입 ⑥으로 확인 · 컨테이너 OOM인데 Pod가 지워져 사유를 못 본 경우(trainer 로그엔 `exitcode: -9`뿐)는 `restart_in_place`로 나간다
 - [x] `classifier_lifecycle_healthy == 0`이 이어지면 Slack으로 알리는 룰 — `ClassifierLifecycleUnhealthy`(2분), 분류기가 없거나 안 긁히면 `ClassifierDown`(3분). `deploy/monitoring-cluster/storage/mimir/rules/classifier.yml`(11/19, MON-STD-27). 0인 동안 `pod_exit`는 전부 `hold`이고, 메시지 반영 실패로 0이 되면 재시작 전까지 돌아오지 않는다
 - [ ] (나, EKS 테스트) 스트래글러 실측(GPU-296): 학습 중 한 노드에 `nvidia-smi -lgc`로 클럭을 제한 → 10분 뒤 `FailoverStraggler` · 사건의 `straggler_evidence` 값 확인. 이전 비용 C(900초)는 가정값이라 실제 이전 시간을 재서 고친다. 알고 두는 한계: 랭크가 2개면 중앙값이 두 값의 평균이라 3배 넘게 느려야 1.5를 넘는다 · trainer 지표는 사용자 코드가 내는 값이다(영향은 자기 작업의 이전 1회) · 분류기가 사건을 낸 지 1시간 넘어 재시작하면(Kafka 복원 범위) 아직 느린 작업의 사건이 한 번 더 나갈 수 있다 · `ts`가 느려진 시각이라 감지 시간은 10분 이상으로 찍힌다
+- [ ] (나, 다음 EKS) 쫓겨난 Pod 판정을 실제 주입으로 확인(GPU-191): 주입 ⑫(`/ckpt` 채우기)를 다시 해 `gpu.fault`가 `infra` · `node` 채워짐인지. 11/30 데이터로는 조회 함수를 그때 시각으로 다시 돌려 확인했다(⑫ = `infra` · 노드 1개, 강제 종료 · 통신 주입 = 그대로 `app`). 노드 압박으로 쫓겨나는 경우(`hold`)는 주입 수단이 없어 미검증
 - [ ] (나 · 한송이) `pod_exit` 대기 30초를 E2E 실측으로 조정
 - [ ] (김현수) `job.lifecycle` 토픽 보존 기간, rank별 종료 사유 `job.trainer_exited` 도입 여부
 - [x] (나) 종료 코드 75 무시 삭제(11/25, GPU-223): trainer(GPU-244) · Backend jobspec에서 75가 없어져 판정 표 `ignore.exit_code`를 `[0]`으로, 3.1절 · fault-event.md 「이벤트를 만들지 않는 종료」도 고침
