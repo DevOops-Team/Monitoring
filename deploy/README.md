@@ -709,14 +709,17 @@ kubectl -n monitoring delete pod xid-test       # 끝나면 지운다
 
 주입: AWS FIS 액션 `aws:ec2:send-spot-instance-interruptions`(ADR-33)를 학습 Pod가 도는 GPU 노드의 인스턴스에, 예고 시간 2분으로. 시작한 시각을 적는다(T0). FIS는 주입 즉시 rebalance 권고도 보낸다.
 
-**FIS 실행 역할이 아직 없다**(11/29 IaC 레포에 FIS 관련 리소스 없음). 실험은 사람 권한이 아니라 FIS가 맡는 역할로 돈다 → 주입 전에 IaC(Terraform)로 만든다(손으로 만들지 않는다, 인프라 담당 박기현과): 신뢰 대상 `fis.amazonaws.com`, 권한 `ec2:SendSpotInstanceInterruptions` · `ec2:DescribeInstances`. 아래 명령은 **실행 전이라 미검증**이다.
+FIS 실행 역할은 IaC가 만든다(`terraform/live/base/fis.tf`, 설명 `terraform/docs/FIS-SPOT.md`, 11/30 생성 확인): `arn:aws:iam::947027666399:role/devoops-prod-fis-spot-interruptions`. 실험은 사람 권한이 아니라 이 역할로 돈다.
+이 역할은 **태그가 맞는 스팟 인스턴스에만** 예고를 보낼 수 있다: `Project=devoops` · `Environment=prod` · `EKSCluster=devoops-prod-eks-(a|b|c)` · `NodeRole=training|spare`. 대상 인스턴스에 이 태그가 붙어 있는지 주입 전에 본다(아래 두 번째 명령). 아래 명령은 **실행 전이라 미검증**이다.
 
 ```bash
 NODE=<학습 Pod가 있는 GPU 노드 이름>
 ID=$(aws ec2 describe-instances --profile devoops --region us-east-2 \
   --filters "Name=private-dns-name,Values=$NODE" --query 'Reservations[].Instances[].InstanceId' --output text); echo $ID
+aws ec2 describe-instances --profile devoops --region us-east-2 --instance-ids $ID \
+  --query 'Reservations[].Instances[].[InstanceLifecycle, Tags[?Key==`Project`||Key==`Environment`||Key==`EKSCluster`||Key==`NodeRole`]]' --output json   # spot + 태그 4개
 cat > /tmp/spot-fis.json <<JSON
-{"description":"GPU-219 spot notice","roleArn":"<FIS 실행 역할 ARN>","stopConditions":[{"source":"none"}],
+{"description":"GPU-219 spot notice","roleArn":"arn:aws:iam::947027666399:role/devoops-prod-fis-spot-interruptions","stopConditions":[{"source":"none"}],
  "targets":{"spot":{"resourceType":"aws:ec2:spot-instance","resourceArns":["arn:aws:ec2:us-east-2:947027666399:instance/$ID"],"selectionMode":"ALL"}},
  "actions":{"interrupt":{"actionId":"aws:ec2:send-spot-instance-interruptions","parameters":{"durationBeforeInterruption":"PT2M"},"targets":{"SpotInstances":"spot"}}}}
 JSON
