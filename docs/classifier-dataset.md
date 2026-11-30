@@ -105,9 +105,13 @@ Hugging Face(검색어 25개: `nccl` · `xid` · `gpu failure` · `cuda error` �
 | ⑥ OOM 두 가지 | `app` | `CUDA out of memory` · 컨테이너 `OOMKilled` | 미실행 |
 | ⑦ 스트래글러 | 안 씀 (룰 전용) | — | 미실행 |
 | (계획) NaN · 예외 | `app` | traceback | 장애 주입 CLI에 없음 |
-| (계획) NCCL 포트 차단 · 패킷 손실 | `network` | NCCL timeout | 장애 주입 CLI에 없음 |
-| (계획) S3 권한 회수 · 디스크 채우기 | `infra` | `AccessDenied` · `No space left` | 장애 주입 CLI에 없음 |
+| ⑩ 랭크 사이 통신 차단 (버리기 · 끊기) | `network` (줄이 ①과 다를 때만) | 예상: 버리면 죽지 않고 멈춤(줄 없음 → `TrainingStalled`), 끊으면 ①과 같은 NCCL 문구일 수 있다 | 미실행 (절차 11/30) |
+| ⑪ S3 권한 회수 | `infra` | 예상: 학습 중에는 `ckpt-sidecar`의 `AccessDenied`(trainer는 안 죽음), 재시작 뒤 `ckpt-init`의 `init.download_failed` | 미실행 (절차 11/30) |
+| ⑫ 디스크 채우기 (`/ckpt`) | `infra` (줄이 남을 때만) | 예상: `No space left` 줄 없이 Pod `Evicted`(종료 사유 → 룰 몫) | 미실행 (절차 11/30) |
 | (계획) `/dev/kmsg`에 `NVRM: Xid` 줄 | `hw` (`origin: synthetic`) | 합성 Xid 줄 | 장애 주입 CLI에 없음 |
+
+⑩ ~ ⑫의 「예상」은 Data · Backend 코드를 읽고 적은 것이다(사이드카는 업로드 실패로 죽지 않음 · NCCL 소켓 타임아웃 설정 없음 · `/ckpt`는 크기 한도가 있는 emptyDir). 실행하면 실측으로 바꾼다.
+**모델에 넣는 조건**: trainer가 죽고, ①과 다른 줄이 남는 주입만 그 클래스의 학습 데이터로 쓴다. 종료 사유나 멈춤으로만 드러나는 것은 룰 · 기존 알람이 맡는다(ADR-45 v5의 갈림길). ⑪의 줄은 `trainer`가 아니라 `ckpt-init` · `ckpt-sidecar` 컨테이너에 남으므로, 쓰기로 하면 분류기가 읽는 컨테이너 범위(지금 `trainer`만)도 같이 넓혀야 한다.
 
 **①이 미정인 이유**: ADR-45 주입 표는 「rank 하나 SIGKILL」을 `network` 주입으로 적었지만, 분류기 룰(`pod_exit`)은 같은 장애를 `app`으로 낸다. 살아 있던 랭크에 남는 `NCCL error: remote process exited or there was a network error`는 진짜 통신 장애에서도 똑같이 찍히는 문구라, 이 줄만으로는 둘을 가를 수 없다. 포트 차단 주입을 해 보고 두 경우의 줄이 실제로 다른지 본 뒤 정한다.
 
