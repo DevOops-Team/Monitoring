@@ -117,17 +117,27 @@ trainer 컨테이너 줄을 `normalize()`로 정규화해 주입별로 비교했
 | ⑩ 끊기 | 곧 `Error` | 오류 줄은 2초, 종료는 5분 뒤 |
 | ⑪ | 재시작 3회 뒤 REJECTED | 재시작 1회 뒤 HOLD |
 
-**종료 5분 지연의 원인**: 노드의 `core_pattern`이 `|/usr/lib/systemd/systemd-coredump …`이고 죽는 방식이 `SIGABRT`(코어 덤프 대상)라 코어 덤프를 의심한다. 확인 전이다(Loki가 받는 노드 저널에는 coredump 줄이 없다 — 수집하는 유닛 밖). 노드에서 직접 본 결과를 여기에 덧붙인다.
+**종료 5분 지연의 원인 = 노드의 코어 덤프 수집이 5분 제한에 걸릴 때까지 프로세스를 붙잡는다** (11/30 14:40쯤 eks-b `ip-172-28-99-220`의 저널에서 확인, ⑩ 버리기 건).
+
+| 노드 시각(UTC) → KST | 저널 줄 |
+|---|---|
+| 04:34:11 → 13:34:11 | `ANOM_ABEND … comm="pt_nccl_watchdg" exe="/opt/conda/bin/python3.11" sig=6` · `Started systemd-coredump@0-87893-0.service - Process Core Dump` |
+| 04:39:11 → 13:39:11 | `systemd-coredump@0-87893-0.service: Service reached runtime time limit. Stopping.` · `Failed with result 'timeout'` · `Consumed 4min 58.519s CPU time` |
+| 04:39:12 → 13:39:12 | trainer 컨테이너 종료(trainer 로그의 `exitcode: -6`과 같은 초) |
+
+- 노드(AL2023) `core_pattern` = `|/usr/lib/systemd/systemd-coredump …`, `systemd-coredump@.service`의 `RuntimeMaxSec=5min`. 저장된 덤프는 없다(`/var/lib/systemd/coredump` 비어 있음) → 5분을 쓰고도 덤프는 남지 않는다
+- 그래서 두 번 다 「taking the entire process down」 → 종료가 5분 1초였다. 덤프 크기와 무관하게 5분이다
+- `SIGABRT`로 스스로 죽는 모든 경우에 붙는다. `SIGKILL`(①) · kubelet의 종료(⑫)에는 없다
 
 ## 6. 제안
 
 1. **`Evicted` → `infra` 룰** (구현: GPU-191 별도 PR). 작업 실패 신호를 판정할 때 「그 작업 · 세대의 Pod 중 최근 10분 안에 쫓겨난 것」을 Mimir에 묻고, 있으면 `infra` + 그 노드. 그 노드에 `DiskPressure` · `MemoryPressure`가 있었으면 같은 노드에 다시 띄워도 또 쫓겨나므로 `hold`. 조회식은 이번 데이터로 확인했다(⑫ = 노드 1건 · 압박 없음, ① · ④ = 빈 결과). 노드 압박으로 쫓겨나는 경우는 본 적이 없다. 컨트롤러는 `source: pod` 사건을 다른 노드로 보내지 못하므로(옛 노드 고정 재시작) 그 조치는 한송이와 맞춘다
 2. **모델 입력을 「한 줄」에서 「줄 + 종료 코드 · 종료 사유 · 먼저 죽은 랭크」로**, 대상 컨테이너에 `ckpt-sidecar` · `ckpt-init` 포함. 통신 끊김과 강제 종료를 가르려면 필요하다(4절). 모델을 붙이는 단계에서 정한다
-3. **종료 5분 지연 없애기**. 원인이 코어 덤프면 trainer 컨테이너에서 덤프를 끄는 것으로 통신 장애 · 스스로 비정상 종료하는 모든 경우의 감지가 5분 빨라진다
+3. **종료 5분 지연 없애기**. 원인은 코어 덤프 수집이다(5절). trainer 컨테이너에서 코어 덤프를 끄면(코어 크기 한도 0) 통신 장애를 비롯해 스스로 비정상 종료하는 모든 경우의 감지가 5분 빨라진다. 노드 쪽에서 끄는 방법도 있다(노드 설정 = 인프라). 어느 쪽이든 끈 뒤 ⑩ 끊기를 다시 해 확인한다
 
 ## 7. 남은 것
 
-- 재시험: ⑫(1번 구현 뒤 `infra` · `node`가 실리는지) · 종료 5분 지연(원인 확정 · 덤프를 끈 뒤)
+- 재시험: ⑫(1번 구현 뒤 `infra` · `node`가 실리는지) · ⑩ 끊기(코어 덤프를 끈 뒤 종료가 바로 되는지)
 - 못 본 것: ④ 재배치 요청의 `spec.nodes` · ⑪ HOLD 사유와 카운터 3 · ④ 발행 → 재개 5분의 내역
 - 알람이 없는 구간: 「학습은 도는데 체크포인트 승인이 멈춤」(⑪) · 통신 장애로 멈춘 뒤 `TrainingStalled`까지 약 12분
 - `normalize()`가 `Signal 6 (SIGABRT) received by PID 61`의 PID를 지우지 않는다(같은 줄이 PID마다 다른 줄로 세어진다)
