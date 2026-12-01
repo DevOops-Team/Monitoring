@@ -261,7 +261,7 @@ Alertmanager가 보낸 원인 알람을 판정해 Kafka `gpu.fault`로 낸다. �
   ```
 - **알람이 들어오는 길**: Alertmanager 라우트 `pipeline=failover` + `signal=~"xid|pod_exit|node_lost|site|job_failed|straggler|spot"` → 웹훅 `http://classifier.monitoring.svc:8080/alerts`. 분류기 `ENABLED_SIGNALS`(Gitops)에 없는 신호는 받아서 버린다
 - **받는 신호**: Gitops overlay의 `ENABLED_SIGNALS=xid,pod_exit,node_lost`(11/24 19:07부터, Gitops #101). 라우트와 이 값이 둘 다 있어야 그 신호로 사건이 나간다. 복구 컨트롤러가 실행 모드라 `node_lost`는 GPU 노드가 15초 넘게 NotReady이거나 사라지면 그 노드 작업을 실제로 다시 시작한다(11/27부터 15초 · 노드 고정 없는 재시작). 사이트를 켤 때는 `xid,pod_exit,node_lost,site`
-- **스트래글러**(11/26, GPU-296, **11/26 켬**): `FailoverStraggler`가 오면 분류기가 「남은 스텝 × (지금 step 시간 − 느려지기 직전 step 시간)」으로 손해를 계산해, 10분 이상 이어졌고 손해가 이전 비용(900초)의 2배 이상이면 `evacuate_preemptive`, 아니면 `hold`로 낸다(작업 · 세대 · 노드마다 1건, 근거는 사건의 `straggler_evidence`). Alertmanager 라우트의 `signal` 목록과 Gitops `ENABLED_SIGNALS`에 `straggler`가 둘 다 있어야 사건이 나간다(끄려면 둘 중 하나에서 뺀다). 복구 컨트롤러의 `straggler_auto_migration_enabled`가 꺼져 있는 동안은 어떤 사건이 가도 HOLD(#alerts-gpu `RecoveryHold`)다. 사건에 증거가 없으면 대장 Pod 로그의 `straggler.gain_unknown`을 본다
+- **스트래글러**(11/26, GPU-296, **11/26 켬**): `FailoverStraggler`가 오면 분류기가 「남은 스텝 × (지금 step 시간 − 느려지기 직전 step 시간)」으로 손해를 계산해, 10분 이상 이어졌고 손해가 이전 비용(300초, 12/01 실측 뒤 900초에서 낮춤)의 2배 이상이면 `evacuate_preemptive`, 아니면 `hold`로 낸다(작업 · 세대 · 노드마다 1건, 근거는 사건의 `straggler_evidence`). Alertmanager 라우트의 `signal` 목록과 Gitops `ENABLED_SIGNALS`에 `straggler`가 둘 다 있어야 사건이 나간다(끄려면 둘 중 하나에서 뺀다). 복구 컨트롤러의 `straggler_auto_migration_enabled`가 꺼져 있는 동안은 어떤 사건이 가도 HOLD(#alerts-gpu `RecoveryHold`)다. 사건에 증거가 없으면 대장 Pod 로그의 `straggler.gain_unknown`을 본다
 - **작업 실패 사건의 죽은 노드**(11/26, GPU-288): `job_failed` 알람이 오면 분류기가 Loki(`LOKI_URL`)에 한 번 물어 그 작업 · 세대 trainer 로그에서 가장 먼저 찍힌 `failed (exitcode` 줄을 찾고, 그 줄의 노드를 사건 `node`에 넣는다. 못 찾거나 Loki가 3초 안에 답하지 않으면 노드 없이 낸다(사건은 그대로 나간다). 사건에 노드가 비어 있으면 대장 Pod 로그의 `enrich.failed`(`what=failed_pod`)와 Grafana Explore에서 `{k8s_namespace_name="training", k8s_container_name="trainer", k8s_pod_name=~"job-<작업>-g<세대 4자리>-.+"} |= "failed (exitcode"`를 본다. 알람은 여전히 Alertmanager 웹훅으로만 들어온다
 - **확인**: `kubectl -n monitoring get deploy classifier`(2/2) · `kubectl -n monitoring get lease classifier`(`HOLDER` = 지금 대장) · `kubectl -n monitoring logs <대장 Pod>` · 아래 지표
 - **2개 중 하나만 처리한다**(대장, `docs/classifier.md` 7.1절). 대기 쪽은 받은 웹훅을 대장에게 넘기므로 `svc/classifier`로 보내면 어느 Pod에 닿든 대장이 처리한다. 로그 `event.published`는 대장에만 남는다
@@ -658,7 +658,7 @@ date '+%T'; aws ec2 terminate-instances --instance-ids $IDS $R
 
 ### ⑦ 스트래글러 — GPU 클럭 제한 (12/01 첫 실행 — 통과, GPU-296)
 
-한 노드의 GPU 클럭을 낮춰 그 랭크만 느리게 만든다. 목적은 둘이다: `FailoverStraggler` → 사건의 `straggler_evidence`가 실제 값으로 맞게 나오는지, 그리고 **판정 숫자(10분 지속 · 이전 비용 900초 · 안전 계수 2)를 실측으로 다시 정할 재료**를 얻는 것.
+한 노드의 GPU 클럭을 낮춰 그 랭크만 느리게 만든다. 목적은 둘이다: `FailoverStraggler` → 사건의 `straggler_evidence`가 실제 값으로 맞게 나오는지, 그리고 **판정 숫자(10분 지속 · 이전 비용 300초 · 안전 계수 2)를 실측으로 다시 정할 재료**를 얻는 것.
 크게 느려지면 지금 숫자로도 「옮겨라」(`evacuate_preemptive`)가 나온다(12/01: 6배 느려지자 그렇게 나갔다). 조금만 느려지면 손해가 30분에 못 미쳐 `hold`다.
 
 준비
@@ -691,7 +691,7 @@ date '+%T'; kubectl -n monitoring exec gpu-clock -- nvidia-smi -lgc 300,300
 | 2 | step 시간 | 같은 대시보드 step 시간 | 작업 전체가 같이 느려진다(느린 값 · 직전 값을 적어 둔다) |
 | 3 | 원인 알람 | Alertmanager | 1.5를 넘은 지 10분 뒤 `FailoverStraggler`, `signal="straggler"` · `node` · `job_id` · `generation` · `rank`, annotation `event_ts`(느려진 시각) · `ratio`. 수신자 `classifier`. **느린 동안 계속 떠 있다** |
 | 4 | 발행 | Loki `event.published` | `category` `straggler` · `action` `hold`(또는 `evacuate_preemptive`) 1건. 1분마다 다시 오는 알람은 `classifier_alerts_total{outcome="duplicate"}`만 오른다 |
-| 5 | 증거 | `gpu.fault` 사건 | `straggler_evidence.duration_seconds` ≥ 600 · `cause_node` = `node` · `estimated_gain_seconds` = 남은 스텝 × (2번의 두 값 차이) − 900에 가까운가. 증거가 없으면 대장 Pod 로그의 `straggler.gain_unknown` |
+| 5 | 증거 | `gpu.fault` 사건 | `straggler_evidence.duration_seconds` ≥ 600 · `cause_node` = `node` · `estimated_gain_seconds` = 남은 스텝 × (2번의 두 값 차이) − 300에 가까운가. 증거가 없으면 대장 Pod 로그의 `straggler.gain_unknown` |
 | 6 | 컨트롤러 | #alerts-gpu `RecoveryHold` · 새 세대 Pod | 2.19.0부터: `evacuate_preemptive`면 예비 노드로 이전(새 세대), 조건 미달 · 자리 없음 · `hold` 사건이면 HOLD 1건이고 학습은 그대로 돈다. 12/01 17:10 실제 이전 확인(발행 → 재개 약 1분 55초, 측정 노트 7절) |
 
 적어 올 것(숫자 재검토용): 느려지기 전 · 후 step 시간, 비율, 알람까지 걸린 시간, 클럭을 풀면 비율이 몇 초 만에 돌아오는지. 실제 이전 시간(이전 비용 C)은 ① · ④의 「주입 → 재개」 값으로 본다.

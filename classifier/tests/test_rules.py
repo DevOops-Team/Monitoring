@@ -128,8 +128,8 @@ def test_collector_down_keeps_category():
     assert (v.category, v.action, v.confidence) == ("app", "hold", 0.5)
 
 
-# 손해 = 남은 스텝 × (느린 step − 정상 step). 예시의 손해(fault-event.md 5절)가 나오게 넣는다: 07 = 2,880초 · 09 = 600초
-@pytest.mark.parametrize("name, remaining", [("07-straggler-evacuate", 4800), ("09-straggler-hold", 1000)])
+# 손해 = 남은 스텝 × (느린 step − 정상 step). 예시의 손해(fault-event.md 5절)가 나오게 넣는다: 07 = 2,880초 · 09 = 240초
+@pytest.mark.parametrize("name, remaining", [("07-straggler-evacuate", 4800), ("09-straggler-hold", 400)])
 def test_straggler_examples(name, remaining):
     ex = json.loads((EXAMPLES / f"{name}.json").read_text(encoding="utf-8"))
     s = signal(signal="straggler", source="straggler", node=ex["node"], ratio=ex["raw"]["value"])
@@ -141,8 +141,8 @@ def test_straggler_examples(name, remaining):
 
 @pytest.mark.parametrize("duration, remaining, steps, expected", [
     (599, 4800, (1.6, 1.0), False),     # 손해는 충분하지만 10분을 못 채움
-    (600, 3000, (1.6, 1.0), True),      # 손해 1,800 = 2 × 900 (경계)
-    (600, 2999, (1.6, 1.0), False),
+    (600, 1000, (1.6, 1.0), True),      # 손해 600 = 2 × 300 (경계)
+    (600, 999, (1.6, 1.0), False),
     (720, 4800, (1.0, 1.6), False),     # 지금이 오히려 빠르다 → 음수
 ])
 def test_straggler_worth_needs_duration_and_twice_the_cost(duration, remaining, steps, expected):
