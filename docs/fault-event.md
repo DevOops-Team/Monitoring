@@ -91,7 +91,7 @@
 | `reset_then_migrate` | 이 GPU 리셋 필요 (Xid 48 · 64 · 95 · 119 · 120 · 140 등) | 먼저 다른 노드로 이전 → 빈 노드에서 GPU 리셋 → 성공하면 예비로 복귀, 실패하면 폐기 |
 | `evacuate_preemptive` | 곧 죽거나 느려짐 (스팟 2분 통보, 스트래글러) | 노드 격리 → 세대 +1 → 옛 실행 종료 확인 → 같은 클러스터 예비 GPU로 새 JobSet, **마지막 승인본에서 재개**. 스팟 회수 예고 때도 마지막 저장을 기다리지 않는다(ADR-36, 11/13. ADR-28의 120초 마지막 저장은 폐기) |
 | `fence_evacuate` | 클러스터 전체가 사라짐 (AZ 장애) | 클러스터 펜싱(`devoops/fenced=true`) → 세대 +1 (옛 Job이 살아 있어도 승인 못 하게) → 옛 실행 중단을 확인할 수 없으므로 확인 어노테이션을 기다렸다가 다른 AZ 클러스터에서 재개 |
-| `refuse` | 다시 띄워도 같은 자리에서 죽음. 분류기는 **메모리 부족**(컨테이너 `OOMKilled` · trainer 로그의 `CUDA out of memory`)일 때 직접 낸다. 같은 버그로 반복 사망은 컨트롤러가 횟수로 올린다 | 재시도 중단, 사용자에게 실패 알림 |
+| `refuse` | 다시 띄워도 같은 자리에서 죽음. 분류기는 **메모리 부족**(컨테이너 `OOMKilled` · trainer 로그의 `CUDA out of memory` · 그 Pod의 커널 로그 `oom-kill` 줄)일 때 직접 낸다. 같은 버그로 반복 사망은 컨트롤러가 횟수로 올린다 | 재시도 중단, 사용자에게 실패 알림 |
 | `hold` | 애매함, 지켜봐야 함 | 아무것도 안 함. 반복되면 다음 이벤트에서 결정 |
 | `none` | 기록만 (Xid 63, 92 등 전조 · 154 같은 보조 정보) | 아무것도 안 함, DB 저장만 |
 
@@ -167,7 +167,7 @@ RelocationRequest `action`은 `restartInPlace` · `moveToSpare` · `evacuateClus
 
 - [ ] (한송이) 3절 · 4절 동작이 컨트롤러 설계와 맞나 — 2026-11-05 확인됨: Kafka `gpu.fault` 소비, 봉투 `occurred_at`=판정 시각 · `payload.ts`=원본 시각 구분, exit 75 이벤트 없음, dcgm 5초는 확정값(±45초 창 전제). 나머지는 매핑표(11/12)와 함께
 - [x] (한송이) 스트래글러를 `evacuate_preemptive`로 처리해도 되나, 별도 값(`isolate_straggler` 등)이 필요한가 — 2026-11-16 확정: 별도 값 없이 `evacuate_preemptive` + `straggler_evidence`(조건 미충족은 `hold`, 이때도 evidence 포함 가능). ADR-37 채택, 컨트롤러 정책 스위치 기본 OFF
-- [x] (한송이) `refuse`는 컨트롤러가 반복 횟수로 올리는 것만 있나, 분류기가 직접 추천할 경우도 있나 — 2026-11-26 확정: 분류기는 메모리 부족(컨테이너 `OOMKilled` · 종료한 trainer 로그의 `CUDA out of memory`)이 확인될 때만 직접 `refuse`를 낸다. Pod가 빨리 지워져 원인을 모르면 `restart_in_place`
+- [x] (한송이) `refuse`는 컨트롤러가 반복 횟수로 올리는 것만 있나, 분류기가 직접 추천할 경우도 있나 — 2026-11-26 확정: 분류기는 메모리 부족(컨테이너 `OOMKilled` · 종료한 trainer 로그의 `CUDA out of memory`)이 확인될 때만 직접 `refuse`를 낸다. Pod가 빨리 지워져 원인을 모르면 `restart_in_place` — 2026-12-01: 지워져 종료 사유를 못 봐도 그 Pod의 커널 로그 `oom-kill` 줄이 있으면 `refuse`다(12/01 주입에서 재시작으로 빗나가 고침, GPU-222). `raw.log_line`은 그 커널 줄, `node`는 그 줄의 노드
 - [x] (한송이) 소프트웨어 `restart_in_place` 재시도 상한 — 2026-11-26 확정: 최대 3회, 한도를 다 쓴 뒤 온 4번째 요청은 `REJECTED`. 횟수는 컨트롤러에서만 관리한다
 - [ ] (김현수) DB 컬럼 매핑: `raw` · `correlated`는 JSONB 한 칸으로 충분한가
 - [ ] (김현수) `dedup_key` 유니크 제약을 DB에도 걸 것인가
