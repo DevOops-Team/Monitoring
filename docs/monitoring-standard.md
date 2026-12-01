@@ -104,6 +104,7 @@ GPU 지표 이름은 **dcgm-exporter 4.8.4** 기준이다 (2026-11-16 결정: 4.
 | MON-STD-14 | 결과 제공 | 결과물 업로드 실패 · 다운로드 오류 (학습 Job 카운터 · Backend 로그) | | | | 경고 1회 · 위험 연속 3회 | 운영 경험 | S3 권한 · 네트워크 점검 런북 | 가설 |
 | MON-STD-23 | Kafka (브로커 3대 172.30.0.40 ~ .42, KRaft 컨트롤러 겸함, 2주차 도입 ADR-7 · 8) | 브로커 지표 JMX Exporter(김현수, :7071, `job="kafka-jmx"`) + consumer lag `kafka_consumergroup_lag` (kafka_exporter, 모니터링 클러스터 Pod ×1). 그룹: 복구 컨트롤러 · 수집기 `data-collector` | | | | 경고 `data-collector` 토픽별 lag 합 > 1000 10분 (룰 `CollectorLagHigh`. 1000은 임시값, 2026-11-18 평소 0 → 실험에서 평소 lag을 본 뒤 조정. 커밋한 적 없는 파티션의 -1은 제외) · 위험 브로커 `up{job="kafka-jmx"} == 0` 1분 (룰 `KafkaBrokerDown`, 브로커마다. 2026-11-12 확인: 브로커 3대 · 파티션 복제 3벌이라 한 대 사망은 흐름을 끊지 않는다 → 「한 대 = 경고 · 두 대 = 위험」으로 나눌지 재검토) | 운영 경험 (kafka_exporter 기본 룰) | 데이터 담당 호출 런북. 컨트롤러 lag 증가 = 복구 지연 | 가설 |
 | MON-STD-31 | 워크로드 Pod 수 (관리 · 모니터링 클러스터 전체, EKS) | 원하는 수 대 Ready 수 (KSM): Deployment `kube_deployment_status_replicas_available` ÷ `_spec_replicas` · StatefulSet `kube_statefulset_status_replicas_ready` ÷ `_replicas` · DaemonSet `kube_daemonset_status_number_ready` ÷ `_desired_number_scheduled`. **왜 따로 보나**: `up == 0`(`MonitoringTargetDown`)은 Pod가 지워지거나 0개가 되면 시계열이 사라져 울지 않고, dispatcher · relocator · collector · job-watcher · jobset-controller · backend는 지표를 긁지도 않는다. 모니터링 클러스터 `monitoring` 네임스페이스는 MON-STD-22 룰, 복구 컨트롤러 0개는 MON-STD-29 룰이 본다 | 전부 원하는 수 (2026-11-25) | 원하는 수보다 적음 10분 (룰 `WorkloadReplicasDegraded`. 관리 · 모니터링 클러스터의 Deployment · StatefulSet. DaemonSet · EKS는 「적음」을 안 본다: 노드 하나가 빠지면 DaemonSet마다 울고 그 경우는 `MonitoringTargetDown` · `FailoverGpuNodeLost` 몫) | Ready 0개 2분 (룰 `WorkloadDown`. DaemonSet 포함) · EKS Ready 0개 5분 (룰 `EksWorkloadDown`. 펜싱된 EKS 제외, 5분 = 켠 직후 Pod가 뜨는 시간) | | 운영 경험 (MON-STD-22와 같은 기준) + 기준선 1회 (2026-11-23 ~ 25 이력에 식을 돌리면 복구 컨트롤러 사고 2번만 걸리고 배포 · EKS 켜고 끄기는 안 걸림) | 그 워크로드 담당 호출 (platform = 서비스 · 스케줄링 · 복구, data-system = 데이터, 그 밖 = 인프라) 런북 `deploy/README.md` 「알람이 울리면」 | 가설 |
+| MON-STD-33 | EKS GPU 노드 수 (클러스터마다 5대 = 학습 4 + 예비 1) | Ready이고 GPU가 잡힌 노드 수 (KSM): `kube_node_status_condition{condition="Ready", status="true"}` == 1 인 노드 중 `kube_node_status_allocatable{resource="nvidia_com_gpu"}` > 0. 노드가 하나도 없으면 KSM이 긁히는 클러스터에 0을 채운다. **왜 따로 보나**: 스팟이 회수되면 노드그룹이 새 노드를 요청하지만 스팟 용량이 없으면 못 채운 채로 남는다. `FailoverGpuNodeLost`는 사라지는 순간만 보고, 「모자란 채로 유지」는 보는 것이 없었다 | 5대 | 5대 미만 10분 (룰 `EksGpuNodesShort`. 펜싱된 EKS 제외, 10분 = 회수 뒤 정상 보충 · 켠 직후에는 안 울리게) | | 10분은 가정이다. 정상 보충에 걸리는 시간을 실측해 줄이거나 늘린다 | 사고 1회 (2026-12-01 eks-b: 09:42 ~ 09:49 스팟 4대 회수 뒤 `UnfulfillableCapacity`로 1대만 남음. 그날 이력에 식을 돌리면 09:44부터 걸리고 켠 직후에는 안 걸림) | 인프라 담당(박기현) 호출. 런북 `deploy/README.md` 「알람이 울리면」 | 가설 |
 
 ### 4.8 모니터링 서버 자체
 
@@ -145,6 +146,7 @@ GPU 지표 이름은 **dcgm-exporter 4.8.4** 기준이다 (2026-11-16 결정: 4.
 | MON-STD-30 | `TrainingStalled` (`deploy/monitoring-cluster/storage/mimir/rules/training.yml`, 테스트 `tests/training_test.yml`) | `deploy/README.md` 「알람이 울리면」 | 「학습 작업」 타일 정체 작업(지표가 들어오는 작업만 센다), 그래프 현재 step · 체크포인트 step · 진행 속도 | 2026-11-25 |
 | MON-STD-31 | `WorkloadReplicasDegraded` · `WorkloadDown` · `EksWorkloadDown` (`deploy/monitoring-cluster/storage/mimir/rules/workloads.yml`, 테스트 `tests/workloads_test.yml`) | `deploy/README.md` 「알람이 울리면」 | 「Kubernetes 워크로드」 타일 복제 부족, 표 워크로드 복제 (cluster · namespace 선택) | 2026-11-25 |
 | MON-STD-32 | `LogShippingDropping` · `LogShippingStopped` · `LokiIngestStopped` (`deploy/monitoring-cluster/storage/mimir/rules/self.yml`, 테스트 `tests/self_test.yml`) | `deploy/README.md` 「알람이 울리면」 | 「수집 파이프라인」 타일 버린 로그, 그래프 출력 오류 · 버림 · 처리한 로그 · Loki로 보낸 로그 | 2026-11-25 |
+| MON-STD-33 | `EksGpuNodesShort` (`deploy/monitoring-cluster/storage/mimir/rules/workloads.yml`, 테스트 `tests/workloads_test.yml`) | `deploy/README.md` 「알람이 울리면」 | 「Kubernetes 노드」 그 EKS의 노드 목록 | 2026-12-01 |
 | MON-STD-01 | | | 「GPU」 타일 온도 여유, 그래프 GPU 온도(한계 3단 점선) | 2026-11-20 |
 | MON-STD-02 | | | 「GPU」 타일 감속 GPU, 그래프 감속 사유 · 감속 시간 비율 · SM 클럭 | 2026-11-20 |
 | MON-STD-03 | | | 「GPU」 타일 ECC DBE · 폐기 대기, 그래프 ECC SBE 증가 · 페이지 폐기 | 2026-11-20 |
@@ -164,6 +166,6 @@ GPU 지표 이름은 **dcgm-exporter 4.8.4** 기준이다 (2026-11-16 결정: 4.
 | 5 SLO (5~6주) | SLO 행 목표 |
 | 6 검증 (6주) | 추적표 전 행, 상태 `측정 못 함` 정리 |
 
-- 번호는 재사용 · 재배열하지 않는다. 행 추가는 다음 번호(현재 33).
+- 번호는 재사용 · 재배열하지 않는다. 행 추가는 다음 번호(현재 34).
 - 값을 바꾸면 근거 링크를 같이 바꾼다. 근거 없는 변경은 가설 열로만.
 - 룰 annotation `standard` 값이 이 표에 없으면 CI에서 실패시킨다 (2단계에서 promtool 테스트에 추가).

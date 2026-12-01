@@ -775,3 +775,46 @@ def test_trace_failure_does_not_change_the_outcome(env):
     pipe.tracer = boom
     assert pipe.handle(xid(), at(20)) == p.PUBLISHED and len(fake.sent) == 1
     assert pipe.trace_failed._value.get() == 1
+
+
+# 스팟 회수 예고: 노드 소실과 같은 식으로 그 노드에서 돌던 작업의 사건 1건 (docs/classifier.md 2절)
+def spot_notice(node="node-0", ts=T0):
+    return {"status": "firing",
+            "labels": {"alertname": "FailoverSpotNotice", "pipeline": "failover", "signal": "spot",
+                       "cluster": "eks-a", "node": node},
+            "annotations": {"event_ts": ts.strftime("%Y-%m-%dT%H:%M:%SZ")}}
+
+
+def test_spot_notice_is_evacuate_preemptive_for_the_job_on_the_node():
+    pipe, fake, _ = node_pipe(((JOB, GEN),))
+    assert pipe.handle(spot_notice(), at(30)) == p.PUBLISHED
+    e = fake.sent[0]["payload"]
+    assert (e["source"], e["category"], e["suggested_action"], e["job_id"], e["generation"], e["node"]) == (
+        "spot", "infra", "evacuate_preemptive", JOB, GEN, "node-0")
+    assert pipe.handle(spot_notice(), at(90)) == p.DUPLICATE        # 예고가 있는 동안 Alertmanager가 다시 보낸다
+
+
+def test_spot_notice_on_a_node_without_job_publishes_nothing():
+    """학습이 없는 노드(예비 · 빈 노드)의 예고. job_id 없이 내면 컨트롤러가 HOLD해 Slack이 울린다(12/01 실제 회수 4건)."""
+    pipe, fake, _ = node_pipe(())
+    assert pipe.handle(spot_notice(), at(30)) == p.NO_JOBS
+    assert fake.sent == []
+
+
+@pytest.mark.parametrize("jobs", [None, ((JOB, GEN), (OTHER, 1))])
+def test_spot_notice_unknown_job_publishes_one_without_job(jobs):
+    """조회 실패 · 작업이 여럿 → 버리지 않는다. job_id 없이 1건 → 컨트롤러 HOLD → 사람이 본다."""
+    pipe, fake, _ = node_pipe(jobs)
+    assert pipe.handle(spot_notice(), at(30)) == p.PUBLISHED
+    e = fake.sent[0]["payload"]
+    assert (len(fake.sent), e["job_id"], e["suggested_action"]) == (1, None, "evacuate_preemptive")
+
+
+def test_spot_notice_skips_fenced_and_stale_jobs():
+    pipe, fake, life = node_pipe(((JOB, GEN),))
+    life.apply(lifecycle_event("job.fenced"), at(5))
+    assert pipe.handle(spot_notice(), at(30)) == p.INTENDED
+    pipe, fake, life = node_pipe(((JOB, GEN),))
+    life.apply(lifecycle_event("job.submitted", GEN + 1), at(5))
+    assert pipe.handle(spot_notice(), at(30)) == p.STALE
+    assert fake.sent == []
