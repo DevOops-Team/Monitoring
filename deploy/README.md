@@ -409,7 +409,7 @@ EKS는 비용 때문에 켰다 끈다. 그래서 **클러스터 이름을 파일
 | Fluent Bit · node-exporter | 전 노드 | 어떤 taint든 통과 |
 | dcgm-exporter 4.8.4 | GPU 노드 (`devoops/gpu=true`) | 수집 5초. Agent의 `annotated-pods` 잡이 긁는다(`job="annotated-pods"`). 메모리는 내장 엔진일 때 T4에서 약 435MiB(한도 1Gi, 256Mi에서는 OOMKilled 반복) |
 | ↳ 사이드카 `nv-hostengine` (11/20~) | dcgm-exporter Pod 안 | DCGM 엔진(`ghcr.io/devoops-team/dcgm-hostengine`). exporter는 `-r localhost:5555`로 여기에 붙는다. `dcgmi`로 Xid를 주입하려고 뺐다(아래 「장애 주입」 ③). 이미지가 비공개라 `monitoring/ghcr-pull`이 필요하다(IaC가 EKS를 만들 때 넣는다) |
-| spot-notice-exporter (11/27, GPU-219) | GPU 노드 (`devoops/gpu=true`) | 그 노드 IMDS `spot/instance-action`을 5초마다 읽어 스팟 회수 예고를 :9105로 낸다(`spot_interruption_notice_timestamp_seconds`는 예고가 있을 때만, `spot_notice_imds_ok`는 늘). 스크립트는 ConfigMap(`deploy/eks/spot-notice-exporter/exporter.py`), 이미지는 공개 `python`. 같은 `annotated-pods` 잡. **실제 EKS에서는 아직 안 떠 봤다** |
+| spot-notice-exporter (11/27, GPU-219) | GPU 노드 (`devoops/gpu=true`) | 그 노드 IMDS `spot/instance-action`을 5초마다 읽어 스팟 회수 예고를 :9105로 낸다(`spot_interruption_notice_timestamp_seconds`는 예고가 있을 때만, `spot_notice_imds_ok`는 늘). 스크립트는 ConfigMap(`deploy/eks/spot-notice-exporter/exporter.py`), 이미지는 공개 `python`. 같은 `annotated-pods` 잡. 12/01 실제 EKS에서 IMDS를 읽는 것 확인(`spot_notice_imds_ok` 1, 실제 회수 4건). 재조정 권고(IMDS `events/recommendations/rebalance`)도 읽어 권고가 있는 동안 `spot_rebalance_recommendation_timestamp_seconds`(권고 시각)를 낸다 — 알람은 없고 분류기가 작업 실패의 원인을 가릴 때만 본다(권고 + cordon이면 `infra`) |
 | 학습 Pod의 trainer 지표 (`train_*`, :8000) | 학습 Pod (`training` 네임스페이스) | 같은 `annotated-pods` 잡. 어노테이션은 Backend가 JobSet Pod 템플릿에 붙인다(Backend v1.7.0부터). 우리 쪽 설정은 없다 |
 
 **올라가는 길**
@@ -777,6 +777,7 @@ aws fis delete-experiment-template --id $TPL --profile devoops --region us-east-
 | 4 | 시간 | `gpu.fault` 발행 시각 − T0 | 2분 안(예상 최대 약 50초: 조회 5 + 수집 15 + 룰 15 + 평가 지연 15). 값을 측정 노트에 |
 | 5 | 중복 | `gpu.fault` · 분류기 로그(`kubectl logs`) | 같은 작업에 사건이 더 안 나간다: 노드가 종료된 뒤의 `FailoverGpuNodeLost`, EKS가 노드를 비우며 죽은 Pod의 `FailoverPodExit` · `FailoverJobFailed` |
 | 6 | 순서 | 학습 Pod 종료 시각 vs 알람 시작 시각 | EKS가 rebalance 권고만으로 노드를 먼저 비우는지. 먼저 비우면 예고 알람보다 Pod 종료가 앞선다 → 적어 둔다 |
+| 7 | 재조정 권고 지표 | `spot_rebalance_recommendation_timestamp_seconds{cluster="eks-a"}` | 주입한 노드에 값이 뜨는지(FIS는 권고도 같이 보낸다). 값 = AWS가 권고를 낸 시각 |
 
 주입 직후 주입 시각을 `kind` `spot`으로 기록한다(아래 「시각 기록표」).
 

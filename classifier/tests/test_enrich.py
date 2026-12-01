@@ -390,6 +390,47 @@ def test_evicted_pods_on_two_nodes_leave_the_node_empty():
     assert (ctx.evicted, ctx.node) == ("pod", None)
 
 
+# ---------- 작업 실패: 재조정 권고로 노드그룹이 비운 노드 (GPU-219) ----------
+# 관리형 노드그룹은 재조정 권고를 보고 대체 노드를 띄운 뒤 그 노드를 cordon하고 비운다. Pod는 노드가 NotReady가 되기 전에 죽는다(11/30 시험 기록 #12)
+REBALANCED = [{"node": "n5", "__value__": 1.0}]
+
+
+def test_job_failed_on_a_node_being_rebalanced_takes_that_node():
+    logs = FakeLogs(({"k8s_node_name": "n3"}, FAILED_LINE))      # 다른 랭크의 실패 줄(결과)
+    mimir = FakeMimir(spot_rebalance_recommendation=REBALANCED, up=UP[:2])
+    ctx = Enricher(mimir, logs)(signal(**JOB_FAILED))
+    assert (ctx.rebalanced, ctx.node, ctx.log_line, ctx.evicted, ctx.oom) == (True, "n5", None, None, False)
+    expr, at = next((e, t) for e, t in mimir.calls if "spot_rebalance_recommendation" in e)
+    assert at is None and "[10m]" in expr       # 지금 시각에서 최근 10분(노드는 곧 지워진다)
+    assert 'label_devoops_job_id="3f9a1c2e"' in expr and 'label_devoops_generation="3"' in expr
+    # 권고만으로는 안 된다(권고는 몇 시간 남는다). 노드그룹이 비우기 시작한 것(cordon)까지 본다
+    assert "kube_node_spec_unschedulable" in expr and "== 1" in expr
+    assert 'container="spot-notice-exporter"' in expr and 'namespace="monitoring"' in expr      # 출처 고정
+
+
+@pytest.mark.parametrize("answer", [[], TimeoutError("timed out")])
+def test_no_rebalanced_node_or_failed_lookup_changes_nothing(answer):
+    logs = FakeLogs(({"k8s_node_name": "n3"}, FAILED_LINE))
+    ctx = Enricher(FakeMimir(spot_rebalance_recommendation=answer, up=UP[:2]), logs)(signal(**JOB_FAILED))
+    assert (ctx.rebalanced, ctx.node, ctx.log_line) == (False, "n3", FAILED_LINE)
+
+
+def test_rebalanced_nodes_on_two_nodes_leave_the_node_empty():
+    mimir = FakeMimir(spot_rebalance_recommendation=REBALANCED + [{"node": "n6", "__value__": 1.0}])
+    ctx = Enricher(mimir)(signal(**JOB_FAILED))
+    assert (ctx.rebalanced, ctx.node) == (True, None)
+
+
+def test_oom_and_evicted_win_over_rebalanced_and_skip_the_lookup():
+    mimir = FakeMimir(spot_rebalance_recommendation=REBALANCED, up=UP[:2])
+    ctx = Enricher(mimir, FakeLogs(None, oom=({"k8s_node_name": "n3"}, OOM_LINE)))(signal(**JOB_FAILED))
+    assert (ctx.oom, ctx.rebalanced, ctx.node) == (True, False, "n3")
+    mimir = FakeMimir(kube_pod_status_reason=EVICTED, spot_rebalance_recommendation=REBALANCED, kube_node_status_condition=[])
+    ctx = Enricher(mimir)(signal(**JOB_FAILED))
+    assert (ctx.evicted, ctx.rebalanced, ctx.node) == ("pod", False, "n7")
+    assert all("spot_rebalance_recommendation" not in e for e, _ in mimir.calls)
+
+
 def test_oom_wins_over_evicted_and_skips_the_lookup():
     mimir = FakeMimir(kube_pod_status_reason=EVICTED, up=UP[:2])
     ctx = Enricher(mimir, FakeLogs(None, oom=({"k8s_node_name": "n3"}, OOM_LINE)))(signal(**JOB_FAILED))

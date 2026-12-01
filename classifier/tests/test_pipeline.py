@@ -542,6 +542,17 @@ def test_evicted_from_a_pressured_node_is_published_as_hold(env):
     assert (payload["category"], payload["suggested_action"]) == ("infra", "hold")
 
 
+# ---------- 재조정 권고로 비워진 노드: infra로 내고 노드를 싣는다, 조치는 그대로 (GPU-219) ----------
+def test_job_failure_on_a_rebalanced_node_is_published_as_infra_with_the_node(env):
+    pipe, fake, _ = env
+    found = pipe.enrich
+    pipe.enrich = lambda s: replace(found(s), rebalanced=True, node="n5")
+    assert pipe.handle(job_failed(), at(45)) == p.PUBLISHED
+    payload = fake.sent[0]["payload"]
+    assert (payload["category"], payload["suggested_action"], payload["node"], payload["source"]) == \
+        ("infra", "restart_in_place", "n5", "pod")
+
+
 # ── 스트래글러 (3.3절). T0 = 느려지기 시작한 시각, 알람은 10분 뒤부터 온다
 
 def straggler(rank=3, ts=T0, generation=GEN):

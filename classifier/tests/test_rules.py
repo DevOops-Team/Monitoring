@@ -189,3 +189,12 @@ def test_evicted_does_not_touch_other_signals():
 def test_evicted_with_collector_down_is_hold():
     v = rules.judge(signal(**JOB_FAILED), False, evicted="pod")
     assert (v.category, v.action) == ("infra", "hold")
+
+
+def test_failure_on_a_rebalanced_node_is_infra_and_restarts():
+    # 노드그룹이 재조정 권고로 노드를 바꿨다: 원인은 노드, 조치는 그대로(대체 노드가 이미 떠 있다, 11/30 시험 기록 #12)
+    v = rules.judge(signal(**JOB_FAILED), True, rebalanced=True)
+    assert (v.category, v.action, v.confidence, v.matched) == ("infra", "restart_in_place", 0.8, True)
+    # 메모리 부족 · 쫓겨남이 먼저다
+    assert rules.judge(signal(**JOB_FAILED), True, oom=True, rebalanced=True).action == "refuse"
+    assert rules.judge(signal(**JOB_FAILED), True, evicted="node", rebalanced=True).action == "hold"
