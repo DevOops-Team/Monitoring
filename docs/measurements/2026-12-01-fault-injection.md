@@ -36,6 +36,7 @@
 - **1회(14:47)**: `FailoverPodExit`가 죽은 Pod를 봤고 사유 `OOMKilled` → `refuse`. 기대대로
 - **2회(15:45)**: 죽은 Pod가 `FailoverPodExit`가 보기 전에 지워졌다 → `FailoverJobFailed`만 발화 → 종료 사유를 모르고 trainer 로그에도 줄이 없어 `restart_in_place` · `node` 없음 → 컨트롤러가 재시작을 시작했다. 같은 자리에서 또 죽을 작업이라 사람이 취소했다
 - 런북 ⑥에 적어 둔 우려(죽은 Pod가 먼저 지워지면 컨테이너 메모리 부족은 `refuse`가 안 나간다)가 실제로 일어났다. 어느 경로로 잡히는지는 Pod가 지워지는 시각에 달렸다
+- **고침(같은 날, GPU-222)**: 작업 실패를 판정할 때 그 작업 Pod의 UID가 든 커널 로그 `oom-kill:constraint=CONSTRAINT_MEMCG` 줄을 찾아 `refuse`로 낸다. 위 조회를 그때 시각으로 다시 돌린 결과: `d2081061` 세대 1(15:46:05) · 세대 2(15:48:00) · `e1b6ca20` = 줄 찾음, GPU 메모리 부족이었던 `9974bfae` = 없음. 실제 재주입은 아직 안 했다
 
 ### 같이 본 것
 

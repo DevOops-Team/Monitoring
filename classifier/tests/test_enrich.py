@@ -189,13 +189,14 @@ OOM_LINE = "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 G
 
 
 class FakeLogs:
-    """answer = 실패 줄 조회의 답, oom = 메모리 부족 줄 조회의 답."""
-    def __init__(self, answer, oom=None):
-        self.answer, self.oom, self.calls = answer, oom, []
+    """answer = 실패 줄 조회의 답, oom = 메모리 부족 줄 조회의 답, kernel = 커널 로그 조회의 답."""
+    def __init__(self, answer, oom=None, kernel=None):
+        self.answer, self.oom, self.kernel, self.calls = answer, oom, kernel, []
 
     def __call__(self, query, start, end):
         self.calls.append((query, start, end))
-        answer = self.oom if "CUDA out of memory" in query else self.answer
+        answer = (self.oom if "CUDA out of memory" in query else
+                  self.kernel if 'service_name="kernel"' in query else self.answer)
         if isinstance(answer, Exception):
             raise answer
         return answer
@@ -279,6 +280,51 @@ def test_job_failed_with_cuda_oom_takes_node_and_line_from_the_oom_line():
 def test_job_failed_oom_line_without_node_label_is_still_oom():
     ctx = Enricher(FakeMimir(up=UP[:2]), FakeLogs(None, oom=({}, OOM_LINE)))(signal(**JOB_FAILED))
     assert (ctx.oom, ctx.node, ctx.log_line) == (True, None, OOM_LINE)
+
+
+# ---------- 메모리 부족: 죽은 Pod가 지워져 사유를 못 봤으면 커널 로그에서 찾는다 (GPU-222, 12/01 주입 ⑥ 2회) ----------
+KERNEL_LINE = ("oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=cri-containerd-a3ee.scope,mems_allowed=0,"
+               "oom_memcg=/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod6dfe8f6f_e560_4c2c_b501_199a04788bf6.slice/"
+               "cri-containerd-a3ee.scope,task=python3.11,pid=84511,uid=1000")
+UIDS = {"by (uid)": [{"uid": "6dfe8f6f-e560-4c2c-b501-199a04788bf6", "__value__": 1.0},
+                     {"uid": "a64d9d59-e1c0-450a-8352-676c7d01b292", "__value__": 1.0}]}
+
+
+def test_job_failed_with_a_kernel_oom_line_of_its_pod_is_oom():
+    logs = FakeLogs(({"k8s_node_name": "n3"}, FAILED_LINE), kernel=({"k8s_node_name": "n7"}, KERNEL_LINE))
+    mimir = FakeMimir(**UIDS, kube_pod_status_reason=EVICTED, up=UP[:2])
+    ctx = Enricher(mimir, logs)(signal(**JOB_FAILED))
+    assert (ctx.oom, ctx.node, ctx.log_line, ctx.evicted) == (True, "n7", KERNEL_LINE, None)
+    expr, at = mimir.calls[0]
+    assert at is None and "[10m]" in expr and "kube_pod_info" in expr
+    assert 'label_devoops_job_id="3f9a1c2e"' in expr and 'label_devoops_generation="3"' in expr
+    (_, _, _), (query, start, end) = logs.calls      # GPU 메모리 부족 줄 → 커널 줄. 찾았으면 실패 줄은 안 본다
+    assert query == ('{k8s_cluster_name="eks-a", service_name="kernel"} |= "oom-kill:constraint=CONSTRAINT_MEMCG"'
+                     ' |~ "pod(6dfe8f6f_e560_4c2c_b501_199a04788bf6|a64d9d59_e1c0_450a_8352_676c7d01b292)"')
+    assert start < TS < end
+    assert all("kube_pod_status_reason" not in e for e, _ in mimir.calls)       # 메모리 부족이 먼저다
+
+
+@pytest.mark.parametrize("uids, kernel", [
+    (UIDS, None),                                   # 그 Pod의 줄이 없다(같은 노드의 다른 컨테이너가 죽은 줄은 UID가 달라 안 걸린다)
+    (UIDS, TimeoutError("timed out")),              # Loki 조회 실패
+    ({"by (uid)": TimeoutError("timed out")}, ({"k8s_node_name": "n7"}, KERNEL_LINE)),      # Pod UID를 못 구함
+    ({"by (uid)": [{"uid": 'x"} |= "', "__value__": 1.0}]}, ({"k8s_node_name": "n7"}, KERNEL_LINE)),    # UID 모양이 아님
+    ({}, ({"k8s_node_name": "n7"}, KERNEL_LINE)),   # Pod가 지표에 없음
+])
+def test_job_failed_without_a_kernel_oom_line_stays_as_before(uids, kernel):
+    logs = FakeLogs(({"k8s_node_name": "n3"}, FAILED_LINE), kernel=kernel)
+    ctx = Enricher(FakeMimir(**uids), logs)(signal(**JOB_FAILED))
+    assert (ctx.oom, ctx.node, ctx.log_line) == (False, "n3", FAILED_LINE)
+
+
+def test_kernel_log_is_not_searched_when_cuda_oom_was_found_or_for_pod_exit():
+    logs = FakeLogs(None, oom=({"k8s_node_name": "n3"}, OOM_LINE), kernel=({"k8s_node_name": "n7"}, KERNEL_LINE))
+    mimir = FakeMimir(**UIDS)
+    assert Enricher(mimir, logs)(signal(**JOB_FAILED)).log_line == OOM_LINE
+    assert all("by (uid)" not in e for e, _ in mimir.calls)
+    logs = FakeLogs(None, kernel=({"k8s_node_name": "n7"}, KERNEL_LINE))    # Pod 종료는 종료 사유(OOMKilled)로 안다
+    assert Enricher(FakeMimir(**UIDS, kube_pod_labels=[POD], up=UP), logs)(signal(**POD_EXIT)).oom is False
 
 
 def straggler():
