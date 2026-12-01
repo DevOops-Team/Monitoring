@@ -692,7 +692,7 @@ date '+%T'; kubectl -n monitoring exec gpu-clock -- nvidia-smi -lgc 300,300
 | 3 | 원인 알람 | Alertmanager | 1.5를 넘은 지 10분 뒤 `FailoverStraggler`, `signal="straggler"` · `node` · `job_id` · `generation` · `rank`, annotation `event_ts`(느려진 시각) · `ratio`. 수신자 `classifier`. **느린 동안 계속 떠 있다** |
 | 4 | 발행 | Loki `event.published` | `category` `straggler` · `action` `hold`(또는 `evacuate_preemptive`) 1건. 1분마다 다시 오는 알람은 `classifier_alerts_total{outcome="duplicate"}`만 오른다 |
 | 5 | 증거 | `gpu.fault` 사건 | `straggler_evidence.duration_seconds` ≥ 600 · `cause_node` = `node` · `estimated_gain_seconds` = 남은 스텝 × (2번의 두 값 차이) − 900에 가까운가. 증거가 없으면 대장 Pod 로그의 `straggler.gain_unknown` |
-| 6 | 컨트롤러 | #alerts-gpu `RecoveryHold` · 새 세대 Pod | 2.19.0부터: `evacuate_preemptive`면 예비 노드로 이전(새 세대), 조건 미달 · 자리 없음 · `hold` 사건이면 HOLD 1건이고 학습은 그대로 돈다. 실제 이전은 아직 확인 전(한송이와 공동 시험) |
+| 6 | 컨트롤러 | #alerts-gpu `RecoveryHold` · 새 세대 Pod | 2.19.0부터: `evacuate_preemptive`면 예비 노드로 이전(새 세대), 조건 미달 · 자리 없음 · `hold` 사건이면 HOLD 1건이고 학습은 그대로 돈다. 12/01 17:10 실제 이전 확인(발행 → 재개 약 1분 55초, 측정 노트 7절) |
 
 적어 올 것(숫자 재검토용): 느려지기 전 · 후 step 시간, 비율, 알람까지 걸린 시간, 클럭을 풀면 비율이 몇 초 만에 돌아오는지. 실제 이전 시간(이전 비용 C)은 ① · ④의 「주입 → 재개」 값으로 본다.
 
