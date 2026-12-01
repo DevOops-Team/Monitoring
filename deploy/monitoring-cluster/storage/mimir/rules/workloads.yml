@@ -79,3 +79,29 @@ groups:
         annotations:
           summary: '{{ $labels.cluster }} · {{ $labels.namespace }}/{{ $labels.workload }} Ready 0개 — 그 EKS에서 그 기능이 멈췄다'
           standard: MON-STD-31
+
+      # GPU 노드 수 (MON-STD-33). EKS마다 GPU 노드 5대(학습 4 + 예비 1)가 떠 있다는 전제로 복구가 짜여 있다.
+      # 스팟이 회수되면 노드그룹이 새 노드를 요청하는데, 스팟 용량이 없으면 계속 실패한 채로 남는다
+      # (12/01 eks-b: 4대 회수 뒤 UnfulfillableCapacity로 1대만 남음 — 알려 주는 것이 없었다).
+      #  - Ready이고 GPU가 잡힌(allocatable nvidia.com/gpu > 0) 노드만 센다. 드라이버가 안 올라온 노드는 학습에 못 쓴다
+      #  - 0대일 때도 울리게 한다: 노드가 하나도 없으면 count 결과가 비므로, KSM이 긁히는 클러스터에 0을 채운다
+      #  - 10분: 회수 뒤 정상 보충(몇 분)과 켠 직후에는 울리지 않게. 일부러 내리는 EKS(펜싱됨)는 뺀다
+      - alert: EksGpuNodesShort
+        expr: >
+          (
+            count by (cluster) (
+              (kube_node_status_condition{job="kube-state-metrics", cluster=~"eks-(a|b|c)", condition="Ready", status="true"} == 1)
+              and on (cluster, node)
+              (kube_node_status_allocatable{job="kube-state-metrics", cluster=~"eks-(a|b|c)", resource="nvidia_com_gpu"} > 0)
+            )
+            or on (cluster)
+            (0 * max by (cluster) (up{job="kube-state-metrics", cluster=~"eks-(a|b|c)"} == 1))
+          ) < 5
+          unless on (cluster)
+          label_replace(kube_customresource_multikueuecluster_info{cluster="onprem-manager", fenced="true", name=~"eks-(a|b|c)"}, "cluster", "$1", "name", "(.+)")
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.cluster }} GPU 노드 Ready {{ $value }}대 — 5대보다 적은 채로 10분째다(스팟 용량 부족이면 노드그룹이 못 채운다)'
+          standard: MON-STD-33

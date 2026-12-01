@@ -140,3 +140,87 @@ tests:
             exp_annotations:
               summary: 'eks-a · kueue-system/kueue-controller-manager Ready 0개 — 그 EKS에서 그 기능이 멈췄다'
               standard: MON-STD-31
+
+  # 스팟 회수로 5대 → 3대, 노드그룹이 못 채움: 10분 뒤 울린다. 5분 만에 다시 차면 안 울린다(eks-b)
+  - name: EKS의 GPU 노드가 5대보다 적은 채로 10분이면 울린다
+    interval: 15s
+    input_series:
+      - series: 'up{job="kube-state-metrics", cluster="eks-a"}'
+        values: '1x100'
+      - series: 'kube_node_status_condition{job="kube-state-metrics", cluster="eks-a", node="g1", condition="Ready", status="true"}'
+        values: '1x100'
+      - series: 'kube_node_status_condition{job="kube-state-metrics", cluster="eks-a", node="g2", condition="Ready", status="true"}'
+        values: '1x100'
+      - series: 'kube_node_status_condition{job="kube-state-metrics", cluster="eks-a", node="g3", condition="Ready", status="true"}'
+        values: '1x100'
+      - series: 'kube_node_status_condition{job="kube-state-metrics", cluster="eks-a", node="g4", condition="Ready", status="true"}'
+        values: '1x8 0x4 stale'
+      - series: 'kube_node_status_condition{job="kube-state-metrics", cluster="eks-a", node="g5", condition="Ready", status="true"}'
+        values: '1x8 stale'
+      - series: 'kube_node_status_condition{job="kube-state-metrics", cluster="eks-a", node="cpu1", condition="Ready", status="true"}'
+        values: '1x100'
+      - series: 'kube_node_status_allocatable{job="kube-state-metrics", cluster="eks-a", node="g1", resource="nvidia_com_gpu"}'
+        values: '1x100'
+      - series: 'kube_node_status_allocatable{job="kube-state-metrics", cluster="eks-a", node="g2", resource="nvidia_com_gpu"}'
+        values: '1x100'
+      - series: 'kube_node_status_allocatable{job="kube-state-metrics", cluster="eks-a", node="g3", resource="nvidia_com_gpu"}'
+        values: '1x100'
+      - series: 'kube_node_status_allocatable{job="kube-state-metrics", cluster="eks-a", node="g4", resource="nvidia_com_gpu"}'
+        values: '1x12 stale'
+      - series: 'kube_node_status_allocatable{job="kube-state-metrics", cluster="eks-a", node="g5", resource="nvidia_com_gpu"}'
+        values: '1x8 stale'
+      # eks-b: 2분 15초부터 4대였다가 약 5분 뒤 다시 5대
+      - series: 'up{job="kube-state-metrics", cluster="eks-b"}'
+        values: '1x100'
+      - series: 'kube_node_status_condition{job="kube-state-metrics", cluster="eks-b", node="h1", condition="Ready", status="true"}'
+        values: '1x8 0x20 1x70'
+      - series: 'kube_node_status_condition{job="kube-state-metrics", cluster="eks-b", node="h2", condition="Ready", status="true"}'
+        values: '1x100'
+      - series: 'kube_node_status_condition{job="kube-state-metrics", cluster="eks-b", node="h3", condition="Ready", status="true"}'
+        values: '1x100'
+      - series: 'kube_node_status_condition{job="kube-state-metrics", cluster="eks-b", node="h4", condition="Ready", status="true"}'
+        values: '1x100'
+      - series: 'kube_node_status_condition{job="kube-state-metrics", cluster="eks-b", node="h5", condition="Ready", status="true"}'
+        values: '1x100'
+      - series: 'kube_node_status_allocatable{job="kube-state-metrics", cluster="eks-b", node="h1", resource="nvidia_com_gpu"}'
+        values: '1x100'
+      - series: 'kube_node_status_allocatable{job="kube-state-metrics", cluster="eks-b", node="h2", resource="nvidia_com_gpu"}'
+        values: '1x100'
+      - series: 'kube_node_status_allocatable{job="kube-state-metrics", cluster="eks-b", node="h3", resource="nvidia_com_gpu"}'
+        values: '1x100'
+      - series: 'kube_node_status_allocatable{job="kube-state-metrics", cluster="eks-b", node="h4", resource="nvidia_com_gpu"}'
+        values: '1x100'
+      - series: 'kube_node_status_allocatable{job="kube-state-metrics", cluster="eks-b", node="h5", resource="nvidia_com_gpu"}'
+        values: '1x100'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: EksGpuNodesShort
+        exp_alerts: []
+      - eval_time: 12m30s
+        alertname: EksGpuNodesShort
+        exp_alerts:
+          - exp_labels: {severity: warning, cluster: eks-a}
+            exp_annotations:
+              summary: 'eks-a GPU 노드 Ready 3대 — 5대보다 적은 채로 10분째다(스팟 용량 부족이면 노드그룹이 못 채운다)'
+              standard: MON-STD-33
+
+  # GPU 노드가 하나도 없어도(count 결과가 빔) KSM이 긁히면 0대로 울린다. 펜싱된 EKS는 안 울린다
+  - name: GPU 노드가 0대여도 울리고 펜싱된 EKS는 뺀다
+    interval: 15s
+    input_series:
+      - series: 'up{job="kube-state-metrics", cluster="eks-a"}'
+        values: '1x60'
+      - series: 'kube_node_status_condition{job="kube-state-metrics", cluster="eks-a", node="cpu1", condition="Ready", status="true"}'
+        values: '1x60'
+      - series: 'up{job="kube-state-metrics", cluster="eks-b"}'
+        values: '1x60'
+      - series: 'kube_customresource_multikueuecluster_info{cluster="onprem-manager", fenced="true", name="eks-b"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 10m30s
+        alertname: EksGpuNodesShort
+        exp_alerts:
+          - exp_labels: {severity: warning, cluster: eks-a}
+            exp_annotations:
+              summary: 'eks-a GPU 노드 Ready 0대 — 5대보다 적은 채로 10분째다(스팟 용량 부족이면 노드그룹이 못 채운다)'
+              standard: MON-STD-33
