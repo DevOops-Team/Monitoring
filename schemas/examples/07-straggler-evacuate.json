@@ -32,6 +32,6 @@
   "straggler_evidence": {
     "duration_seconds": 720,
     "cause_node": "ip-10-0-1-23",
-    "estimated_gain_seconds": 1980
+    "estimated_gain_seconds": 2580
   }
 }

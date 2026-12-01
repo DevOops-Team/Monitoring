@@ -622,7 +622,7 @@ def test_straggler_worth_moving_carries_evidence(slow_env):
     assert pipe.handle(straggler(), at(720)) == p.PUBLISHED
     e = fake.sent[0]["payload"]
     assert (e["category"], e["suggested_action"], e["source"]) == ("straggler", "evacuate_preemptive", "straggler")
-    assert e["straggler_evidence"] == {"duration_seconds": 720, "cause_node": "node-3", "estimated_gain_seconds": 1980}
+    assert e["straggler_evidence"] == {"duration_seconds": 720, "cause_node": "node-3", "estimated_gain_seconds": 2580}
     assert e["straggler_evidence"]["cause_node"] == e["node"]       # 스키마로 못 막는 조건 (fault-event.md 2절)
     assert (e["raw"]["metric"], e["raw"]["value"]) == ("train_rank_compute_seconds_ratio", 1.6)
     assert e["dedup_key"] == f"{GPU}|straggler|{int(T0.timestamp())}"
@@ -631,11 +631,11 @@ def test_straggler_worth_moving_carries_evidence(slow_env):
 
 def test_straggler_not_worth_moving_holds_with_evidence(slow_env):
     pipe, fake, life = slow_env
-    life.apply(progress(9000), T0)                      # 남은 1,000 스텝 × 0.6초 = 손해 600초 < 1,800
+    life.apply(progress(9600), T0)                      # 남은 400 스텝 × 0.6초 = 손해 240초 < 600
     assert pipe.handle(straggler(), at(720)) == p.PUBLISHED
     e = fake.sent[0]["payload"]
     assert (e["category"], e["suggested_action"], e["confidence"]) == ("straggler", "hold", 0.75)
-    assert e["straggler_evidence"]["estimated_gain_seconds"] == -300
+    assert e["straggler_evidence"]["estimated_gain_seconds"] == -60
 
 
 def test_straggler_is_published_once_per_job_generation_node(slow_env):
