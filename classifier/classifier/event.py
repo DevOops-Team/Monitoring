@@ -26,7 +26,7 @@ class Context:
     # job_failed 전용: trainer 로그에서 찾은, 가장 먼저 죽은 Pod의 노드와 그 로그 줄. 못 찾으면 None
     node: str | None = None
     log_line: str | None = None     # Pod 종료 · 작업 실패에서 메모리 부족 줄을 찾았으면 그 줄
-    oom: bool = False               # trainer 로그에서 GPU 메모리 부족을 확인했다 → refuse (rules.py)
+    oom: bool = False               # trainer 로그(GPU) · 커널 로그(컨테이너 한도)에서 메모리 부족을 확인했다 → refuse (rules.py)
     # job_failed 전용: 그 작업의 Pod가 쫓겨났다(Evicted). "pod" = 그 Pod의 한도 초과, "node" = 그 노드가 디스크 · 메모리 압박(또는 모름)
     evicted: str | None = None
     # job_failed 전용: 그 작업의 노드가 재조정 권고를 받았고 노드그룹이 비우는 중(cordon)이었다. 그 노드는 node에 싣는다
