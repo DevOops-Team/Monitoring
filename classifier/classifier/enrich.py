@@ -102,6 +102,9 @@ class Enricher:
         if s.signal == "node_lost":     # 노드가 사라졌다. 그 노드의 Fluent Bit이 꺼진 건 당연하니 클러스터 수집 경로만 본다
             return Context(az=self._az(s, at=s.ts), collector_healthy=self._collector_healthy(s, node_path=False),
                            jobs=self._cluster_jobs(s, node=s.node))
+        if s.signal == "spot":      # 예고만 왔고 노드는 아직 살아 있다. 그 노드에서 돌던 작업을 노드 소실과 같은 식으로 찾는다
+            return Context(az=self._az(s), collector_healthy=self._collector_healthy(s),
+                           jobs=self._cluster_jobs(s, node=s.node))
         if s.signal == "job_failed":    # 작업 · 세대는 알람에 있다. 노드는 로그에서 찾고, 수집 경로는 클러스터 것만 본다
             oom = self._trainer_line(s, s.job_id, s.generation, OOM_LINE)
             node, line = oom or self._trainer_line(s, s.job_id, s.generation, FAILED_LINE) or (None, None)

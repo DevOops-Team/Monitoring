@@ -145,6 +145,19 @@ def test_node_lost_finds_the_running_job_on_that_node():
     assert az_at == TS and az_expr.startswith("last_over_time(")      # 노드가 이미 지워졌을 수 있다
 
 
+def test_spot_finds_the_running_job_on_that_node():
+    """예고 시각에 그 노드에서 Running이던 학습 Pod를 노드 소실과 같은 식으로 찾는다. 작업이 없으면 빈 목록(KSM이 긁힐 때만)."""
+    spot = signal(signal="spot", source="spot", xid=None)
+    mimir = FakeMimir(kube_pod_labels=[POD], up=UP)
+    ctx = Enricher(mimir)(spot)
+    assert (ctx.jobs, ctx.job_id) == ((("3f9a1c2e", 3),), None)
+    jobs_expr = next(e for e, _ in mimir.calls if "kube_pod_labels" in e)
+    assert 'phase="Running"' in jobs_expr and 'kube_pod_info{cluster="eks-a", node="n1"}' in jobs_expr
+    up = {"__value__": 1.0}
+    assert Enricher(FakeMimir(**{"kube-state-metrics": [up]}))(spot).jobs == ()
+    assert Enricher(FakeMimir(kube_pod_labels=RuntimeError("down")))(spot).jobs is None
+
+
 def test_node_lost_still_needs_cluster_collectors():
     assert not Enricher(FakeMimir(up=UP[:1]))(node_lost()).collector_healthy             # 게이트웨이 없음
 
