@@ -146,7 +146,8 @@ Alertmanager 웹훅 ─▶ signals ─▶ enrich ─▶ intended ─▶ rules �
 | 같은 (job_id, generation)의 `job.fenced` · `job.cancelled`를 봄 | 버림 (`intended`) |
 | 신호의 generation < 그 작업의 최신 세대 | 버림 (`stale_generation`, 옛 세대의 뒤늦은 종료) |
 | 같은 (job_id, generation)에 원인 사건을 이미 냄 | 버림 (`absorbed`) |
-| 같은 (job_id, generation)에 다른 종류의 종료 사건(`pod_exit` ↔ `job_failed`)을 이미 냄 | 버림 (`absorbed`). 같은 종류끼리는 그대로다(여러 랭크의 `pod_exit`는 Pod마다 나간다) |
+| 같은 (job_id, generation)에 다른 종류의 종료 사건(`pod_exit` ↔ `job_failed`)을 이미 냄 | 버림 (`absorbed`) |
+| 같은 (job_id, generation)에 **같은 action**의 종료 사건을 이미 냄 (한 작업의 랭크들이 같이 죽어 Pod마다 신호가 온 경우) | 버림 (`absorbed`, 2026-12-01 GPU-220). 판정까지 한 뒤에 본다. action이 다르면 낸다 — 한 랭크는 메모리 부족(`refuse`), 다른 랭크는 그 여파(`restart_in_place`)일 때 `refuse`가 묻히면 안 된다. `hold`로 낸 것은 사건으로 기억하지 않아 다음 랭크를 따로 판정한다. 버린 Pod는 `correlated`에 싣지 않고 분류기 로그 `exit.absorbed`에만 남는다 |
 | 그 작업 · 세대의 노드 중 Ready가 아닌 노드가 있음(1절 표, Mimir 조회) | 내지 않고 **신호 발생 시각 + 120초**까지 더 기다린다. 그 사이 `node_lost` 사건이 나가면 거기에 묶인다(아래). 120초에 다시 물어 여전히 Ready가 아니면 `hold`, 돌아왔으면 아래 행으로 간다 |
 | `job.lifecycle` 읽기가 끊겨 있음 | `hold`로 낸다 (확인할 수 없음) |
 | 위에 해당 없음 | 3.3절 `pod_exit`(또는 `job_failed`) 행으로 낸다 |
@@ -257,7 +258,7 @@ Pod 2개가 서로 다른 노드에 뜨고, 쿠버네티스 Lease `classifier`�
 - [x] (나) 사이트 알람을 분류기로 보내기(11/25, GPU-220): 펜싱된 EKS를 룰에서 빼게 된 뒤 AM 라우트 `xid|pod_exit|node_lost|site` + 분류기 `ENABLED_SIGNALS`에 site(Gitops #109)
 - [x] (나) 커널 로그 경로 Xid 룰을 실제 줄로 확인(11/30, GPU-218). 진짜 Xid 43 줄(`NVRM: Xid (PCI:0000:00:1e): 43, pid=…, name=python, channel 0x…`)이 룰의 정규식과 맞았고, `FailoverXidKernel` → Alertmanager → 분류기로 가서 `FailoverXidDcgm`과 `gpu.fault` 1건으로 묶였다(커널 로그 쪽이 약 8초 빠름). Xid 1번에 Xid 줄 1개 · 알람 1개라 「줄마다 알람」을 그대로 둔다. 학습 중인 GPU에서는 복구까지 갔다. 원문 · 시각 = `docs/measurements/2026-11-30-fault-injection.md` 8절
 - [ ] (나) 위에서 미룬 것: 정규식을 줄 맨 앞에 고정(룰 파일을 고치면 Loki가 다시 뜬다 → 다른 룰 변경과 같이) · Xid 한 번에 줄이 여러 개 찍히는 종류(48 등)는 본 적이 없다
-- [ ] (나) 두 랭크가 같은 초에 죽으면 Pod 종료 사건이 2건 나간다(11/30 통신 버리기 · 팀원 시험). 중복 제거 대상이 Pod라서다. 컨트롤러는 세대를 한 번만 올린다. 작업 · 세대로 한 번 더 묶을지 정한다
+- [x] (나) 두 랭크가 같은 초에 죽으면 Pod 종료 사건이 2건 나간다(11/30 통신 버리기 · 팀원 시험 · 12/01 메모리 부족). 중복 제거 대상이 Pod라서다. 컨트롤러는 세대를 한 번만 올린다 — 2026-12-01 고침(GPU-220): 같은 작업 · 세대에 같은 action의 종료 사건은 1건만 낸다(4절 표). 단위 테스트로만 확인했고 실제 주입으로는 확인 전
 - [ ] (나, 다음 EKS) 스팟 회수 예고를 실제 주입으로 확인하고 켜기(GPU-219). 출처는 11/27에 정했다: 관리형 노드그룹은 예고 때 노드를 비우기만 하고 쿠버네티스에 스팟 표시를 남기지 않고, IaC · Gitops에 Node Termination Handler · EventBridge도 없다 → GPU 노드 DaemonSet `spot-notice-exporter`가 IMDS를 읽어 지표로 내고 룰 `FailoverSpotNotice`가 알람을 낸다. 가짜 IMDS · kind · promtool로만 검증했다. 남은 것: EKS Pod에서 IMDS가 닿는지(`spot_notice_imds_ok` 1, 런치 템플릿 hop limit 2 전제) → 한송이에게 `source=spot` 사건 모양 확인 → Alertmanager 라우트 + `ENABLED_SIGNALS`에 `spot` → 예고 주입 1건이 2분 안에 `gpu.fault` 1건인지 · 예고 → 발행 몇 초인지 · 예고 뒤 같은 노드의 `node_lost` · 비워지며 죽은 Pod의 종료 신호가 따로 사건이 되지 않는지. 절차 = deploy/README.md 「장애 주입」 ⑨. 알고 두는 것: rebalance 권고는 보지 않는다(권고만으로 EKS가 노드를 비우면 예고 알람보다 Pod 종료가 먼저 온다) · exporter가 IMDS를 못 읽으면 예고를 못 보고 노드가 사라진 뒤 `node_lost`로 잡힌다(exporter 고장을 알리는 룰은 없다)
 - [x] (나) `FailoverXidDcgm`이 같은 번호 재발을 못 보던 것(11/24, GPU-221): `DCGM_EXP_XID_ERRORS_COUNT`(Xid 번호별 최근 10분 횟수, 11/23 EKS 주입에서 값 확인)가 1분 전보다 늘었거나 1분 전엔 없었으면 울린다. 창은 dcgm-exporter env로 5분 → 10분. 번호 경로는 횟수 지표가 없을 때를 위해 남겼다(같은 GPU면 알람 하나). **한계**: 앞 Xid가 창에서 빠진 뒤 수집 주기(15초) 안에 같은 번호가 다시 나면(간격 10분 ~ 10분 15초) 빈 순간이 기록되지 않아 못 본다. 수집 주기를 줄여도 exporter 계산 주기(5초)가 남아 0은 안 된다. 빈틈 없이 막는 것은 커널 로그 경로(위 항목, GPU-218 — 줄마다 알람 하나, 11/27에 룰을 넣었고 실제 줄 확인 전)다
 - [ ] (나 · 한송이) GPU-221 실측: EKS 학습 중 `dcgmi`로 같은 Xid를 5분 간격 2번 주입 → `gpu.fault` 2건(deploy/README.md 「장애 주입」 ③)
