@@ -23,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 IMDS = os.environ.get("IMDS_URL", "http://169.254.169.254")    # 로컬 시험에서만 바꾼다
 state = {"ok": None, "first_seen": None, "scheduled": None, "rebalance": None}     # ok: 첫 조회 전 None
+rebalance_failed = False    # 권고 조회가 계속 실패하는 동안 처음 한 번만 적으려고
 
 
 def parse_time(value):
@@ -46,6 +47,24 @@ def fetch(token, path):
         raise
 
 
+def poll_rebalance(token):
+    """재조정 권고는 덤이다. 실패해도 회수 예고 쪽 상태(imds_ok)를 건드리지 않고, 확인 못 한 권고는 지표에서 뺀다."""
+    global rebalance_failed
+    try:
+        rebalance = fetch(token, "events/recommendations/rebalance")
+        if rebalance is None:
+            state["rebalance"] = None
+        elif state["rebalance"] is None:
+            state["rebalance"] = parse_time(rebalance["noticeTime"])
+            print(f"rebalance recommendation: {rebalance}", flush=True)
+        rebalance_failed = False
+    except Exception as e:
+        state["rebalance"] = None
+        if not rebalance_failed:
+            print(f"rebalance read failed: {e!r}", flush=True)
+        rebalance_failed = True
+
+
 def poll():
     while True:
         try:
@@ -57,14 +76,8 @@ def poll():
                 state.update(first_seen=time.time())    # 예고부터 올린다. 아래 시각 해석이 실패해도 예고는 나간다
                 print(f"spot notice: {notice}", flush=True)
                 state["scheduled"] = parse_time(notice["time"])
-            # 예고를 먼저 처리한다. 권고 조회 · 해석이 실패해도 예고는 이미 나갔다
-            rebalance = fetch(token, "events/recommendations/rebalance")
-            if rebalance is None:
-                state["rebalance"] = None
-            elif state["rebalance"] is None:
-                print(f"rebalance recommendation: {rebalance}", flush=True)
-                state["rebalance"] = parse_time(rebalance["noticeTime"])
             state["ok"] = 1
+            poll_rebalance(token)
         except Exception as e:      # IMDS가 안 닿아도 죽지 않고 imds_ok 0으로 알린다
             if state["ok"] != 0:    # 계속 실패하는 동안은 처음 한 번만 적는다
                 print(f"imds failed: {e!r}", flush=True)
