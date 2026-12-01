@@ -653,29 +653,31 @@ date '+%T'; aws ec2 terminate-instances --instance-ids $IDS $R
 
 둘 다 볼 것: 죽은 Pod가 15초 안에 지워져 `FailoverJobFailed`로만 잡히는지(그러면 종료 사유가 사건에 없다 → 컨테이너 OOM은 `restart_in_place`로 나가고, GPU OOM은 로그로 찾아 `refuse`).
 
-### ⑦ 스트래글러 — GPU 클럭 제한 (아직 실행 전 — 절차 초안, 11/26, GPU-296)
+### ⑦ 스트래글러 — GPU 클럭 제한 (12/01 첫 실행 — 통과, GPU-296)
 
 한 노드의 GPU 클럭을 낮춰 그 랭크만 느리게 만든다. 목적은 둘이다: `FailoverStraggler` → 사건의 `straggler_evidence`가 실제 값으로 맞게 나오는지, 그리고 **판정 숫자(10분 지속 · 이전 비용 900초 · 안전 계수 2)를 실측으로 다시 정할 재료**를 얻는 것.
-학습이 길어야 1시간이라 지금 숫자로는 「옮겨라」가 거의 안 나온다(손해 30분 이상이어야 함) → 이번엔 `hold`가 나오는 것이 정상이다.
+크게 느려지면 지금 숫자로도 「옮겨라」(`evacuate_preemptive`)가 나온다(12/01: 6배 느려지자 그렇게 나갔다). 조금만 느려지면 손해가 30분에 못 미쳐 `hold`다.
 
 준비
 - **랭크 3개 이상인 작업**으로 한다. 랭크가 2개면 중앙값이 두 값의 평균이라 3배 넘게 느려야 1.5를 넘는다
 - 남은 학습이 20분 이상인 시점에 시작한다(알람까지 10분)
-- 한송이에게 시각을 알린다. 컨트롤러의 `straggler_auto_migration_enabled`가 꺼져 있으면 사건은 HOLD로만 기록된다
+- 한송이에게 시각을 알린다. **컨트롤러 2.19.0(12/01)부터 실행 모드면 자동 이전이 켜져 있다**(옛 설정 `straggler_auto_migration_enabled: false`는 무시된다) → `evacuate_preemptive` 사건이 조건(옮길 자리 · 작업당 1회 등)을 통과하면 실제로 예비 노드로 옮긴다. 그 전 버전은 HOLD로만 기록했다
 
 ```bash
-# 대상: 학습 Pod가 도는 GPU 노드 하나. 그 노드의 dcgm-exporter Pod 안에서 nvidia-smi를 쓴다
+# 대상: 학습 Pod가 도는 GPU 노드 하나. 그 노드에 시험 Pod를 올려 그 안에서 nvidia-smi를 쓴다
 kubectl -n training get pods -o wide -L devoops/job-id,devoops/generation
-DCGM=<그 노드의 dcgm-exporter Pod>
+NODE=<느리게 만들 랭크의 노드>
+sed "s/NODE_NAME/$NODE/" deploy/eks/fault-injection/gpu-clock-pod.yaml | kubectl apply -f -
+kubectl -n monitoring wait --for=condition=Ready pod/gpu-clock --timeout=60s
 
 # 지금 클럭과 낮출 수 있는 범위 확인 (T4)
-kubectl -n monitoring exec "$DCGM" -c nv-hostengine -- nvidia-smi --query-gpu=clocks.gr,clocks.max.gr --format=csv
+kubectl -n monitoring exec gpu-clock -- nvidia-smi --query-gpu=clocks.gr,clocks.max.gr --format=csv
 
 # 제한 (최저 ~ 최저로 고정). T0 = 이 시각
-date '+%T'; kubectl -n monitoring exec "$DCGM" -c nv-hostengine -- nvidia-smi -lgc 300,300
+date '+%T'; kubectl -n monitoring exec gpu-clock -- nvidia-smi -lgc 300,300
 ```
 
-- 이 컨테이너에서 `nvidia-smi`가 없거나 권한이 없으면(처음 해 보는 것이다) 노드에 SSM으로 들어가서 같은 명령을 쓴다. 어느 쪽으로 됐는지 적어 온다
+- dcgm-exporter Pod의 `nv-hostengine` 컨테이너에서는 조회만 되고 제한은 `permission to change clocks`로 거부된다(capabilities를 전부 뺀 컨테이너). EKS 노드는 SSM에도 등록돼 있지 않다 → 시험 Pod(`SYS_ADMIN`만 더함)를 쓴다(12/01)
 - 클럭을 최저로 해도 비율이 1.5를 못 넘으면 그 값을 적어 온다(임계 재검토 재료)
 
 볼 것
@@ -687,16 +689,19 @@ date '+%T'; kubectl -n monitoring exec "$DCGM" -c nv-hostengine -- nvidia-smi -l
 | 3 | 원인 알람 | Alertmanager | 1.5를 넘은 지 10분 뒤 `FailoverStraggler`, `signal="straggler"` · `node` · `job_id` · `generation` · `rank`, annotation `event_ts`(느려진 시각) · `ratio`. 수신자 `classifier`. **느린 동안 계속 떠 있다** |
 | 4 | 발행 | Loki `event.published` | `category` `straggler` · `action` `hold`(또는 `evacuate_preemptive`) 1건. 1분마다 다시 오는 알람은 `classifier_alerts_total{outcome="duplicate"}`만 오른다 |
 | 5 | 증거 | `gpu.fault` 사건 | `straggler_evidence.duration_seconds` ≥ 600 · `cause_node` = `node` · `estimated_gain_seconds` = 남은 스텝 × (2번의 두 값 차이) − 900에 가까운가. 증거가 없으면 대장 Pod 로그의 `straggler.gain_unknown` |
-| 6 | 컨트롤러 | #alerts-gpu `RecoveryHold` | HOLD 1건(`straggler_auto_migration_disabled` 또는 조건 미달). 학습은 그대로 돈다 |
+| 6 | 컨트롤러 | #alerts-gpu `RecoveryHold` · 새 세대 Pod | 2.19.0부터: `evacuate_preemptive`면 예비 노드로 이전(새 세대), 조건 미달 · 자리 없음 · `hold` 사건이면 HOLD 1건이고 학습은 그대로 돈다. 실제 이전은 아직 확인 전(한송이와 공동 시험) |
 
 적어 올 것(숫자 재검토용): 느려지기 전 · 후 step 시간, 비율, 알람까지 걸린 시간, 클럭을 풀면 비율이 몇 초 만에 돌아오는지. 실제 이전 시간(이전 비용 C)은 ① · ④의 「주입 → 재개」 값으로 본다.
 
 **끝나면 반드시 클럭 제한을 푼다.** 인스턴스가 살아 있는 동안 남는다.
 
 ```bash
-kubectl -n monitoring exec "$DCGM" -c nv-hostengine -- nvidia-smi -rgc
+kubectl -n monitoring exec gpu-clock -- nvidia-smi -rgc
 # 확인: 비율이 1.0 근처로 돌아오고 FailoverStraggler가 꺼진다
+kubectl -n monitoring delete pod gpu-clock      # 반드시 -rgc 뒤에. Pod를 지워도 제한은 노드에 남는다
 ```
+
+**12/01 결과**(랭크 3개, 랭크 2를 제한): 계산 시간 1.37 → 6.82초 · 비율 5.9(33초 안), 알람은 10분 42초 · 발행은 10분 56초 뒤, `evacuate_preemptive` 1건 → 컨트롤러 2.18.2는 HOLD(`straggler_auto_migration_disabled`) + Slack. 학습은 안 끊겼다. 해제 60초 뒤 비율 1.0, 82초 뒤 알람이 꺼졌다. 값은 `docs/measurements/2026-12-01-fault-injection.md` 3절.
 
 ### ⑧ 실제 Xid 내기 — 커널 로그 경로 확인 (11/30 첫 실행 — 통과, GPU-218)
 

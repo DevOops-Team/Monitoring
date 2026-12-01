@@ -1,0 +1,38 @@
+# GPU 클럭을 제한하는 시험 Pod (GPU-296). 절차 = deploy/README.md 「⑦ 스트래글러 — GPU 클럭 제한」.
+# Argo CD가 관리하지 않는다(kustomization에 없음). 시험할 때만 손으로 올리고 끝나면 지운다.
+#
+# 왜 따로 있나: dcgm-exporter Pod의 nv-hostengine 컨테이너는 capabilities를 전부 뺐기 때문에
+#   `nvidia-smi -lgc`가 「permission to change clocks」로 거부된다(12/01). EKS 노드는 SSM에도 등록돼 있지 않다.
+# 하는 일: 뜨기만 한다. 주입 · 해제는 kubectl exec로 `nvidia-smi -lgc 300,300` · `nvidia-smi -rgc`.
+#   클럭 제한은 Pod가 아니라 **그 노드의 GPU**에 걸리고, Pod를 지워도 남는다 → 지우기 전에 반드시 -rgc.
+# 권한: SYS_ADMIN(NVML이 클럭 변경에 요구). GPU는 자원 요청 없이 본다(학습 Pod가 GPU를 잡고 있어도 뜬다).
+# 이미지 = dcgm-exporter 사이드카와 같은 것(노드에 이미 있다, nvidia-smi 포함)
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gpu-clock
+  namespace: monitoring
+  labels: {app.kubernetes.io/name: gpu-clock}
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false      # API를 부르지 않는다
+  activeDeadlineSeconds: 7200              # 지우는 것을 잊어도 2시간 뒤 끝난다(클럭 제한은 남는다)
+  terminationGracePeriodSeconds: 5
+  nodeSelector:
+    kubernetes.io/hostname: NODE_NAME      # 올릴 때 sed로 바꾼다 (느리게 만들 랭크가 도는 노드)
+  tolerations:
+    - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+    - {key: devoops/spare, operator: Exists, effect: NoSchedule}
+  imagePullSecrets:
+    - name: ghcr-pull
+  containers:
+    - name: gpu-clock
+      image: ghcr.io/devoops-team/dcgm-hostengine:1.8.0
+      command: ["sleep", "7200"]
+      securityContext:
+        runAsUser: 0
+        allowPrivilegeEscalation: false
+        capabilities: {drop: [ALL], add: [SYS_ADMIN]}
+      resources:
+        requests: {cpu: 10m, memory: 32Mi}
+        limits: {memory: 128Mi}
