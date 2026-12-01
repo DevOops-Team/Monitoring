@@ -642,7 +642,7 @@ date '+%T'; aws ec2 terminate-instances --instance-ids $IDS $R
 
 ### ⑥ OOM 두 가지 (12/01 첫 실행 — GPU는 통과, 컨테이너는 두 번 중 한 번, GPU-222)
 
-**12/01 결과**: GPU OOM = 제출 화면 `batch_size_per_gpu` 64 → `CUDA out of memory` 줄 → `refuse` → REJECTED(죽음 → 발행 31초). 컨테이너 OOM = 호스트 메모리 15GiB를 잡는 `train.py`(개인 lab `fault-injection/oom-container/`) → 1회는 `OOMKilled`를 보고 `refuse`, **2회는 죽은 Pod가 먼저 지워져 `FailoverJobFailed`로만 잡혔고 `restart_in_place`(`node` 없음)로 나가 재시작이 시작됐다**(아래 「둘 다 볼 것」의 그 경우). 커널 로그의 `Memory cgroup out of memory` 줄은 두 번 모두 Loki에 왔다. **같은 날 고침**: 작업 실패를 판정할 때 그 Pod의 UID가 든 커널 로그 `oom-kill` 줄을 찾아 `refuse`로 낸다(GPU-222, 12/01 데이터로 확인 · 다음 주입 때 2회를 다시 해 `refuse`인지 본다). 값은 `docs/measurements/2026-12-01-fault-injection.md` 2절.
+**12/01 결과**: GPU OOM = 제출 화면 `batch_size_per_gpu` 64 → `CUDA out of memory` 줄 → `refuse` → REJECTED(죽음 → 발행 31초). 컨테이너 OOM = 호스트 메모리 15GiB를 잡는 `train.py`(개인 lab `fault-injection/oom-container/`) → 1회는 `OOMKilled`를 보고 `refuse`, **2회는 죽은 Pod가 먼저 지워져 `FailoverJobFailed`로만 잡혔고 `restart_in_place`(`node` 없음)로 나가 재시작이 시작됐다**(아래 「둘 다 볼 것」의 그 경우). 커널 로그의 `Memory cgroup out of memory` 줄은 두 번 모두 Loki에 왔다. **같은 날 고침**: 작업 실패를 판정할 때 그 Pod의 UID가 든 커널 로그 `oom-kill` 줄을 찾아 `refuse`로 낸다(GPU-222). 18:17 재주입 3회: 전부 `refuse` 1건씩, 그중 1회가 작업 실패 알람으로만 잡힌 경우였다(측정 노트 8절). 값은 `docs/measurements/2026-12-01-fault-injection.md` 2절.
 
 분류기는 메모리 부족을 일반 Pod 종료와 구분해 바로 `refuse`로 낸다(GPU-222, 한송이 POD-003 · 004): 종료 사유 `OOMKilled` 또는 trainer 로그의 `CUDA out of memory`, 죽은 Pod가 지워져 사유를 못 봤으면 그 Pod의 커널 로그 `oom-kill` 줄.
 그런데 실제 줄이 Loki에 한 건도 없어(11/26, 최근 7일) 찾는 글자는 PyTorch 표준 문구에 맞춘 값이다 → **로그 원문을 얻고 판정이 맞는지 보는 것**이 목적이다.

@@ -36,7 +36,7 @@
 - **1회(14:47)**: `FailoverPodExit`가 죽은 Pod를 봤고 사유 `OOMKilled` → `refuse`. 기대대로
 - **2회(15:45)**: 죽은 Pod가 `FailoverPodExit`가 보기 전에 지워졌다 → `FailoverJobFailed`만 발화 → 종료 사유를 모르고 trainer 로그에도 줄이 없어 `restart_in_place` · `node` 없음 → 컨트롤러가 재시작을 시작했다. 같은 자리에서 또 죽을 작업이라 사람이 취소했다
 - 런북 ⑥에 적어 둔 우려(죽은 Pod가 먼저 지워지면 컨테이너 메모리 부족은 `refuse`가 안 나간다)가 실제로 일어났다. 어느 경로로 잡히는지는 Pod가 지워지는 시각에 달렸다
-- **고침(같은 날, GPU-222)**: 작업 실패를 판정할 때 그 작업 Pod의 UID가 든 커널 로그 `oom-kill:constraint=CONSTRAINT_MEMCG` 줄을 찾아 `refuse`로 낸다. 위 조회를 그때 시각으로 다시 돌린 결과: `d2081061` 세대 1(15:46:05) · 세대 2(15:48:00) · `e1b6ca20` = 줄 찾음, GPU 메모리 부족이었던 `9974bfae` = 없음. 실제 재주입은 아직 안 했다
+- **고침(같은 날, GPU-222)**: 작업 실패를 판정할 때 그 작업 Pod의 UID가 든 커널 로그 `oom-kill:constraint=CONSTRAINT_MEMCG` 줄을 찾아 `refuse`로 낸다. 위 조회를 그때 시각으로 다시 돌린 결과: `d2081061` 세대 1(15:46:05) · 세대 2(15:48:00) · `e1b6ca20` = 줄 찾음, GPU 메모리 부족이었던 `9974bfae` = 없음. 재주입 결과는 8절
 
 ### 같이 본 것
 
@@ -129,3 +129,20 @@
 - trace `63325887ac97558160b3314980243868`: 분류기 `detect` 600.8초 · `classify` 0.04초 → 컨트롤러 `decide` · `recovery.claim` · `recovery.stop` → relocator `accept` · `stop` · `resubmit` · `admit` → **디스패처 `dispatcher.nominate`**(K8s #121, 처음 보임). `dispatcher.reserve`와 학습 Pod span은 없다
 - 못 본 것: 사건 본문의 `straggler_evidence` 값 · 느려진 채 두면 저절로 돌아오는지 · 다른 클러스터로 옮겨지는 경우 · 자리가 없어 HOLD가 되는 경우
 - 남은 것: 격리된 노드 `…92-168`은 cordon + `devoops/faulty` 그대로 뒀다(푸는 주체 확인 전). 이 값으로 스트래글러 숫자(지속 600초 · C 900초 · 안전 계수 2)를 재검토한다(ADR-37 · 스키마 · 컨트롤러 검사와 같이)
+
+## 8. ⑥ 컨테이너 메모리 부족 재주입 — 통과 (18:17 ~ 18:21, 분류기 1.60.1)
+
+- 2절에서 빗나간 경우와 「같이 죽은 랭크마다 사건 1건」을 고친 뒤(1.60.1, 18:07 교체) 같은 시험 코드로 2랭크 작업 3개를 냈다
+- 격리된 노드 때문에 eks-a 빈 GPU가 모자라 둘째 · 셋째 작업은 eks-b에 떴다
+
+| 작업 | 죽은 시각(커널 줄) | 잡힌 알람 | 발행 | 죽음 → 발행 | 판정 | 사건 |
+|---|---|---|---|---|---|---|
+| `b70503cd` (eks-a) | 18:18:07.8 | `FailoverPodExit` ×2 (`OOMKilled`) | 18:18:38.57 | 31초 | `app` · `refuse` | 1건, 랭크 0은 `exit.absorbed` |
+| `47f6d7bc` (eks-b) | 18:20:03.4 | **`FailoverJobFailed`만** (죽은 Pod가 먼저 지워짐) | 18:20:40.62 | 37초 | `app` · `refuse`, `node` = `…107-238` | 1건 |
+| `70aa7508` (eks-b) | 18:20:43.4 | `FailoverPodExit` ×2 (`OOMKilled`) | 18:21:14.65 | 31초 | `app` · `refuse` | 1건, 랭크 1은 `exit.absorbed` |
+
+- **`47f6d7bc`가 2절 2회와 같은 경우다.** 그때는 `restart_in_place` · `node` 없음으로 나가 재시작됐고, 이번에는 커널 로그의 `oom-kill` 줄을 찾아 `refuse`와 그 노드가 나갔다. 사건 본문(`raw.log_line`)은 보지 못했다 — 작업 실패 경로에서 `refuse`와 노드가 같이 나오는 길은 이 줄뿐이다
+- 같이 죽은 두 랭크는 사건 1건이 됐다(2절에서는 작업당 2건). Slack `[REJECTED]`는 작업당 1건
+- 컨트롤러: 세 사건 모두 `decide` span이 이어졌고 `RecoveryRejected`(`classifier_refuse`)가 발화했다. 새 세대는 없다
+- 묶인 랭크의 알람은 켜져 있는 동안 1분마다 다시 와서 분류기 로그 `exit.absorbed`가 반복된다(사건은 안 나간다)
+- 시험 코드는 8초 만에 13GiB를 잡는다(학습 시작 → 죽음 약 8초)
