@@ -39,8 +39,14 @@ groups:
 
       # 문구는 대상이 무엇인지 알 수 있게: Pod 대상이면 네임스페이스/Pod, 호스트 대상(pve · vm · pfSense · Kafka JMX)이면 host,
       # 그 밖은 job. node 라벨이 있으면 노드도. IP:포트(instance)는 Slack 템플릿이 뒤에 붙인다(deploy/values/alertmanager.yaml)
+      # EKS의 Ready가 아닌 노드에 붙은 대상은 뺀다(GPU-284): 스팟으로 회수된 노드는 노드 객체가 지워질 때까지 7 ~ 9분 NotReady로 남고,
+      # 그동안 그 노드의 kubelet · cadvisor · exporter가 안 긁혀 회수 한 번마다 이 알람이 울렸다(12/01 20대 넘게).
+      # 노드가 죽은 것은 FailoverGpuNodeLost · EksGpuNodesShort가 본다. KSM이 안 긁히면 노드 상태를 몰라 빼지 않는다(지금처럼 울린다)
       - alert: MonitoringTargetDown
-        expr: up == 0
+        expr: >
+          up == 0
+          unless on (cluster, node)
+            (kube_node_status_condition{cluster=~"eks-.*", condition="Ready", status="true"} == 0)
         for: 5m
         labels:
           severity: warning
