@@ -80,6 +80,7 @@
 - Kafka는 최소 한 번 전달이라 같은 메시지가 두 번 올 수 있다. 수집기는 `event_id`로 거른다(`ON CONFLICT (event_id) DO NOTHING`). `event_id`는 재전송에도 같다
 - 컨트롤러도 **`event_id`로만** 중복을 판정한다. `dedup_key`는 중복 제거에 쓰지 않는다 (한송이 2026-11-17, K8s develop 코드 기준). 같은 `event_id`로 내용만 바꿔 보내면 ID 충돌로 거부된다
 - 그래서 **같은 사건을 한 번만 내는 것은 분류기 책임이다.** 분류기는 직전에 보낸 이벤트와 **키와 `suggested_action`이 둘 다 같으면** 다시 보내지 않는다. 이걸 빠뜨리면 두 경로(커널 로그 · DCGM)의 같은 사건이 컨트롤러에 새 사건 두 건으로 들어간다
+- **한 작업의 랭크들이 같이 죽은 경우**(2026-12-01 GPU-220): Pod 종료 사건의 대상은 Pod라 키가 랭크마다 다르지만, 같은 `job_id` · `generation`에 같은 `suggested_action`의 종료 사건(`source: pod`)을 이미 냈으면 둘째부터는 내지 않는다. 그 전에는 랭크 수만큼 나갔다(컨트롤러 거절 카운터도 작업당 2). action이 다르면(한 랭크만 메모리 부족 등) 각각 나간다
 - 키는 같고 action이 바뀌었으면 **새 `event_id`로** 보낸다(재판정 `fault.reclassified`, `dedup_key`는 그대로). 컨트롤러는 새 사건으로 받고, 실제로 새 복구를 시작할지는 그때의 실행 세대와 펜싱 상태를 보고 정한다 (예: 08 `hold` → 01 `isolate_migrate`)
 
 ## 3. suggested_action → 컨트롤러 동작

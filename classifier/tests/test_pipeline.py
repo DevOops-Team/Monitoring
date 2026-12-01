@@ -203,7 +203,48 @@ def test_two_pods_on_one_node_are_two_incidents(env):
     pipe, fake, _ = env
     first, second = pod_exit(rank=0), pod_exit(rank=1)
     second["labels"]["node"] = first["labels"]["node"]
+    found = pipe.enrich
+    pipe.enrich = lambda s: replace(found(s), job_id="other" if s.pod.endswith("-1") else JOB)
     assert [pipe.handle(a, at(45)) for a in (first, second, first)] == [p.PUBLISHED, p.PUBLISHED, p.DUPLICATE]
+
+
+# ---------- 한 작업의 랭크들이 같이 죽음: 같은 조치면 사건 1건 (GPU-220, 11/30 · 12/01 주입) ----------
+def test_ranks_of_one_job_dying_together_are_one_incident(env):
+    pipe, fake, _ = env
+    assert [pipe.handle(pod_exit(rank=r), at(10)) for r in (0, 1, 2)] == [p.DEFERRED] * 3
+    pipe.flush(at(30))
+    assert len(fake.sent) == 1 and pipe.pending == []
+    assert pipe.handle(pod_exit(rank=3), at(60)) == p.ABSORBED         # 늦게 온 랭크도
+    assert pipe.handle(pod_exit(rank=0, generation=GEN + 1), at(90)) == p.PUBLISHED    # 다음 세대는 새 사건
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_ranks_with_different_actions_are_both_published(env, order):
+    """랭크 0은 메모리 부족(refuse), 랭크 1은 그 여파로 죽었다(restart_in_place). 어느 쪽이 먼저 판정돼도 refuse가 나간다."""
+    pipe, fake, _ = env
+    alerts = {0: oom_killed(0), 1: pod_exit(rank=1)}
+    assert [pipe.handle(alerts[r], at(45)) for r in order] == [p.PUBLISHED, p.PUBLISHED]
+    assert sorted(e["payload"]["suggested_action"] for e in fake.sent) == ["refuse", "restart_in_place"]
+    assert pipe.handle(oom_killed(2), at(46)) == p.ABSORBED             # 같은 조치는 한 번만
+
+
+def test_held_exit_does_not_absorb_the_next_rank(env):
+    """hold는 복구를 부르지 않아 사건으로 기억하지 않는다. 다음 랭크의 신호는 따로 판정한다."""
+    pipe, fake, life = env
+    life.healthy = False
+    assert pipe.handle(pod_exit(rank=0), at(45)) == p.PUBLISHED
+    life.healthy = True
+    assert pipe.handle(pod_exit(rank=1), at(46)) == p.PUBLISHED
+    assert [e["payload"]["suggested_action"] for e in fake.sent] == ["hold", "restart_in_place"]
+
+
+def test_restore_remembers_the_action_of_an_exit_event(env):
+    pipe, fake, life = env
+    pipe.handle(pod_exit(rank=0), at(45))
+    fresh = p.Pipeline(pipe.rules, pipe.publisher, pipe.enrich, life)
+    fresh.restore(fake.sent[0])
+    assert fresh.handle(pod_exit(rank=1), at(60)) == p.ABSORBED
+    assert fresh.handle(oom_killed(1), at(61)) == p.PUBLISHED           # 조치가 다르면 낸다
 
 
 def test_pending_is_bounded(env, monkeypatch):
