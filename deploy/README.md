@@ -591,6 +591,7 @@ kubectl -n monitoring exec "$DCGM" -c nv-hostengine -- dcgmi test --introspect -
 | 5 | 복구 | ①의 7번과 같다 | 새 세대가 다른 노드에서 이어서 학습. 원래 노드는 격리(해제는 한송이) |
 
 **같은 Xid 연속(GPU-221)**: 위 주입을 5분 뒤 같은 번호로 한 번 더 한다. 실행 모드라 두 번 다 실제 복구가 나가므로 번호는 79보다 덜 파괴적인 13(`restart_in_place`)으로, 한송이와 시각을 맞춘다. 볼 것: 먼저 `DCGM_EXP_XID_ERRORS_COUNT`에 `window_size_in_ms="600000"`(창 10분)이 붙었는지 → 둘째 주입 뒤 그 GPU의 `xid="13"` 값이 1 → 2 → `FailoverXidDcgm`이 다시 울리고 `gpu.fault` 2건(event_ts가 약 5분 차이). 둘째는 컨트롤러가 반복으로 거절할 수 있다 — 사건이 2건이면 통과. 같은 값을 다시 주입해도 횟수가 느는지는 이때 처음 확인한다
+**12/01 결과**: 5분 18초 간격 두 번 → 횟수 1 → 2, `gpu.fault` 2건(주입 → 발행 38.7초 · 35.6초, 원 신호 시각 차이 315초), 두 번 모두 같은 노드에서 재시작해 체크포인트부터 이어 갔다(발행 → 새 세대 첫 step 약 2분). 값은 `docs/measurements/2026-12-01-fault-injection.md` 4절
 
 **끝나면 반드시 주입값을 지운다.** 값은 엔진이 재시작될 때까지 캐시에 남는다. 남겨 두면 번호 지표가 계속 그 값이라 대시보드가 헷갈리고, 진짜 Xid는 횟수 경로로만 잡힌다.
 
@@ -639,7 +640,9 @@ date '+%T'; aws ec2 terminate-instances --instance-ids $IDS $R
 
 기대: 2 ~ 3분 뒤 `FailoverSiteDown` → 작업마다 `site` · `fence_evacuate` → 다른 EKS에서 재개. 15분 뒤 `Held`가 되면 아래 「Held 풀 때」(런북 21절).
 
-### ⑥ OOM 두 가지 (아직 실행 전 — 절차 초안, 11/26, GPU-222)
+### ⑥ OOM 두 가지 (12/01 첫 실행 — GPU는 통과, 컨테이너는 두 번 중 한 번, GPU-222)
+
+**12/01 결과**: GPU OOM = 제출 화면 `batch_size_per_gpu` 64 → `CUDA out of memory` 줄 → `refuse` → REJECTED(죽음 → 발행 31초). 컨테이너 OOM = 호스트 메모리 15GiB를 잡는 `train.py`(개인 lab `fault-injection/oom-container/`) → 1회는 `OOMKilled`를 보고 `refuse`, **2회는 죽은 Pod가 먼저 지워져 `FailoverJobFailed`로만 잡혔고 `restart_in_place`(`node` 없음)로 나가 재시작이 시작됐다**(아래 「둘 다 볼 것」의 그 경우, 미결). 커널 로그의 `Memory cgroup out of memory` 줄은 두 번 모두 Loki에 왔다. 값은 `docs/measurements/2026-12-01-fault-injection.md` 2절.
 
 분류기는 메모리 부족을 일반 Pod 종료와 구분해 바로 `refuse`로 낸다(GPU-222, 한송이 POD-003 · 004): 종료 사유 `OOMKilled` 또는 trainer 로그의 `CUDA out of memory`.
 그런데 실제 줄이 Loki에 한 건도 없어(11/26, 최근 7일) 찾는 글자는 PyTorch 표준 문구에 맞춘 값이다 → **로그 원문을 얻고 판정이 맞는지 보는 것**이 목적이다.
@@ -653,29 +656,31 @@ date '+%T'; aws ec2 terminate-instances --instance-ids $IDS $R
 
 둘 다 볼 것: 죽은 Pod가 15초 안에 지워져 `FailoverJobFailed`로만 잡히는지(그러면 종료 사유가 사건에 없다 → 컨테이너 OOM은 `restart_in_place`로 나가고, GPU OOM은 로그로 찾아 `refuse`).
 
-### ⑦ 스트래글러 — GPU 클럭 제한 (아직 실행 전 — 절차 초안, 11/26, GPU-296)
+### ⑦ 스트래글러 — GPU 클럭 제한 (12/01 첫 실행 — 통과, GPU-296)
 
 한 노드의 GPU 클럭을 낮춰 그 랭크만 느리게 만든다. 목적은 둘이다: `FailoverStraggler` → 사건의 `straggler_evidence`가 실제 값으로 맞게 나오는지, 그리고 **판정 숫자(10분 지속 · 이전 비용 900초 · 안전 계수 2)를 실측으로 다시 정할 재료**를 얻는 것.
-학습이 길어야 1시간이라 지금 숫자로는 「옮겨라」가 거의 안 나온다(손해 30분 이상이어야 함) → 이번엔 `hold`가 나오는 것이 정상이다.
+크게 느려지면 지금 숫자로도 「옮겨라」(`evacuate_preemptive`)가 나온다(12/01: 6배 느려지자 그렇게 나갔다). 조금만 느려지면 손해가 30분에 못 미쳐 `hold`다.
 
 준비
 - **랭크 3개 이상인 작업**으로 한다. 랭크가 2개면 중앙값이 두 값의 평균이라 3배 넘게 느려야 1.5를 넘는다
 - 남은 학습이 20분 이상인 시점에 시작한다(알람까지 10분)
-- 한송이에게 시각을 알린다. 컨트롤러의 `straggler_auto_migration_enabled`가 꺼져 있으면 사건은 HOLD로만 기록된다
+- 한송이에게 시각을 알린다. **컨트롤러 2.19.0(12/01)부터 실행 모드면 자동 이전이 켜져 있다**(옛 설정 `straggler_auto_migration_enabled: false`는 무시된다) → `evacuate_preemptive` 사건이 조건(옮길 자리 · 작업당 1회 등)을 통과하면 실제로 예비 노드로 옮긴다. 그 전 버전은 HOLD로만 기록했다
 
 ```bash
-# 대상: 학습 Pod가 도는 GPU 노드 하나. 그 노드의 dcgm-exporter Pod 안에서 nvidia-smi를 쓴다
+# 대상: 학습 Pod가 도는 GPU 노드 하나. 그 노드에 시험 Pod를 올려 그 안에서 nvidia-smi를 쓴다
 kubectl -n training get pods -o wide -L devoops/job-id,devoops/generation
-DCGM=<그 노드의 dcgm-exporter Pod>
+NODE=<느리게 만들 랭크의 노드>
+sed "s/NODE_NAME/$NODE/" deploy/eks/fault-injection/gpu-clock-pod.yaml | kubectl apply -f -
+kubectl -n monitoring wait --for=condition=Ready pod/gpu-clock --timeout=60s
 
 # 지금 클럭과 낮출 수 있는 범위 확인 (T4)
-kubectl -n monitoring exec "$DCGM" -c nv-hostengine -- nvidia-smi --query-gpu=clocks.gr,clocks.max.gr --format=csv
+kubectl -n monitoring exec gpu-clock -- nvidia-smi --query-gpu=clocks.gr,clocks.max.gr --format=csv
 
 # 제한 (최저 ~ 최저로 고정). T0 = 이 시각
-date '+%T'; kubectl -n monitoring exec "$DCGM" -c nv-hostengine -- nvidia-smi -lgc 300,300
+date '+%T'; kubectl -n monitoring exec gpu-clock -- nvidia-smi -lgc 300,300
 ```
 
-- 이 컨테이너에서 `nvidia-smi`가 없거나 권한이 없으면(처음 해 보는 것이다) 노드에 SSM으로 들어가서 같은 명령을 쓴다. 어느 쪽으로 됐는지 적어 온다
+- dcgm-exporter Pod의 `nv-hostengine` 컨테이너에서는 조회만 되고 제한은 `permission to change clocks`로 거부된다(capabilities를 전부 뺀 컨테이너). EKS 노드는 SSM에도 등록돼 있지 않다 → 시험 Pod(`SYS_ADMIN`만 더함)를 쓴다(12/01)
 - 클럭을 최저로 해도 비율이 1.5를 못 넘으면 그 값을 적어 온다(임계 재검토 재료)
 
 볼 것
@@ -687,16 +692,19 @@ date '+%T'; kubectl -n monitoring exec "$DCGM" -c nv-hostengine -- nvidia-smi -l
 | 3 | 원인 알람 | Alertmanager | 1.5를 넘은 지 10분 뒤 `FailoverStraggler`, `signal="straggler"` · `node` · `job_id` · `generation` · `rank`, annotation `event_ts`(느려진 시각) · `ratio`. 수신자 `classifier`. **느린 동안 계속 떠 있다** |
 | 4 | 발행 | Loki `event.published` | `category` `straggler` · `action` `hold`(또는 `evacuate_preemptive`) 1건. 1분마다 다시 오는 알람은 `classifier_alerts_total{outcome="duplicate"}`만 오른다 |
 | 5 | 증거 | `gpu.fault` 사건 | `straggler_evidence.duration_seconds` ≥ 600 · `cause_node` = `node` · `estimated_gain_seconds` = 남은 스텝 × (2번의 두 값 차이) − 900에 가까운가. 증거가 없으면 대장 Pod 로그의 `straggler.gain_unknown` |
-| 6 | 컨트롤러 | #alerts-gpu `RecoveryHold` | HOLD 1건(`straggler_auto_migration_disabled` 또는 조건 미달). 학습은 그대로 돈다 |
+| 6 | 컨트롤러 | #alerts-gpu `RecoveryHold` · 새 세대 Pod | 2.19.0부터: `evacuate_preemptive`면 예비 노드로 이전(새 세대), 조건 미달 · 자리 없음 · `hold` 사건이면 HOLD 1건이고 학습은 그대로 돈다. 실제 이전은 아직 확인 전(한송이와 공동 시험) |
 
 적어 올 것(숫자 재검토용): 느려지기 전 · 후 step 시간, 비율, 알람까지 걸린 시간, 클럭을 풀면 비율이 몇 초 만에 돌아오는지. 실제 이전 시간(이전 비용 C)은 ① · ④의 「주입 → 재개」 값으로 본다.
 
 **끝나면 반드시 클럭 제한을 푼다.** 인스턴스가 살아 있는 동안 남는다.
 
 ```bash
-kubectl -n monitoring exec "$DCGM" -c nv-hostengine -- nvidia-smi -rgc
+kubectl -n monitoring exec gpu-clock -- nvidia-smi -rgc
 # 확인: 비율이 1.0 근처로 돌아오고 FailoverStraggler가 꺼진다
+kubectl -n monitoring delete pod gpu-clock      # Pod도 끝날 때 -rgc를 하지만(강제 삭제는 예외) 해제 시각을 적으려면 손으로 먼저 푼다
 ```
+
+**12/01 결과**(랭크 3개, 랭크 2를 제한): 계산 시간 1.37 → 6.82초 · 비율 5.9(33초 안), 알람은 10분 42초 · 발행은 10분 56초 뒤, `evacuate_preemptive` 1건 → 컨트롤러 2.18.2는 HOLD(`straggler_auto_migration_disabled`) + Slack. 학습은 안 끊겼다. 해제 60초 뒤 비율 1.0, 82초 뒤 알람이 꺼졌다. 값은 `docs/measurements/2026-12-01-fault-injection.md` 3절.
 
 ### ⑧ 실제 Xid 내기 — 커널 로그 경로 확인 (11/30 첫 실행 — 통과, GPU-218)
 
@@ -735,7 +743,9 @@ torch.zeros(4, device="cuda")[torch.tensor([10], device="cuda")]; torch.cuda.syn
 `FailoverXidKernel`이 Xid 줄 11초 뒤 발화해 `gpu.fault`가 나갔고(빈 노드 11.2초 · 학습 중 7.6초), 약 8초 뒤에 온 `FailoverXidDcgm`은 `duplicate`로 걸러져 사건은 1건이다.
 학습 중인 GPU에서는 `restart_in_place` → 세대 +1 → 승인 step부터 재개했다(Xid → 복구 완료 판정 약 2분 13초). 값과 원문은 `docs/measurements/2026-11-30-fault-injection.md` 8절.
 
-### ⑨ 스팟 회수 예고 (아직 실행 전 — 절차 초안, 11/27, GPU-219)
+### ⑨ 스팟 회수 예고 (FIS 주입은 안 함 — 12/01 실제 회수로 확인, GPU-219 완료)
+
+**12/01 결과**: 주입 전에 실제 스팟 회수가 학습 중인 노드에서 일어났다. 예고 → `gpu.fault`(`source: spot` · `evacuate_preemptive`) 24 ~ 37초, 컨트롤러 `moveToSpare` → 새 세대 재개(사건 → `job.resumed` 약 3분 29초), 뒤따른 종료 사건은 중복 복구를 만들지 않았다. 값은 `docs/measurements/2026-12-01-spot-reclaim.md` 6절. 아래 FIS 절차는 실행한 적이 없다(다시 볼 일이 생기면 쓴다).
 
 스팟 인스턴스에 회수 예고(2분 전)를 보내 `FailoverSpotNotice` → 분류기 → `gpu.fault`(`source: spot`, `evacuate_preemptive`)가 2분 안에 나가는지 본다. 2분 뒤 **그 노드는 실제로 종료된다**(노드그룹이 새 노드를 채운다). 복구 컨트롤러는 그 작업을 예비 노드로 옮긴다(`moveToSpare`).
 
