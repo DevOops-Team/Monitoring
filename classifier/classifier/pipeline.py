@@ -78,8 +78,9 @@ class Pipeline:
         self.pending: list[Pending] = []
         # (job_id, generation) → 복구를 부르는 원인 사건의 신호 시각. 그 세대의 Pod 종료는 결과이지 새 사건이 아니다
         self.causes: dict[tuple[str, int], datetime] = {}
-        # (job_id, generation) → 그 세대에 이미 낸 종료 사건의 (신호 종류, 시각). 다른 종류의 종료 신호는 같은 일을 두 번 보는 것이다
-        self.exits: dict[tuple[str, int], tuple[str, datetime]] = {}
+        # (job_id, generation) → 그 세대에 이미 낸 종료 사건의 (처음 낸 신호 종류, 시각, 낸 action들).
+        # 다른 종류의 종료 신호는 같은 일을 두 번 보는 것이고, 같은 종류라도 action이 같으면 다른 랭크가 같이 죽은 것이다
+        self.exits: dict[tuple[str, int], tuple[str, datetime, set[str]]] = {}
         # (job_id, generation, node) → 이미 낸 스트래글러 사건의 신호 시각. 느린 동안 알람이 1분마다 다시 온다
         self.stragglers: dict[tuple[str, int, str], datetime] = {}
         self._lock = threading.Lock()       # 웹훅은 스레드 풀, 대기 처리는 타이머 스레드에서 돈다
@@ -123,7 +124,7 @@ class Pipeline:
             self.lifecycle.prune(now)
             for key in [k for k, ts in self.causes.items() if ts < now - timedelta(seconds=dedup.KEEP_SECONDS)]:
                 del self.causes[key]
-            for key in [k for k, (_, ts) in self.exits.items() if ts < now - timedelta(seconds=dedup.KEEP_SECONDS)]:
+            for key in [k for k, (_, ts, _) in self.exits.items() if ts < now - timedelta(seconds=dedup.KEEP_SECONDS)]:
                 del self.exits[key]
             for key in [k for k, ts in self.stragglers.items() if ts < now - intended.KEEP]:
                 del self.stragglers[key]
@@ -283,6 +284,11 @@ class Pipeline:
         d = self.dedup.decide(dedup_target(s, ctx), dedup_code(s), s.ts, v.action)
         if d.kind == dedup.DUPLICATE:
             return DUPLICATE
+        # 한 작업의 랭크들이 같이 죽으면 Pod마다 신호가 온다(대상이 Pod라 위 중복 제거에 안 걸린다). 같은 조치를 두 번 내지 않는다.
+        # action이 다르면 낸다: 한 랭크는 메모리 부족(refuse), 다른 랭크는 그 여파(restart_in_place)일 때 refuse가 묻히면 안 된다
+        if s.signal in EXIT_SIGNALS and v.action in self.exits.get((ctx.job_id, ctx.generation), ("", now, ()))[2]:
+            log("exit.absorbed", alert=s.alert, pod=s.pod, job_id=ctx.job_id, generation=ctx.generation, action=v.action)
+            return ABSORBED
 
         absorbed = self._absorbable(s, ctx, v)
         correlated = [{"alert": p.s.alert, "source": p.s.source, "ts": iso_z(p.s.ts)} for p in absorbed]
@@ -328,4 +334,4 @@ class Pipeline:
 
     def _remember_exit(self, signal: str, job_id: str | None, generation: int | None, action: str, ts: datetime) -> None:
         if job_id is not None and generation is not None and action not in NO_RECOVERY:
-            self.exits.setdefault((job_id, generation), (signal, ts))
+            self.exits.setdefault((job_id, generation), (signal, ts, set()))[2].add(action)

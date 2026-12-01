@@ -2,6 +2,7 @@
 작업 실패(job_failed)만 Loki도 본다: 죽은 Pod가 지워져 지표에 없으므로 trainer 로그에서 죽은 노드를 찾는다(GPU-288).
 작업 실패는 그 작업의 Pod가 쫓겨났는지(Evicted)도 본다: 쫓겨난 Pod는 로그에 원인 줄을 남기지 않는다(GPU-191).
 Pod 종료 · 작업 실패는 같은 로그에서 GPU 메모리 부족 줄도 찾는다. 있으면 재시도 없이 실패로 확정한다(GPU-222).
+작업 실패는 그 노드 커널 로그에서 컨테이너 메모리 부족 줄도 찾는다: 죽은 Pod가 지워져 종료 사유(OOMKilled)를 못 본 경우다(GPU-222).
 
 EKS API를 부르지 않는다. 각 클러스터의 kube-state-metrics · up 지표가 remote_write로 Mimir에 와 있다.
 스트래글러만 step 시간 두 개(지금 · 느려지기 직전)를 더 본다: 옮겨서 얻는 이득 계산에 쓴다(GPU-296).
@@ -34,6 +35,11 @@ FAILED_LINE = "failed (exitcode"
 # PyTorch가 GPU 메모리를 못 잡았을 때 남기는 줄(torch.OutOfMemoryError: CUDA out of memory. Tried to allocate …).
 # TODO(EKS 주입 ⑥): 실제 줄 원문으로 확인. 지금은 PyTorch 버전이 달라도 같은 부분만 본다
 OOM_LINE = "CUDA out of memory"
+# 컨테이너가 메모리 한도를 넘어 커널이 죽였을 때 그 노드 커널 로그에 남는 줄. cgroup 경로에 Pod UID가 있다(12/01 주입 ⑥ 원문):
+#   oom-kill:constraint=CONSTRAINT_MEMCG,…,oom_memcg=/kubepods.slice/…/kubepods-burstable-pod6dfe8f6f_e560_….slice/cri-containerd-….scope,…
+# 바로 뒤에 찍히는 「Memory cgroup out of memory: Killed process …」 줄에는 Pod를 가리키는 값이 없어 쓰지 않는다
+KERNEL_OOM_LINE = "oom-kill:constraint=CONSTRAINT_MEMCG"
+POD_UID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 # 로그 줄은 작업 실패(신호 시각)보다 앞선다(11/25 실측 8 ~ 45초). 뒤쪽 여유는 노드 시계 차이
 LOG_BEFORE, LOG_AFTER = timedelta(minutes=10), timedelta(minutes=1)
 # 스트래글러의 「정상 step 시간」을 재는 창의 끝 = 느려진 시각(알람이 pending이 된 시각)보다 이만큼 앞.
@@ -106,7 +112,7 @@ class Enricher:
             return Context(az=self._az(s), collector_healthy=self._collector_healthy(s),
                            jobs=self._cluster_jobs(s, node=s.node))
         if s.signal == "job_failed":    # 작업 · 세대는 알람에 있다. 노드는 로그에서 찾고, 수집 경로는 클러스터 것만 본다
-            oom = self._trainer_line(s, s.job_id, s.generation, OOM_LINE)
+            oom = self._trainer_line(s, s.job_id, s.generation, OOM_LINE) or self._kernel_oom(s)
             node, line = oom or self._trainer_line(s, s.job_id, s.generation, FAILED_LINE) or (None, None)
             if node is None and oom is None:    # 실패 줄은 노드를 찾으려고 보는 것이라 노드 라벨이 없으면 쓰지 않는다
                 line = None
@@ -175,6 +181,32 @@ class Enricher:
                               f' condition=~"DiskPressure|MemoryPressure", status="true"}}[10m]) == 1)', None)
         under = pressured is None or any(r.get("node") in nodes for r in pressured)
         return (nodes[0] if len(nodes) == 1 else None), ("node" if under else "pod")
+
+    def _kernel_oom(self, s: Signal) -> tuple[str | None, str] | None:
+        """그 작업 · 세대의 Pod가 메모리 한도를 넘어 커널에 죽었으면 (그 노드, 커널 로그 줄). 없거나 조회 실패면 None.
+        죽은 Pod가 Pod 종료 알람보다 먼저 지워지면 종료 사유(OOMKilled)를 못 보고 trainer 로그에도 줄이 없다(12/01 주입 ⑥ 2회).
+        노드와 시각만으로 찾지 않고 Pod UID로 고른다: 같은 노드의 다른 컨테이너가 죽은 것까지 이 작업 탓이 되면 재시도 없이 거절된다.
+        Pod 안의 어느 컨테이너인지는 이 줄로 알 수 없다(사이드카가 한도를 넘어도 같은 판정)."""
+        if self.logs is None:
+            return None
+        c = _q(s.cluster)
+        rows = self._try("pod_uids", s,
+                         f'group by (uid) (last_over_time(kube_pod_info{{cluster="{c}", namespace="training"}}[10m])'
+                         f' and on (namespace, pod) last_over_time(kube_pod_labels{{cluster="{c}", namespace="training",'
+                         f' label_devoops_job_id="{_q(s.job_id)}", label_devoops_generation="{s.generation}"}}[10m]))', None)
+        uids = sorted({u.replace("-", "_") for r in rows or [] if POD_UID.fullmatch(u := r.get("uid", ""))})
+        if not uids:
+            return None
+        query = (f'{{k8s_cluster_name="{c}", service_name="kernel"}} |= "{KERNEL_OOM_LINE}"'
+                 f' |~ "pod({"|".join(uids)})"')
+        try:
+            found = self.logs(query, s.ts - LOG_BEFORE, s.ts + LOG_AFTER)
+        except Exception as e:
+            log("enrich.failed", what="kernel_oom", reason=str(e), cluster=s.cluster, job_id=s.job_id)
+            return None
+        if found is None:
+            return None
+        return found[0].get("k8s_node_name") or None, found[1]
 
     def _rebalanced(self, s: Signal) -> list[str]:
         """그 작업 · 세대의 Pod가 최근 10분 안에 있던 노드 가운데, 재조정 권고를 받았고 cordon된 노드. 없거나 조회 실패면 빈 목록.

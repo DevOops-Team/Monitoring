@@ -642,9 +642,9 @@ date '+%T'; aws ec2 terminate-instances --instance-ids $IDS $R
 
 ### ⑥ OOM 두 가지 (12/01 첫 실행 — GPU는 통과, 컨테이너는 두 번 중 한 번, GPU-222)
 
-**12/01 결과**: GPU OOM = 제출 화면 `batch_size_per_gpu` 64 → `CUDA out of memory` 줄 → `refuse` → REJECTED(죽음 → 발행 31초). 컨테이너 OOM = 호스트 메모리 15GiB를 잡는 `train.py`(개인 lab `fault-injection/oom-container/`) → 1회는 `OOMKilled`를 보고 `refuse`, **2회는 죽은 Pod가 먼저 지워져 `FailoverJobFailed`로만 잡혔고 `restart_in_place`(`node` 없음)로 나가 재시작이 시작됐다**(아래 「둘 다 볼 것」의 그 경우, 미결). 커널 로그의 `Memory cgroup out of memory` 줄은 두 번 모두 Loki에 왔다. 값은 `docs/measurements/2026-12-01-fault-injection.md` 2절.
+**12/01 결과**: GPU OOM = 제출 화면 `batch_size_per_gpu` 64 → `CUDA out of memory` 줄 → `refuse` → REJECTED(죽음 → 발행 31초). 컨테이너 OOM = 호스트 메모리 15GiB를 잡는 `train.py`(개인 lab `fault-injection/oom-container/`) → 1회는 `OOMKilled`를 보고 `refuse`, **2회는 죽은 Pod가 먼저 지워져 `FailoverJobFailed`로만 잡혔고 `restart_in_place`(`node` 없음)로 나가 재시작이 시작됐다**(아래 「둘 다 볼 것」의 그 경우). 커널 로그의 `Memory cgroup out of memory` 줄은 두 번 모두 Loki에 왔다. **같은 날 고침**: 작업 실패를 판정할 때 그 Pod의 UID가 든 커널 로그 `oom-kill` 줄을 찾아 `refuse`로 낸다(GPU-222, 12/01 데이터로 확인 · 다음 주입 때 2회를 다시 해 `refuse`인지 본다). 값은 `docs/measurements/2026-12-01-fault-injection.md` 2절.
 
-분류기는 메모리 부족을 일반 Pod 종료와 구분해 바로 `refuse`로 낸다(GPU-222, 한송이 POD-003 · 004): 종료 사유 `OOMKilled` 또는 trainer 로그의 `CUDA out of memory`.
+분류기는 메모리 부족을 일반 Pod 종료와 구분해 바로 `refuse`로 낸다(GPU-222, 한송이 POD-003 · 004): 종료 사유 `OOMKilled` 또는 trainer 로그의 `CUDA out of memory`, 죽은 Pod가 지워져 사유를 못 봤으면 그 Pod의 커널 로그 `oom-kill` 줄.
 그런데 실제 줄이 Loki에 한 건도 없어(11/26, 최근 7일) 찾는 글자는 PyTorch 표준 문구에 맞춘 값이다 → **로그 원문을 얻고 판정이 맞는지 보는 것**이 목적이다.
 기대: `gpu.fault`에 `suggested_action: refuse`가 나가고 컨트롤러가 재시도 없이 `REJECTED`로 닫는다(새 세대가 뜨지 않는다). `restart_in_place`로 나가 새 세대가 뜨면 판정이 빗나간 것이니 작업을 취소하고 원문을 적어 온다.
 작업을 내는 방법(배치 크기 · 메모리 한도를 어디서 바꾸는지)은 노찬경과 먼저 확인한다.
@@ -692,7 +692,7 @@ date '+%T'; kubectl -n monitoring exec gpu-clock -- nvidia-smi -lgc 300,300
 | 3 | 원인 알람 | Alertmanager | 1.5를 넘은 지 10분 뒤 `FailoverStraggler`, `signal="straggler"` · `node` · `job_id` · `generation` · `rank`, annotation `event_ts`(느려진 시각) · `ratio`. 수신자 `classifier`. **느린 동안 계속 떠 있다** |
 | 4 | 발행 | Loki `event.published` | `category` `straggler` · `action` `hold`(또는 `evacuate_preemptive`) 1건. 1분마다 다시 오는 알람은 `classifier_alerts_total{outcome="duplicate"}`만 오른다 |
 | 5 | 증거 | `gpu.fault` 사건 | `straggler_evidence.duration_seconds` ≥ 600 · `cause_node` = `node` · `estimated_gain_seconds` = 남은 스텝 × (2번의 두 값 차이) − 900에 가까운가. 증거가 없으면 대장 Pod 로그의 `straggler.gain_unknown` |
-| 6 | 컨트롤러 | #alerts-gpu `RecoveryHold` · 새 세대 Pod | 2.19.0부터: `evacuate_preemptive`면 예비 노드로 이전(새 세대), 조건 미달 · 자리 없음 · `hold` 사건이면 HOLD 1건이고 학습은 그대로 돈다. 실제 이전은 아직 확인 전(한송이와 공동 시험) |
+| 6 | 컨트롤러 | #alerts-gpu `RecoveryHold` · 새 세대 Pod | 2.19.0부터: `evacuate_preemptive`면 예비 노드로 이전(새 세대), 조건 미달 · 자리 없음 · `hold` 사건이면 HOLD 1건이고 학습은 그대로 돈다. 12/01 17:10 실제 이전 확인(발행 → 재개 약 1분 55초, 측정 노트 7절) |
 
 적어 올 것(숫자 재검토용): 느려지기 전 · 후 step 시간, 비율, 알람까지 걸린 시간, 클럭을 풀면 비율이 몇 초 만에 돌아오는지. 실제 이전 시간(이전 비용 C)은 ① · ④의 「주입 → 재개」 값으로 본다.
 
