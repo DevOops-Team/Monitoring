@@ -113,10 +113,13 @@ class Enricher:
             evicted = None if oom else self._evicted(s)     # 메모리 부족이 먼저다(rules.py). 그때는 묻지 않는다
             if evicted:     # 원인은 쫓겨난 Pod다. 다른 랭크의 실패 줄(결과)이 아니라 그 Pod의 노드를 싣는다
                 (node, kind), line = evicted, None
+            rebalanced = None if oom or evicted else self._rebalanced(s)
+            if rebalanced:  # 원인은 노드그룹이 비운 노드다. 쫓겨난 Pod와 같은 이유로 그 노드를 싣고 실패 줄은 뺀다
+                node, line = (rebalanced[0] if len(rebalanced) == 1 else None), None
             return Context(az=self._az(s, at=s.ts, node=node) if node else UNKNOWN_AZ,
                            collector_healthy=self._collector_healthy(s, node_path=False),
                            job_id=s.job_id, generation=s.generation, node=node, log_line=line, oom=oom is not None,
-                           evicted=kind if evicted else None)
+                           evicted=kind if evicted else None, rebalanced=bool(rebalanced))
         if s.signal == "straggler":     # 작업 · 세대 · 노드는 알람에 있다(trainer 지표 라벨)
             return Context(az=self._az(s), collector_healthy=self._collector_healthy(s), job_id=s.job_id,
                            generation=s.generation, gpu_uuid=self._gpu_uuid(s), step_seconds=self._step_seconds(s))
@@ -172,6 +175,22 @@ class Enricher:
                               f' condition=~"DiskPressure|MemoryPressure", status="true"}}[10m]) == 1)', None)
         under = pressured is None or any(r.get("node") in nodes for r in pressured)
         return (nodes[0] if len(nodes) == 1 else None), ("node" if under else "pod")
+
+    def _rebalanced(self, s: Signal) -> list[str]:
+        """그 작업 · 세대의 Pod가 최근 10분 안에 있던 노드 가운데, 재조정 권고를 받았고 cordon된 노드. 없거나 조회 실패면 빈 목록.
+        관리형 노드그룹은 권고를 보고 대체 노드를 띄운 뒤 그 노드를 cordon하고 비운다. Pod는 노드가 NotReady가 되기 전에 죽어서
+        노드 소실로 묶이지 못하고 Pod 장애로 나갔다(11/30 시험 기록 #12, GPU-219).
+        권고만으로는 보지 않는다: 권고는 노드가 내려갈 때까지 남고(대체 노드를 못 띄우면 몇 시간), 그 사이의 프로그램 장애까지 노드 탓이 된다.
+        cordon만으로도 보지 않는다: 사람 · 고장 격리도 cordon한다. 권고 지표는 출처를 고정한다(룰 FailoverSpotNotice와 같은 이유)."""
+        c = _q(s.cluster)
+        rows = self._try("rebalanced", s,
+                         f'group by (node) (last_over_time(kube_pod_info{{cluster="{c}", namespace="training"}}[10m])'
+                         f' and on (namespace, pod) last_over_time(kube_pod_labels{{cluster="{c}", namespace="training",'
+                         f' label_devoops_job_id="{_q(s.job_id)}", label_devoops_generation="{s.generation}"}}[10m]))'
+                         f' and on (node) last_over_time(spot_rebalance_recommendation_timestamp_seconds{{cluster="{c}",'
+                         f' job="annotated-pods", namespace="monitoring", container="spot-notice-exporter"}}[10m])'
+                         f' and on (node) (max_over_time(kube_node_spec_unschedulable{{cluster="{c}"}}[10m]) == 1)', None)
+        return sorted({n for r in rows or [] if (n := r.get("node"))})
 
     def _try(self, what: str, s: Signal, expr: str, at: datetime | None) -> list[dict[str, Any]] | None:
         try:

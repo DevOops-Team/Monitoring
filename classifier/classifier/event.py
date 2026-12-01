@@ -29,6 +29,8 @@ class Context:
     oom: bool = False               # trainer 로그에서 GPU 메모리 부족을 확인했다 → refuse (rules.py)
     # job_failed 전용: 그 작업의 Pod가 쫓겨났다(Evicted). "pod" = 그 Pod의 한도 초과, "node" = 그 노드가 디스크 · 메모리 압박(또는 모름)
     evicted: str | None = None
+    # job_failed 전용: 그 작업의 노드가 재조정 권고를 받았고 노드그룹이 비우는 중(cordon)이었다. 그 노드는 node에 싣는다
+    rebalanced: bool = False
     # straggler 전용: 그 작업 · 세대의 평균 step 시간 (지금, 느려지기 직전). 하나라도 못 구하면 None
     step_seconds: tuple[float, float] | None = None
     evidence: dict[str, Any] | None = None      # straggler 전용: 사건에 넣을 straggler_evidence (pipeline.py가 채운다)
