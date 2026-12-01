@@ -701,7 +701,7 @@ date '+%T'; kubectl -n monitoring exec gpu-clock -- nvidia-smi -lgc 300,300
 ```bash
 kubectl -n monitoring exec gpu-clock -- nvidia-smi -rgc
 # 확인: 비율이 1.0 근처로 돌아오고 FailoverStraggler가 꺼진다
-kubectl -n monitoring delete pod gpu-clock      # 반드시 -rgc 뒤에. Pod를 지워도 제한은 노드에 남는다
+kubectl -n monitoring delete pod gpu-clock      # Pod도 끝날 때 -rgc를 하지만(강제 삭제는 예외) 해제 시각을 적으려면 손으로 먼저 푼다
 ```
 
 **12/01 결과**(랭크 3개, 랭크 2를 제한): 계산 시간 1.37 → 6.82초 · 비율 5.9(33초 안), 알람은 10분 42초 · 발행은 10분 56초 뒤, `evacuate_preemptive` 1건 → 컨트롤러 2.18.2는 HOLD(`straggler_auto_migration_disabled`) + Slack. 학습은 안 끊겼다. 해제 60초 뒤 비율 1.0, 82초 뒤 알람이 꺼졌다. 값은 `docs/measurements/2026-12-01-fault-injection.md` 3절.
