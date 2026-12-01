@@ -1,4 +1,4 @@
-# 워크로드 Pod 수 (MON-STD-31). 사람용(Slack)이고 분류기 입력이 아니다.
+# 워크로드 Pod 수 (MON-STD-31) · EKS GPU 노드 수 (MON-STD-33). 사람용(Slack)이고 분류기 입력이 아니다.
 # MonitoringTargetDown(up == 0)은 대상이 남아 있는데 응답이 없을 때만 운다. Pod가 지워지거나 0개가 되면 시계열이 사라져 울지 않는다.
 # 그래서 kube-state-metrics가 내는 「원하는 수 · Ready 수」를 직접 비교한다. 지표를 안 긁는 워크로드(dispatcher · relocator · collector 등)도 잡힌다.
 # 모니터링 클러스터 monitoring 네임스페이스의 Deployment · StatefulSet은 self.yml의 MonitoringReplicas*가 이미 보므로 뺀다.
