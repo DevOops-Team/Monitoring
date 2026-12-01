@@ -106,6 +106,44 @@ tests:
               summary: '스크레이프 대상 다운: monitoring · node-exporter (노드 monitoring1)'
               standard: MON-STD-22
 
+  # 3-1) EKS에서 Ready가 아닌 노드(스팟 회수 등)에 붙은 대상은 울리지 않는다. 노드가 멀쩡한데 exporter만 죽으면 울린다.
+  #      온프레 노드는 NotReady여도 빼지 않는다. KSM이 안 긁혀 노드 상태가 없으면 빼지 않는다
+  - name: MonitoringTargetDown은 죽은 EKS 노드의 대상을 뺀다
+    interval: 1m
+    input_series:
+      - series: 'up{cluster="eks-b", instance="ip-172-28-111-73", job="kubelet", node="ip-172-28-111-73"}'
+        values: '0x10'
+      - series: 'up{cluster="eks-b", instance="172.28.108.53:9105", job="annotated-pods", namespace="monitoring", node="ip-172-28-111-73", pod="spot-notice-exporter-fzwhn"}'
+        values: '0x10'
+      - series: 'kube_node_status_condition{cluster="eks-b", node="ip-172-28-111-73", condition="Ready", status="true"}'
+        values: '0x10'
+      - series: 'up{cluster="eks-b", instance="172.28.100.60:9105", job="annotated-pods", namespace="monitoring", node="ip-172-28-107-117", pod="spot-notice-exporter-7zcd7"}'
+        values: '0x10'
+      - series: 'kube_node_status_condition{cluster="eks-b", node="ip-172-28-107-117", condition="Ready", status="true"}'
+        values: '1x10'
+      - series: 'up{cluster="onprem-manager", instance="worker3", job="kubelet", node="worker3"}'
+        values: '0x10'
+      - series: 'kube_node_status_condition{cluster="onprem-manager", node="worker3", condition="Ready", status="true"}'
+        values: '0x10'
+      - series: 'up{cluster="eks-a", instance="ip-172-28-91-249", job="kubelet", node="ip-172-28-91-249"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: MonitoringTargetDown
+        exp_alerts:
+          - exp_labels: {severity: warning, cluster: eks-b, instance: '172.28.100.60:9105', job: annotated-pods, namespace: monitoring, node: ip-172-28-107-117, pod: spot-notice-exporter-7zcd7}
+            exp_annotations:
+              summary: '스크레이프 대상 다운: eks-b · monitoring/spot-notice-exporter-7zcd7 (노드 ip-172-28-107-117)'
+              standard: MON-STD-22
+          - exp_labels: {severity: warning, cluster: onprem-manager, instance: worker3, job: kubelet, node: worker3}
+            exp_annotations:
+              summary: '스크레이프 대상 다운: onprem-manager · kubelet (노드 worker3)'
+              standard: MON-STD-22
+          - exp_labels: {severity: warning, cluster: eks-a, instance: ip-172-28-91-249, job: kubelet, node: ip-172-28-91-249}
+            exp_annotations:
+              summary: '스크레이프 대상 다운: eks-a · kubelet (노드 ip-172-28-91-249)'
+              standard: MON-STD-22
+
   # --- 수집 자체가 죽은 경우 (MON-STD-15) ---
   # 관리 클러스터 Agent 둘 다 4분에 멈춤(마지막 샘플 3m45s) → 2분 창이 비는 5m45s 뒤부터 운다. 모니터링 클러스터는 계속 보내므로 안 운다
   - name: Agent 지표가 2분 동안 없으면 그 클러스터만 울린다
