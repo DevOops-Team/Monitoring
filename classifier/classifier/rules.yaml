@@ -51,6 +51,10 @@ oom: {category: app, action: refuse, confidence: 0.9}
 evicted: {category: infra, action: restart_in_place, confidence: 0.8}
 evicted_node: {category: infra, action: hold, confidence: 0.5}
 
+# 노드그룹이 재조정 권고로 노드를 비웠다(권고 지표 + cordon, enrich.py). 예고 없이 Pod가 먼저 죽어 노드 소실로 묶이지 못한다.
+# 원인만 infra로 바로잡는다. 조치는 Pod 장애와 같다: 대체 노드가 이미 떠 있고 컨트롤러가 옛 노드를 「우선」으로만 준다(11/30 시험 기록 #12)
+node_rebalanced: {category: infra, action: restart_in_place, confidence: 0.8}
+
 # 표에 없는 Xid
 unmatched: {category: hw, action: hold, confidence: 0.3}
 
