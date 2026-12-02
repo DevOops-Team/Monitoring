@@ -21,6 +21,10 @@ configMapGenerator:
   # 스크립트가 바뀌면 해시가 바뀌어 Pod가 다시 뜬다
   - name: spot-notice-exporter
     files: [exporter.py=spot-notice-exporter/exporter.py]
+  # 격리된 GPU 노드 검사 Job의 틀 (GPU-335). relocator가 이 이름으로 읽으므로 해시를 붙이지 않는다. Job 자체는 여기서 만들지 않는다
+  - name: gpu-check-job-template
+    files: [job.yaml=gpu-check/job.yaml]
+    options: {disableNameSuffixHash: true}
 patches:
   # 1개짜리(Agent · KSM · 게이트웨이)는 CPU 노드에: GPU 노드는 스팟이라 회수되면 수집 파이프가 같이 죽는다. DaemonSet은 전 노드라 제외
   - target: {kind: Deployment}
