@@ -348,13 +348,22 @@ class StepMimir(FakeMimir):
 def test_straggler_takes_job_from_the_alert_and_reads_both_step_times():
     mimir = StepMimir([{"__value__": 1.6}], [{"__value__": 1.0}], up=UP,
                       DCGM_FI_DEV_GPU_TEMP=[{"UUID": GPU, "__value__": 41.0}])
-    ctx = Enricher(mimir)(straggler())
+    ctx = Enricher(mimir, clock=lambda: TS + timedelta(seconds=195))(straggler())     # 느려진 지 3분 15초
     assert (ctx.job_id, ctx.generation, ctx.gpu_uuid, ctx.collector_healthy) == ("3f9a1c2e", 3, GPU, True)
     assert ctx.step_seconds == (1.6, 1.0)
     steps = [(expr, at) for expr, at in mimir.calls if "train_step_seconds" in expr]
     assert [at for _, at in steps] == [None, TS - timedelta(minutes=1)]     # 지금, 느려지기 1분 전
+    assert "[195s]" in steps[0][0] and "[5m]" not in steps[0][0]            # 느린 값은 느려진 뒤 구간만 본다
+    assert "[5m]" in steps[1][0]                                            # 정상 값은 직전 5분
     assert all('job_id="3f9a1c2e", generation="3", phase="steady"' in expr for expr, _ in steps)
     assert not any("kube_pod_labels" in expr for expr, _ in mimir.calls)    # 작업을 찾으러 가지 않는다
+
+
+@pytest.mark.parametrize("elapsed, window", [(10, "[60s]"), (195, "[195s]"), (900, "[300s]")])
+def test_straggler_slow_window_follows_how_long_it_has_been_slow(elapsed, window):
+    mimir = StepMimir([{"__value__": 1.6}], [{"__value__": 1.0}], up=UP)
+    Enricher(mimir, clock=lambda: TS + timedelta(seconds=elapsed))(straggler())
+    assert window in next(expr for expr, at in mimir.calls if "train_step_seconds" in expr and at is None)
 
 
 @pytest.mark.parametrize("slow, normal", [

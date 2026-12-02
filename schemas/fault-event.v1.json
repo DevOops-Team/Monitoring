@@ -310,7 +310,7 @@
           "straggler_evidence": {
             "properties": {
               "duration_seconds": {
-                "minimum": 600
+                "minimum": 180
               },
               "estimated_gain_seconds": {
                 "minimum": 1

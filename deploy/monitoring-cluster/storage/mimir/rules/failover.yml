@@ -184,7 +184,8 @@ groups:
             {{ with printf "max_over_time(timestamp(up{job=\"prometheus-agent\", cluster=%q})[15m:15s])" $labels.cluster | query }}{{ (. | first | value | toTime).UTC.Format "2006-01-02T15:04:05Z" }}{{ end }}
           summary: '클러스터 수집 끊김: {{ $labels.cluster }}'
 
-      # 스트래글러: 한 랭크의 GPU 계산 시간이 그 작업 · 세대 랭크 중앙값의 1.5배를 10분째 넘는다(MON-STD-08, ADR-37 조건 「600초 지속」).
+      # 스트래글러: 한 랭크의 GPU 계산 시간이 그 작업 · 세대 랭크 중앙값의 1.5배를 3분째 넘는다(MON-STD-08, ADR-37 조건 「180초 지속」 — 12/02에 10분에서 줄임, GPU-296).
+      #   for를 바꾸면 분류기 rules.yaml min_duration_seconds · 스키마 최솟값 · 복구 컨트롤러 검사를 같이 맞춘다
       # 위 룰들과 달리 「사건」이 아니라 「상태」다: 느린 동안 계속 울린다. 분류기가 작업 · 세대 · 노드마다 사건 1건만 낸다(docs/classifier.md 3.3절).
       # event_ts = 느려지기 시작한 시각 = 이 알람이 pending이 된 시각(ruler가 남기는 ALERTS_FOR_STATE의 값). 울리는 내내 같은 값이다.
       #   분류기는 「지금 − event_ts」를 느린 상태가 이어진 시간(straggler_evidence.duration_seconds)으로 쓴다
@@ -198,7 +199,7 @@ groups:
             / on (cluster, job_id, generation) group_left ()
               quantile by (cluster, job_id, generation) (0.5, train_rank_compute_seconds{job="annotated-pods", namespace="training", container="trainer"})
           ) > 1.5
-        for: 10m
+        for: 3m
         labels:
           pipeline: failover
           signal: straggler

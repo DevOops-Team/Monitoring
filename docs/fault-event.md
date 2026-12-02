@@ -48,7 +48,7 @@
 
 - `collector_healthy: false`면 `suggested_action`은 `hold`만 허용 (site 제외: 사이트 장애면 수집 경로가 죽는 게 당연함)
 - `category: site`면 `node` · `gpu_uuid`는 null
-- `category: straggler` + `suggested_action: evacuate_preemptive`면 `straggler_evidence` 필수, `duration_seconds` ≥ 600 · `estimated_gain_seconds` ≥ 1 (ADR-37, 컨트롤러 조건과 같은 값)
+- `category: straggler` + `suggested_action: evacuate_preemptive`면 `straggler_evidence` 필수, `duration_seconds` ≥ 180 · `estimated_gain_seconds` ≥ 1 (ADR-37, 컨트롤러 조건과 같은 값. 2026-12-02에 600 → 180, GPU-296)
 - `straggler_evidence`는 `category: straggler`에만 허용. `hold`에는 값 제한 없이 넣을 수 있다(HOLD 이유 확인용)
 - `dedup_key`는 `대상|코드|10자리 epoch 초` 형식만 허용 (ISO 시각 문자열 금지: `…11Z`와 `…11.000Z`가 다른 키가 되는 것 방지)
 

@@ -594,7 +594,7 @@ def test_job_failure_on_a_rebalanced_node_is_published_as_infra_with_the_node(en
         ("infra", "restart_in_place", "n5", "pod")
 
 
-# ── 스트래글러 (3.3절). T0 = 느려지기 시작한 시각, 알람은 10분 뒤부터 온다
+# ── 스트래글러 (3.3절). T0 = 느려지기 시작한 시각, 알람은 3분 뒤부터 온다
 
 def straggler(rank=3, ts=T0, generation=GEN):
     return {"status": "firing",
