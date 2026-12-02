@@ -272,5 +272,6 @@ Pod 2개가 서로 다른 노드에 뜨고, 쿠버네티스 Lease `classifier`�
 - [ ] (나, 다음 EKS) 쫓겨난 Pod 판정을 실제 주입으로 확인(GPU-191): 주입 ⑫(`/ckpt` 채우기)를 다시 해 `gpu.fault`가 `infra` · `node` 채워짐인지. 11/30 데이터로는 조회 함수를 그때 시각으로 다시 돌려 확인했다(⑫ = `infra` · 노드 1개, 강제 종료 · 통신 주입 = 그대로 `app`). 노드 압박으로 쫓겨나는 경우(`hold`)는 주입 수단이 없어 미검증
 - [ ] (나) 재조정 권고 판정을 실제로 확인(GPU-219): 먼저 스팟 주입 ⑨ 때 `spot_rebalance_recommendation_timestamp_seconds`가 뜨는지(FIS는 권고도 같이 보낸다). 「권고만 오고 노드그룹이 교체」는 주문할 수 없어 실제로 일어났을 때 `gpu.fault`가 `infra` · 그 노드인지 본다
 - [ ] (나 · 한송이) `pod_exit` 대기 30초를 E2E 실측으로 조정
+- [ ] (나) 알람이 한꺼번에 몰릴 때(GPU-344): 알람 하나를 잠금 하나 안에서(조회 → 판정 → 발행) 처리하므로 한 번에 한 건이다. kind 시험(12/02, `scripts/classifier-burst-kind.sh`)에서 동시 30건까지 누락 · 중복은 없었고, 지연은 건수 × 한 건 처리 시간(조회 약 3번)이었다. 운영 실사건의 한 건 처리는 0.02 ~ 0.07초라 평소에는 15건 동시여도 약 1초지만, Mimir 조회가 1초 느려지면 15건의 마지막 사건이 약 80초에 나간다. **고칠지(조회를 잠금 밖으로)는 EKS가 켜진 상태에서 조회 부하(k6)를 걸고 분류기의 조회 시간을 실측한 뒤 정한다.** 값은 `docs/measurements/2026-12-02-classifier-burst.md`
 - [ ] (김현수) `job.lifecycle` 토픽 보존 기간, rank별 종료 사유 `job.trainer_exited` 도입 여부
 - [x] (나) 종료 코드 75 무시 삭제(11/25, GPU-223): trainer(GPU-244) · Backend jobspec에서 75가 없어져 판정 표 `ignore.exit_code`를 `[0]`으로, 3.1절 · fault-event.md 「이벤트를 만들지 않는 종료」도 고침
