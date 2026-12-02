@@ -42,6 +42,10 @@ patches:
       - op: replace
         path: /spec/template/spec/containers/0/args/3
         value: --metric-labels-allowlist=pods=[devoops/job-id,devoops/generation],nodes=[node.kubernetes.io/instance-type,topology.kubernetes.io/zone]
+      # 노드 주석 하나를 kube_node_annotations로: relocator가 격리 원인을 남기는 devoops/faulty-reason (GPU-335 · GPU-341, MON-STD-34)
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --metric-annotations-allowlist=nodes=[devoops/faulty-reason]
   - target: {kind: Deployment, name: prometheus-agent}
     patch: |-
       apiVersion: apps/v1
