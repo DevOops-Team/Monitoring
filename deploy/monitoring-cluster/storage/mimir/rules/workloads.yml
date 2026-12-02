@@ -110,16 +110,27 @@ groups:
       # 그 표시는 누가 떼기 전까지 남는다. 떼는 로직이 아직 없어 GPU 한 장이 빠진 채로 간다
       # (12/01 eks-a: 스트래글러로 격리된 노드가 17:11 ~ 18:25 그대로 — 알려 주는 것이 없었다).
       #  - 10분: 가정(실측 전). 스팟으로 회수되는 노드는 2분 안에 사라져 여기 안 걸린다
-      #  - 왜 격리됐는지는 노드에 안 남는다 → 관리 클러스터 RelocationRequest의 spec.reason에서 본다
+      #  - 왜 격리됐는지: relocator가 노드 주석 devoops/faulty-reason에 남기면(GPU-341) reason 라벨 · 문구에 싣는다.
+      #    주석이 없어도(옛 relocator · 손으로 격리) 그대로 울린다 → 그때는 관리 클러스터 RelocationRequest의 spec.reason에서 본다
       #  - 일부러 내리는 EKS(펜싱됨)는 뺀다
       - alert: EksGpuNodeQuarantinedLong
         expr: >
-          max by (cluster, node) (kube_node_spec_taint{job="kube-state-metrics", cluster=~"eks-(a|b|c)", key="devoops/faulty"})
+          (
+            (
+              max by (cluster, node) (kube_node_spec_taint{job="kube-state-metrics", cluster=~"eks-(a|b|c)", key="devoops/faulty"})
+              * on (cluster, node) group_left (reason)
+              label_replace(
+                max by (cluster, node, annotation_devoops_faulty_reason) (kube_node_annotations{job="kube-state-metrics", annotation_devoops_faulty_reason!=""}),
+                "reason", "$1", "annotation_devoops_faulty_reason", "(.+)")
+            )
+            or on (cluster, node)
+            max by (cluster, node) (kube_node_spec_taint{job="kube-state-metrics", cluster=~"eks-(a|b|c)", key="devoops/faulty"})
+          )
           unless on (cluster)
           label_replace(kube_customresource_multikueuecluster_info{cluster="onprem-manager", fenced="true", name=~"eks-(a|b|c)"}, "cluster", "$1", "name", "(.+)")
         for: 10m
         labels:
           severity: warning
         annotations:
-          summary: '{{ $labels.cluster }} · {{ $labels.node }} 격리된 채 10분째다(devoops/faulty) — 스스로 풀리지 않아 GPU 한 장이 빠져 있다'
+          summary: '{{ $labels.cluster }} · {{ $labels.node }} 격리된 채 10분째다(devoops/faulty, {{ if $labels.reason }}원인 {{ $labels.reason }}{{ else }}원인 미기록{{ end }}) — 스스로 풀리지 않아 GPU 한 장이 빠져 있다'
           standard: MON-STD-34
