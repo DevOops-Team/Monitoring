@@ -275,6 +275,7 @@ Alertmanager가 보낸 원인 알람을 판정해 Kafka `gpu.fault`로 낸다. �
 | 이미지 | `classifier/Dockerfile`, 빌드 컨텍스트는 레포 루트 |
 | 매니페스트 | `deploy/monitoring-cluster/classifier` (복제본 2 · 노드마다 하나 · 하나씩 교체 · Lease용 ServiceAccount와 Role · ClusterIP), `deploy/kind/classifier` (임시 Kafka 포함) |
 | 종단 검증 | `scripts/classifier-e2e-kind.sh` |
+| 동시 다발 시험 (알람 N건을 한꺼번에) | `scripts/classifier-burst-kind.sh` — 위 스크립트가 만든 kind 환경을 쓴다. 결과 `docs/measurements/2026-12-02-classifier-burst.md` |
 
 **종단 검증이 하는 일** (약 5분, 끝나면 `--delete`로 클러스터 삭제):
 
@@ -460,7 +461,7 @@ cd classifier && MIMIR_URL=http://172.30.0.35:9009 .venv/bin/uvicorn classifier.
 
 ### 격리된 GPU 노드 검사 틀 (`deploy/eks/gpu-check/`, 12/02, GPU-335)
 
-relocator가 스트래글러로 격리한 노드의 GPU가 지금도 느린지 재는 Job의 틀이다. **여기서는 Job을 만들지 않는다** — 틀만 ConfigMap으로 두고, 만들고 결과를 읽어 격리를 풀지 · 교체할지 정하는 것은 relocator다(GPU-341, 아직 구현 전).
+relocator가 스트래글러로 격리한 노드의 GPU가 지금도 느린지 재는 Job의 틀이다. **여기서는 Job을 만들지 않는다** — 틀만 ConfigMap으로 두고, 만들고 결과를 읽어 격리를 풀지 · 교체할지 정하는 것은 relocator다(GPU-341, relocator 2.23.0부터 — Job 이름은 relocator가 `gpu-check-<해시>`로 바꾼다).
 
 | 항목 | 값 |
 |---|---|
@@ -473,7 +474,8 @@ relocator가 스트래글러로 격리한 노드의 GPU가 지금도 느린지 �
 - **결과 보기**: 통과 = `kube_job_status_succeeded{namespace="monitoring", job_name=~"gpu-check-.*"} == 1`, 미통과(느림 · 오류) = `kube_job_status_failed{…, reason="BackoffLimitExceeded"} == 1`, 시간 초과 = 같은 지표의 `reason="DeadlineExceeded"`. KSM은 종료 코드를 안 내므로 **느림인지 오류인지 · 초당 횟수는 검사 Pod 로그의 JSON 한 줄**(Loki, `"check": "gpu_speed"`)로 본다. Job이 지워지면 지표도 같이 사라진다(10분)
 - **격리 원인**: EKS KSM이 노드 주석 하나만 낸다 → `kube_node_annotations{annotation_devoops_faulty_reason="straggler"}`
 - **손으로 돌려 보기**: `kubectl -n monitoring get cm gpu-check-job-template -o jsonpath='{.data.job\.yaml}' | sed "s/NODE_NAME/$NODE/g" | kubectl create -f -` → `kubectl -n monitoring logs job/gpu-check-$NODE`
-- **확인한 것(kind, 12/02)**: 틀이 서버 검증을 통과하고 cordon + `devoops/faulty` 노드에 뜬다 · 오류 경로(종료 코드 1 + 종료 메시지) · 위 KSM 지표 모양. **미확인**: 통과 · 느림 경로, 기준 20회/초(가정 — 12/01에 다른 스크립트로 정상 약 30 · 클럭 제한 약 6), 검사 Pod 로그가 Loki에 오는지 → 다음 EKS에서 빈 노드로 정상 · 클럭 제한(`fault-injection/gpu-clock-pod.yaml`)을 재고 확정
+- **확인한 것(kind, 12/02)**: 틀이 서버 검증을 통과하고 cordon + `devoops/faulty` 노드에 뜬다 · 오류 경로(종료 코드 1 + 종료 메시지) · 위 KSM 지표 모양
+- **확인한 것(eks-a 예비 노드 `g4dn.xlarge`, 12/02 13:16 ~ 13:20)**: 정상 = 32.81회/초 · 종료 코드 0 · `kube_job_status_succeeded` 1 · 검사 로그가 Loki에 옴(`service_name="gpu-check"`). 클럭 300 MHz 제한(`fault-injection/gpu-clock-pod.yaml`) = 6.05회/초 · 종료 코드 10 · Job `Failed`(`BackoffLimitExceeded`). 기준 20회/초는 그대로 둔다(정상 · 느림 사이). 걸린 시간 = 새 노드 첫 실행 2분 15초(이미지 받기), 이미지가 있으면 약 30초
 
 ## 장애 주입 (11/20, GPU-92)
 
