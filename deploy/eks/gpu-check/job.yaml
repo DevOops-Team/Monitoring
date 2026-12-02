@@ -14,7 +14,7 @@
 # 바꿔 넣는 곳: NODE_NAME 두 군데(이름 · nodeSelector). Job 이름이 노드마다 하나라 10분 안에 같은 노드에 또 만들면 AlreadyExists
 #   → 이름 · 격리 건 표시(라벨)는 만드는 쪽에서 덮어써도 된다.
 # 권한: 없음(capabilities 전부 뺌, API 안 부름). GPU 1장을 자원으로 요청하므로 학습 Pod와 겹치지 않는다.
-# 미확인: MIN_RATE 20은 가정이다(12/01 다른 스크립트로 잰 값 기준) → EKS 빈 노드에서 이 틀로 정상 · 클럭 제한을 다시 잰 뒤 확정.
+# MIN_RATE 20의 근거: 이 틀로 eks-a g4dn.xlarge에서 잰 값(12/02) — 정상 32.8회/초 · 클럭 300 MHz 제한 6.05회/초, 300초 연속도 32 근처.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -44,7 +44,7 @@ spec:
         - name: gpu-check
           image: ghcr.io/devoops-team/trainer:1.16.0   # 학습 이미지 = PyTorch + CUDA, 학습이 돌던 노드에는 이미 있다
           env:
-            - {name: MIN_RATE, value: "20"}    # T4 정상 약 30회/초, 클럭 300 MHz 제한 약 6회/초 (12/01, 이 스크립트로 재측정 필요)
+            - {name: MIN_RATE, value: "20"}    # T4 정상 32.8회/초, 클럭 300 MHz 제한 6.05회/초 (12/02 실측)
             - {name: SECONDS, value: "20"}
             - {name: HOME, value: /tmp}
             - name: NODE
