@@ -242,11 +242,34 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, cluster: eks-a, node: g1}
             exp_annotations:
-              summary: 'eks-a · g1 격리된 채 10분째다(devoops/faulty) — 스스로 풀리지 않아 GPU 한 장이 빠져 있다'
+              summary: 'eks-a · g1 격리된 채 10분째다(devoops/faulty, 원인 미기록) — 스스로 풀리지 않아 GPU 한 장이 빠져 있다'
               standard: MON-STD-34
       - eval_time: 12m
         alertname: EksGpuNodeQuarantinedLong
         exp_alerts: []
+
+  # relocator가 노드 주석에 원인을 남기면 reason 라벨 · 문구에 실린다. 알람은 노드마다 하나(원인 있는 것 · 없는 것이 겹쳐 나오지 않는다)
+  - name: 격리 원인 주석이 있으면 알림에 실린다
+    interval: 15s
+    input_series:
+      - series: 'kube_node_spec_taint{job="kube-state-metrics", cluster="eks-a", node="g1", key="devoops/faulty", value="true", effect="NoSchedule"}'
+        values: '1x60'
+      - series: 'kube_node_annotations{job="kube-state-metrics", cluster="eks-a", node="g1", annotation_devoops_faulty_reason="straggler"}'
+        values: '1x60'
+      - series: 'kube_node_spec_taint{job="kube-state-metrics", cluster="eks-a", node="g2", key="devoops/faulty", value="true", effect="NoSchedule"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 10m30s
+        alertname: EksGpuNodeQuarantinedLong
+        exp_alerts:
+          - exp_labels: {severity: warning, cluster: eks-a, node: g1, reason: straggler}
+            exp_annotations:
+              summary: 'eks-a · g1 격리된 채 10분째다(devoops/faulty, 원인 straggler) — 스스로 풀리지 않아 GPU 한 장이 빠져 있다'
+              standard: MON-STD-34
+          - exp_labels: {severity: warning, cluster: eks-a, node: g2}
+            exp_annotations:
+              summary: 'eks-a · g2 격리된 채 10분째다(devoops/faulty, 원인 미기록) — 스스로 풀리지 않아 GPU 한 장이 빠져 있다'
+              standard: MON-STD-34
 
   - name: 펜싱된 EKS의 격리 노드는 안 울린다
     interval: 15s

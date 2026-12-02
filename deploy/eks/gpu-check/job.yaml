@@ -1,0 +1,84 @@
+# 격리된 GPU 노드의 속도 검사 Job — 틀 (GPU-335 · relocator 쪽은 GPU-341).
+#
+# 이 파일은 그대로 적용되지 않는다. 각 EKS의 ConfigMap `monitoring/gpu-check-job-template`(키 `job.yaml`)에 실리고,
+# relocator가 스트래글러로 노드를 격리(cordon + devoops/faulty)한 직후 NODE_NAME을 그 노드 이름으로 바꿔 Job을 만든다.
+# 결과를 읽고 격리를 풀지 · 교체할지 정하는 것도 relocator다. 여기는 재기만 한다.
+# 하는 일: 그 노드의 GPU로 4096x4096 행렬 곱을 20초 돌려 초당 횟수를 센다.
+# 결과 (컨테이너 종료 코드 + 종료 메시지 JSON 한 줄, 같은 줄이 로그에도 남는다):
+#   0  = pass  (초당 횟수 >= MIN_RATE)
+#   10 = slow  (초당 횟수 <  MIN_RATE)
+#   그 밖 = error (GPU가 안 보임 · CUDA 오류 등)
+#   Job이 300초 안에 못 끝나면 DeadlineExceeded (GPU를 다른 Pod가 잡고 있어 Pending인 경우 포함)
+# 치우기: 끝나고 10분 뒤 스스로 지워진다(ttlSecondsAfterFinished).
+#
+# 바꿔 넣는 곳: NODE_NAME 두 군데(이름 · nodeSelector). Job 이름이 노드마다 하나라 10분 안에 같은 노드에 또 만들면 AlreadyExists
+#   → 이름 · 격리 건 표시(라벨)는 만드는 쪽에서 덮어써도 된다.
+# 권한: 없음(capabilities 전부 뺌, API 안 부름). GPU 1장을 자원으로 요청하므로 학습 Pod와 겹치지 않는다.
+# 미확인: MIN_RATE 20은 가정이다(12/01 다른 스크립트로 잰 값 기준) → EKS 빈 노드에서 이 틀로 정상 · 클럭 제한을 다시 잰 뒤 확정.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: gpu-check-NODE_NAME
+  namespace: monitoring
+  labels: {app.kubernetes.io/name: gpu-check}
+spec:
+  backoffLimit: 0                  # 다시 돌리지 않는다. 결과는 한 번
+  activeDeadlineSeconds: 300       # 이미지가 노드에 있으면 생성 → 결과 약 30초(12/01 실측). 학습이 안 돌던 예비 노드는 이미지 받는 데 약 2분(11/30)
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: gpu-check}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/hostname: NODE_NAME
+      tolerations:
+        - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+        - {key: devoops/spare, operator: Exists, effect: NoSchedule}
+        - {key: devoops/faulty, operator: Exists, effect: NoSchedule}                    # relocator가 붙이는 격리 taint
+        - {key: node.kubernetes.io/unschedulable, operator: Exists, effect: NoSchedule}  # cordon — 이게 없으면 Pending (kind 확인 12/01)
+      imagePullSecrets:
+        - name: ghcr-pull
+      containers:
+        - name: gpu-check
+          image: ghcr.io/devoops-team/trainer:1.16.0   # 학습 이미지 = PyTorch + CUDA, 학습이 돌던 노드에는 이미 있다
+          env:
+            - {name: MIN_RATE, value: "20"}    # T4 정상 약 30회/초, 클럭 300 MHz 제한 약 6회/초 (12/01, 이 스크립트로 재측정 필요)
+            - {name: SECONDS, value: "20"}
+            - {name: HOME, value: /tmp}
+            - name: NODE
+              valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+          command: ["python3", "-c"]
+          args:
+            - |
+              import json, os, sys, time
+              out = {"check": "gpu_speed", "node": os.environ.get("NODE", ""), "result": "error"}
+              code = 1
+              try:
+                  import torch
+                  dev = torch.device("cuda:0")
+                  a = torch.rand(4096, 4096, device=dev)
+                  b = torch.rand(4096, 4096, device=dev)
+                  torch.mm(a, b); torch.cuda.synchronize()          # 첫 호출(초기화)은 재지 않는다
+                  n, t0, limit = 0, time.monotonic(), float(os.environ["SECONDS"])
+                  while time.monotonic() - t0 < limit:
+                      torch.mm(a, b); torch.cuda.synchronize()
+                      n += 1
+                  rate = n / (time.monotonic() - t0)
+                  ok = rate >= float(os.environ["MIN_RATE"])
+                  out.update(result="pass" if ok else "slow", rate=round(rate, 2), min_rate=float(os.environ["MIN_RATE"]))
+                  code = 0 if ok else 10
+              except Exception as e:
+                  out["error"] = f"{type(e).__name__}: {e}"[:300]
+              line = json.dumps(out)
+              print(line, flush=True)
+              open("/dev/termination-log", "w").write(line)
+              sys.exit(code)
+          securityContext:
+            allowPrivilegeEscalation: false
+            seccompProfile: {type: RuntimeDefault}
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 500m, memory: 1Gi}
+            limits: {memory: 4Gi, nvidia.com/gpu: 1}
