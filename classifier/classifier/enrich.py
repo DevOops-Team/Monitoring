@@ -16,7 +16,7 @@ import json
 import re
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from .event import Context
@@ -45,6 +45,9 @@ LOG_BEFORE, LOG_AFTER = timedelta(minutes=10), timedelta(minutes=1)
 # 스트래글러의 「정상 step 시간」을 재는 창의 끝 = 느려진 시각(알람이 pending이 된 시각)보다 이만큼 앞.
 # 랭크 계산 시간은 프로파일된 step에서만 갱신되고 수집 · 룰 평가(각 15초)도 거쳐서, 알람이 본 시각보다 조금 먼저 느려졌다
 STEP_NORMAL_BEFORE = timedelta(minutes=1)
+# 「느린 step 시간」을 재는 창 = 느려진 시각부터 지금까지(이 범위 안에서). 고정 5분으로 재면 알람이 3분 만에 올 때
+# 창에 정상 구간이 섞이고, step 수는 정상 쪽이 훨씬 많아 평균이 정상 값 쪽으로 끌려간다(이득이 작게 계산된다, GPU-296)
+STEP_SLOW_MIN, STEP_SLOW_MAX = timedelta(minutes=1), timedelta(minutes=5)
 
 Query = Callable[[str, datetime | None], list[dict[str, Any]]]
 # (LogQL, 시작, 끝) → 그 구간에서 가장 먼저 찍힌 줄의 (스트림 라벨, 줄). 없으면 None
@@ -98,8 +101,10 @@ def loki_first_line(base_url: str, timeout: float = 3.0) -> Logs:
 
 
 class Enricher:
-    def __init__(self, query: Query, logs: Logs | None = None):
+    def __init__(self, query: Query, logs: Logs | None = None,
+                 clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)):
         self.query = query
+        self.clock = clock
         self.logs = logs        # 없으면 작업 실패 사건은 노드 없이 나간다
 
     def __call__(self, s: Signal) -> Context:
@@ -311,12 +316,14 @@ class Enricher:
         return zones.pop() if len(zones) == 1 else UNKNOWN_AZ
 
     def _step_seconds(self, s: Signal) -> tuple[float, float] | None:
-        """그 작업 · 세대의 5분 평균 step 시간 (지금 = 느린 값, 느려지기 직전 = 정상 값). FSDP는 랭크가 같이 나아가
-        step 시간이 랭크마다 같으므로 작업 전체로 본다. 시작부터 느렸으면 직전 값이 없어 None."""
+        """그 작업 · 세대의 평균 step 시간 (지금 = 느린 값, 느려지기 직전 = 정상 값). FSDP는 랭크가 같이 나아가
+        step 시간이 랭크마다 같으므로 작업 전체로 본다. 시작부터 느렸으면 직전 값이 없어 None.
+        느린 값은 느려진 뒤 구간만(STEP_SLOW_MIN ~ MAX), 정상 값은 느려지기 직전 5분으로 잰다."""
         sel = f'{{cluster="{_q(s.cluster)}", job_id="{_q(s.job_id)}", generation="{s.generation}", phase="steady"}}'
-        expr = f'sum(rate(train_step_seconds_sum{sel}[5m])) / sum(rate(train_step_seconds_count{sel}[5m]))'
+        slow = int(min(max(self.clock() - s.ts, STEP_SLOW_MIN), STEP_SLOW_MAX).total_seconds())
         found = []
-        for what, at in (("step_slow", None), ("step_normal", s.ts - STEP_NORMAL_BEFORE)):
+        for what, window, at in (("step_slow", f"{slow}s", None), ("step_normal", "5m", s.ts - STEP_NORMAL_BEFORE)):
+            expr = f'sum(rate(train_step_seconds_sum{sel}[{window}])) / sum(rate(train_step_seconds_count{sel}[{window}]))'
             rows = self._try(what, s, expr, at)
             value = rows[0]["__value__"] if rows else None
             if value is None or not value > 0 or value == float("inf"):     # NaN(그 창에 step이 없음)도 여기서 걸린다

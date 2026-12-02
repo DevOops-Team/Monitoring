@@ -140,9 +140,9 @@ def test_straggler_examples(name, remaining):
 
 
 @pytest.mark.parametrize("duration, remaining, steps, expected", [
-    (599, 4800, (1.6, 1.0), False),     # 손해는 충분하지만 10분을 못 채움
-    (600, 1000, (1.6, 1.0), True),      # 손해 600 = 2 × 300 (경계)
-    (600, 999, (1.6, 1.0), False),
+    (179, 4800, (1.6, 1.0), False),     # 손해는 충분하지만 3분을 못 채움
+    (180, 1000, (1.6, 1.0), True),      # 손해 600 = 2 × 300 (경계)
+    (180, 999, (1.6, 1.0), False),
     (720, 4800, (1.0, 1.6), False),     # 지금이 오히려 빠르다 → 음수
 ])
 def test_straggler_worth_needs_duration_and_twice_the_cost(duration, remaining, steps, expected):
