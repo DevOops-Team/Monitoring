@@ -92,7 +92,7 @@ config:
       slack_configs:
         - channel: "#alerts-gpu"
           send_resolved: false
-          title: '[{{ if eq .CommonLabels.alertname "RecoveryRejected" }}REJECTED{{ else }}HOLD{{ end }}] {{ .CommonLabels.alertname }}'
+          title: '{{ if eq .CommonLabels.alertname "RecoveryRejected" }}자동 복구 거절{{ else }}자동 복구 보류{{ end }}'
           text: >-
             {{ range .Alerts }}• {{ .Annotations.summary }}
             {{ end }}
