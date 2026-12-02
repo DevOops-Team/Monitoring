@@ -224,3 +224,38 @@ tests:
             exp_annotations:
               summary: 'eks-a GPU 노드 Ready 0대 — 5대보다 적은 채로 10분째다(스팟 용량 부족이면 노드그룹이 못 채운다)'
               standard: MON-STD-33
+
+  # 격리 표시(devoops/faulty)가 10분 이어지면 울리고, 표시가 떼지면 꺼진다. 다른 taint는 안 본다
+  - name: 격리된 GPU 노드는 10분 뒤에 울리고 풀리면 꺼진다
+    interval: 15s
+    input_series:
+      - series: 'kube_node_spec_taint{job="kube-state-metrics", cluster="eks-a", node="g1", key="devoops/faulty", value="true", effect="NoSchedule"}'
+        values: '1x44 stale'
+      - series: 'kube_node_spec_taint{job="kube-state-metrics", cluster="eks-a", node="g2", key="devoops/spare", value="true", effect="NoSchedule"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 9m45s
+        alertname: EksGpuNodeQuarantinedLong
+        exp_alerts: []
+      - eval_time: 10m30s
+        alertname: EksGpuNodeQuarantinedLong
+        exp_alerts:
+          - exp_labels: {severity: warning, cluster: eks-a, node: g1}
+            exp_annotations:
+              summary: 'eks-a · g1 격리된 채 10분째다(devoops/faulty) — 스스로 풀리지 않아 GPU 한 장이 빠져 있다'
+              standard: MON-STD-34
+      - eval_time: 12m
+        alertname: EksGpuNodeQuarantinedLong
+        exp_alerts: []
+
+  - name: 펜싱된 EKS의 격리 노드는 안 울린다
+    interval: 15s
+    input_series:
+      - series: 'kube_node_spec_taint{job="kube-state-metrics", cluster="eks-b", node="g1", key="devoops/faulty", value="true", effect="NoSchedule"}'
+        values: '1x60'
+      - series: 'kube_customresource_multikueuecluster_info{cluster="onprem-manager", fenced="true", name="eks-b"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: EksGpuNodeQuarantinedLong
+        exp_alerts: []
