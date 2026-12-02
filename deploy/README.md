@@ -678,12 +678,13 @@ date '+%T'; aws ec2 terminate-instances --instance-ids $IDS $R
 
 ### ⑦ 스트래글러 — GPU 클럭 제한 (12/01 첫 실행 — 통과, GPU-296)
 
-한 노드의 GPU 클럭을 낮춰 그 랭크만 느리게 만든다. 목적은 둘이다: `FailoverStraggler` → 사건의 `straggler_evidence`가 실제 값으로 맞게 나오는지, 그리고 **판정 숫자(10분 지속 · 이전 비용 300초 · 안전 계수 2)를 실측으로 다시 정할 재료**를 얻는 것.
+한 노드의 GPU 클럭을 낮춰 그 랭크만 느리게 만든다. 목적은 둘이다: `FailoverStraggler` → 사건의 `straggler_evidence`가 실제 값으로 맞게 나오는지, 그리고 **판정 숫자(3분 지속 · 이전 비용 300초 · 안전 계수 2)를 실측으로 다시 정할 재료**를 얻는 것.
 크게 느려지면 지금 숫자로도 「옮겨라」(`evacuate_preemptive`)가 나온다(12/01: 6배 느려지자 그렇게 나갔다). 조금만 느려지면 손해가 30분에 못 미쳐 `hold`다.
 
 준비
 - **랭크 3개 이상인 작업**으로 한다. 랭크가 2개면 중앙값이 두 값의 평균이라 3배 넘게 느려야 1.5를 넘는다
-- 남은 학습이 20분 이상인 시점에 시작한다(알람까지 10분)
+- 남은 학습이 15분 이상인 시점에 시작한다(알람까지 3분)
+- **워밍업이 끝나고 정상 구간이 6분 이상 지난 뒤에 건다.** 분류기는 느려지기 1분 전의 정상 구간 5분 평균으로 이득을 계산한다. 그 기록이 없으면 `straggler.gain_unknown` → `hold`다(12/02 step 118에 걸어서 그랬다). 같은 작업에 다시 걸 때는 해제 뒤 7분 이상
 - 한송이에게 시각을 알린다. **컨트롤러 2.19.0(12/01)부터 실행 모드면 자동 이전이 켜져 있다**(옛 설정 `straggler_auto_migration_enabled: false`는 무시된다) → `evacuate_preemptive` 사건이 조건(옮길 자리 · 작업당 1회 등)을 통과하면 실제로 예비 노드로 옮긴다. 그 전 버전은 HOLD로만 기록했다
 
 ```bash
@@ -709,9 +710,9 @@ date '+%T'; kubectl -n monitoring exec gpu-clock -- nvidia-smi -lgc 300,300
 |---|---|---|---|
 | 1 | 비율 | 「학습 작업」 대시보드 스트래글러 비율 그래프 | 그 랭크만 1.5 위로. 프로파일 주기만큼 늦게 오른다 |
 | 2 | step 시간 | 같은 대시보드 step 시간 | 작업 전체가 같이 느려진다(느린 값 · 직전 값을 적어 둔다) |
-| 3 | 원인 알람 | Alertmanager | 1.5를 넘은 지 10분 뒤 `FailoverStraggler`, `signal="straggler"` · `node` · `job_id` · `generation` · `rank`, annotation `event_ts`(느려진 시각) · `ratio`. 수신자 `classifier`. **느린 동안 계속 떠 있다** |
+| 3 | 원인 알람 | Alertmanager | 1.5를 넘은 지 3분 뒤 `FailoverStraggler`, `signal="straggler"` · `node` · `job_id` · `generation` · `rank`, annotation `event_ts`(느려진 시각) · `ratio`. 수신자 `classifier`. **느린 동안 계속 떠 있다** |
 | 4 | 발행 | Loki `event.published` | `category` `straggler` · `action` `hold`(또는 `evacuate_preemptive`) 1건. 1분마다 다시 오는 알람은 `classifier_alerts_total{outcome="duplicate"}`만 오른다 |
-| 5 | 증거 | `gpu.fault` 사건 | `straggler_evidence.duration_seconds` ≥ 600 · `cause_node` = `node` · `estimated_gain_seconds` = 남은 스텝 × (2번의 두 값 차이) − 300에 가까운가. 증거가 없으면 대장 Pod 로그의 `straggler.gain_unknown` |
+| 5 | 증거 | `gpu.fault` 사건 | `straggler_evidence.duration_seconds` ≥ 180 · `cause_node` = `node` · `estimated_gain_seconds` = 남은 스텝 × (2번의 두 값 차이) − 300에 가까운가. 증거가 없으면 대장 Pod 로그의 `straggler.gain_unknown` |
 | 6 | 컨트롤러 | #alerts-gpu `RecoveryHold` · 새 세대 Pod | 2.19.0부터: `evacuate_preemptive`면 예비 노드로 이전(새 세대), 조건 미달 · 자리 없음 · `hold` 사건이면 HOLD 1건이고 학습은 그대로 돈다. 12/01 17:10 실제 이전 확인(발행 → 재개 약 1분 55초, 측정 노트 7절) |
 
 적어 올 것(숫자 재검토용): 느려지기 전 · 후 step 시간, 비율, 알람까지 걸린 시간, 클럭을 풀면 비율이 몇 초 만에 돌아오는지. 실제 이전 시간(이전 비용 C)은 ① · ④의 「주입 → 재개」 값으로 본다.
