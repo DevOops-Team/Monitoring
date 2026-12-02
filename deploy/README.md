@@ -275,6 +275,7 @@ Alertmanager가 보낸 원인 알람을 판정해 Kafka `gpu.fault`로 낸다. �
 | 이미지 | `classifier/Dockerfile`, 빌드 컨텍스트는 레포 루트 |
 | 매니페스트 | `deploy/monitoring-cluster/classifier` (복제본 2 · 노드마다 하나 · 하나씩 교체 · Lease용 ServiceAccount와 Role · ClusterIP), `deploy/kind/classifier` (임시 Kafka 포함) |
 | 종단 검증 | `scripts/classifier-e2e-kind.sh` |
+| 동시 다발 시험 (알람 N건을 한꺼번에) | `scripts/classifier-burst-kind.sh` — 위 스크립트가 만든 kind 환경을 쓴다. 결과 `docs/measurements/2026-12-02-classifier-burst.md` |
 
 **종단 검증이 하는 일** (약 5분, 끝나면 `--delete`로 클러스터 삭제):
 
