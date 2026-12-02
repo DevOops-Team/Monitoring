@@ -845,6 +845,38 @@ kubectl -n monitoring delete pod net-block
 **11/30 오후 재시험**(trainer에서 코어 덤프를 끈 뒤): 「taking the entire process down」 뒤 5분 기다리던 것이 없어졌다. 끊기 = 주입 47.9초 · 39.9초 뒤 `gpu.fault`(2회), 버리기 = 10분 41초 뒤(남은 10분은 PyTorch의 타임아웃). 버리기는 두 랭크가 같은 초에 죽어 사건이 2건 나갔다(Pod마다 1건, 컨트롤러는 세대를 한 번만 올림).
 「taking the entire process down」 뒤의 5분은 노드의 코어 덤프 수집이 시간 제한(5분)에 걸릴 때까지 프로세스를 붙잡는 것이다 → **오류 줄을 봤으면 되돌리고 5분을 기다린다**(되돌려도 빨라지지 않는다). 새 세대는 Pod IP가 바뀌어 남은 규칙에 걸리지 않았다.
 
+### ⑩-2 랭크 사이 통신 품질 낮추기 — 부분 손실 · 지연 (아직 실행 전, kind에서만 확인 12/02, GPU-191)
+
+⑩은 통신을 전부 막는다. 여기는 **일부만 버리거나 늦춘다** — 죽지는 않고 느려지거나, 한참 뒤 다른 오류 줄로 죽는지를 본다. 목적은 ⑩과 **다른 줄**이 남는지다(ADR-45: 같은 주입을 되풀이하지 않고 방식을 바꾼다. 여기서 나온 줄은 학습에 넣지 않고 평가에만 쓴다).
+⑩의 Pod(`net-block-pod.yaml`)를 그대로 쓴다. `A` · `B` · `X()`는 ⑩과 같다.
+
+```bash
+# (가) 부분 손실: ⑩의 규칙에 확률을 붙인다. 양쪽 방향 30%씩이면 왕복은 약 절반이 실패한다
+date '+%T'
+X -A GPU191 -s $A -d $B -p tcp -m statistic --mode random --probability 0.3 -j DROP
+X -A GPU191 -s $B -d $A -p tcp -m statistic --mode random --probability 0.3 -j DROP
+X -L GPU191 -v -n                     # 패킷 수가 늘어야 한다
+X -F GPU191                           # 되돌리기
+
+# (나) 지연 + 손실: 그 노드에서 랭크 Pod로 들어가는 장치에 건다 (그 Pod가 받는 방향만 늦어진다)
+T() { kubectl -n monitoring exec net-block -- "$@"; }
+DEV=$(T ip route get $A | grep -o 'dev [^ ]*' | cut -d' ' -f2); echo $DEV     # kind는 veth…, EKS(VPC CNI)는 eni…
+date '+%T'
+T tc qdisc add dev $DEV root netem delay 100ms loss 10%
+T tc qdisc show dev $DEV              # netem 줄이 보여야 한다
+T tc qdisc del dev $DEV root          # 되돌리기 (Pod를 지워도 풀린다)
+```
+
+| # | 무엇 | 어디서 | 예상 |
+|---|---|---|---|
+| 1 | 걸렸나 | (가) 패킷 수 · (나) `tc qdisc show` | 규칙 · netem 줄이 보인다 |
+| 2 | step이 느려지나 · 멈추나 | `train_step_seconds`(step 시간) · `train_current_step` | 느려진다(멈추면 ⑩ 버리기와 같은 경로) |
+| 3 | 죽나 · 남는 줄 | ⑩의 Loki 조회 | 모른다 — 이것을 보려는 시험이다. ⑩의 두 줄(`Watchdog caught collective operation timeout` · `ncclRemoteError`)과 글자 단위로 비교 |
+| 4 | 울리는 것 | `ALERTS` | 안 죽고 느리기만 하면 `FailoverStraggler`(한 랭크만 느릴 때, 10분) 또는 아무것도 없음 |
+
+**kind에서 확인한 것(12/02, 2노드 · 서로 다른 노드의 Pod 둘 · ping)**: (가) 0% → 52.5% 손실, 비우면 0%. (나) 왕복 0.2ms → 101ms · 손실 10%, 지우면 원래대로. Pod 삭제 때 netem도 풀린다.
+**EKS에서 처음 볼 것**: GPU 노드(AL2023) 커널에 netem(`sch_netem`) · `xt_statistic`이 있는지 — 없으면 명령이 오류로 끝난다(아무것도 안 걸린 것, 되돌릴 것 없음). (가)만 되면 (가)만 한다.
+
 ### ⑪ S3 권한 회수
 
 학습 Pod는 Pod Identity로 `<클러스터>-trainer-role`을 쓴다(IaC `modules/eks/roles.tf`). 그 역할에 S3 거부 정책을 잠깐 붙인다. **그 클러스터의 모든 학습 작업이 영향을 받는다 → 그 클러스터에 대상 작업 하나만 남기고 하고, 붙어 있는 동안 새 작업을 내지 않는다.** Terraform apply가 없는 시간에 한다.
