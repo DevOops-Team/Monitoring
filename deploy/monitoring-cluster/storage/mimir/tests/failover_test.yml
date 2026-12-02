@@ -579,8 +579,8 @@ tests:
               summary: '학습 작업 실패: eks-b 3f9a1c2e 세대 2'
 
 
-  # 21) 랭크 3이 5분 15초부터 1.6배 느리다 → 10분 뒤(15분 15초)부터 울리고, event_ts는 느려진 시각에서 안 움직인다
-  - name: 한 랭크가 10분째 느리면 울리고 event_ts는 느려진 시각이다
+  # 21) 랭크 3이 5분 15초부터 1.6배 느리다 → 3분 뒤(8분 15초)부터 울리고, event_ts는 느려진 시각에서 안 움직인다
+  - name: 한 랭크가 3분째 느리면 울리고 event_ts는 느려진 시각이다
     interval: 15s
     input_series:
       - series: 'train_rank_compute_seconds{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-20", pod="job-3f9a1c2e-g0001-workers-0-0", job_id="3f9a1c2e", generation="1", rank="0"}'
@@ -592,10 +592,10 @@ tests:
       - series: 'train_rank_compute_seconds{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-23", pod="job-3f9a1c2e-g0001-workers-0-3", job_id="3f9a1c2e", generation="1", rank="3"}'
         values: '0.6x20 0.96x80'
     alert_rule_test:
-      - eval_time: 15m
+      - eval_time: 8m
         alertname: FailoverStraggler
         exp_alerts: []
-      - eval_time: 15m30s
+      - eval_time: 8m30s
         alertname: FailoverStraggler
         exp_alerts: &straggler
           - exp_labels: {pipeline: failover, signal: straggler, cluster: eks-a, node: ip-10-0-1-23, job_id: 3f9a1c2e, generation: "1", rank: "3"}
@@ -607,8 +607,8 @@ tests:
         alertname: FailoverStraggler
         exp_alerts: *straggler
 
-  # 22) 9분 느리다가 돌아오면 울리지 않는다
-  - name: 느린 상태가 10분을 못 채우면 울리지 않는다
+  # 22) 2분 30초 느리다가 돌아오면 울리지 않는다
+  - name: 느린 상태가 3분을 못 채우면 울리지 않는다
     interval: 15s
     input_series:
       - series: 'train_rank_compute_seconds{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-20", pod="job-3f9a1c2e-g0001-workers-0-0", job_id="3f9a1c2e", generation="1", rank="0"}'
@@ -616,9 +616,9 @@ tests:
       - series: 'train_rank_compute_seconds{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-21", pod="job-3f9a1c2e-g0001-workers-0-1", job_id="3f9a1c2e", generation="1", rank="1"}'
         values: '0.6x100'
       - series: 'train_rank_compute_seconds{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-23", pod="job-3f9a1c2e-g0001-workers-0-2", job_id="3f9a1c2e", generation="1", rank="2"}'
-        values: '0.6x20 0.96x36 0.6x44'
+        values: '0.6x20 0.96x10 0.6x70'
     alert_rule_test:
-      - eval_time: 15m30s
+      - eval_time: 8m30s
         alertname: FailoverStraggler
         exp_alerts: []
       - eval_time: 20m
