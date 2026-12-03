@@ -66,3 +66,17 @@ ML 쪽 674건의 원인 분포: app 283 · unknown 257 · skip 59 · network 57 
 | `seen_in_train` | 평가 파일만: 글자까지 같은 줄이 학습 파일에도 있다(52줄). 「처음 보는 줄」 점수를 따로 낼 때 쓴다 |
 
 `ib` · `held_out` · `ambiguous` · `seen_in_train`은 표시만 한 것이다. 넣을지 뺄지는 학습 · 평가 스크립트가 정한다.
+
+## 다시 만들기
+
+`tools/`의 스크립트를 아래 순서로 돌린다. 받은 글 원문(`tools/raw/`) · 중간 결과(`tools/work/`)는 레포에 없다.
+
+| 순서 | 스크립트 | 하는 일 |
+|---|---|---|
+| 1 | `collect.py` · `collect_comments.py` | 글 · 댓글 받기 (GitHub은 `gh` 로그인 필요) |
+| 2 | `prep_posts.py` | 글 하나 = 한 줄로 모으고 오류 후보 줄 뽑기 |
+| 3 | `label_aws.py` | AWS 쪽 줄 라벨 |
+| 4 | `make_batches.py` → `LABELING.md` 기준으로 라벨 → `work/labels/*.jsonl` | ML 쪽 글 라벨 |
+| 5 | `build_external.py` | 검사 · 합치기 · 글 단위 7:3 → `ext-train.jsonl` · `ext-eval.jsonl` |
+
+글은 그 사이에 고쳐지거나 지워질 수 있고 라벨도 다시 붙이면 달라질 수 있다. 같은 파일이 다시 나오는 것은 5번만이다(2026-12-03에 받은 원문 · 라벨로 확인).
