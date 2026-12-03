@@ -106,7 +106,8 @@ Hugging Face(검색어 25개: `nccl` · `xid` · `gpu failure` · `cuda error` �
 
 - **라벨 기준이 두 가지다.** ML 쪽 글(PyTorch · NCCL) 674건은 글을 읽고 **글의 원인**으로 붙였다(원인이 확인되지 않은 257건은 버림). AWS 쪽 글 461건은 **줄**로 붙였다 — 글의 실제 원인은 대부분 글쓴이의 설정 실수지만, 우리 학습 Pod에서는 저장소 · 인증을 플랫폼이 넣어 주므로 같은 줄이 찍히면 `infra`다.
 - **`network`가 적다.** 통신이 원인으로 확인되는 글이 드물다(674건 중 57건, 원인 줄까지 있는 글은 24건). 평가의 `network`는 글 5개뿐이다.
-- **증상 줄은 원인을 가르지 못한다는 것을 글 수로 확인했다.** Watchdog timeout이 찍힌 글의 원인은 `app` 30 · `network` 2 · `infra` 1, `unhandled system error`는 `app` 23 · `network` 20 · `infra` 4, `Connection closed by remote peer`는 `app` 9 · `network` 6이다. 3절의 「끊기는 한 줄로 못 가른다」와 같은 결론이고, **Watchdog timeout도 공개 글에서는 대부분 `app`이다**(우리 ⑩ 버리기에서는 이 줄이 `network`의 고유한 줄이었다 → 이 줄을 어떻게 다룰지는 학습 전에 정한다).
+- **증상 줄은 원인을 가르지 못한다는 것을 글 수로 확인했다.** Watchdog timeout이 찍힌 글의 원인은 `app` 30 · `network` 2 · `infra` 1, `unhandled system error`는 `app` 23 · `network` 20 · `infra` 4, `Connection closed by remote peer`는 `app` 9 · `network` 6이다. 3절의 「끊기는 한 줄로 못 가른다」와 같은 결론이고, **Watchdog timeout도 공개 글에서는 대부분 `app`이다**(우리 ⑩ 버리기에서는 이 줄이 `network`의 고유한 줄이었다).
+- **결정(2026-12-03): Watchdog timeout 줄은 증상 줄로 본다.** 이 줄 하나로는 `network`라고 판정하지 않고 「모르겠다」(hold)로 넘긴다. 학습 · 평가의 원인 줄에서도 뺀다(「상대가 끊었다」류와 같은 처리). 그래서 11/30 주입 평가의 `network` 14줄(전부 이 계열)은 평가에서 빠지고, `network` 평가는 새 주입(부분 손실 · 지연)에서 다른 줄이 남는지에 달렸다.
 - 2026-12-03에 고정했다. 이 뒤의 EKS 주입 결과를 보고 나누기 · 라벨을 고치지 않는다.
 
 ## 3. 우리 장애 주입 → 라벨
@@ -125,6 +126,8 @@ Hugging Face(검색어 25개: `nccl` · `xid` · `gpu failure` · `cuda error` �
 | (계획) NaN · 예외 | `app` | traceback | 장애 주입 CLI에 없음 |
 | ⑩ 통신 차단 — 버리기 | `network` | 10분 뒤 `Watchdog caught collective operation timeout … Timeout(ms)=600000` → `exitcode: -6`. **이 주입에만 나오는 줄** | 실행함 (11/30) |
 | ⑩ 통신 차단 — 끊기 | `network` (줄 하나로는 ①과 못 가름) | 2초 뒤 `ncclRemoteError … Connection closed by remote peer` → `exitcode: -6`. 앞 줄은 ① · ⑫에서도 나온다 | 실행함 (11/30) |
+| ⑩-2 통신 부분 손실 30% | `network` (줄은 ⑩ 버리기와 같다) | step이 바로 멈추고 10분 뒤 `Watchdog caught collective operation timeout` → `exitcode: -6`. **새 줄 없음** | 실행함 (12/03) |
+| ⑩-2 통신 지연 100ms + 손실 10% | 라벨할 줄 없음 | **줄이 없다.** 안 죽고 한 step에 11분. 알람도 안 울린다 | 실행함 (12/03) |
 | ⑪ S3 권한 회수 | `infra` | 학습 중 `ckpt-sidecar`: `sidecar.error … (AccessDenied) when calling the PutObject operation`(trainer는 안 죽음) / 재시작 뒤 `ckpt-init`: `init.download_failed … (403) when calling the HeadObject operation: Forbidden` | 실행함 (11/30) |
 | ⑫ 디스크 채우기 (`/ckpt`) | 안 씀 (`infra`, 룰 몫) | **원인 줄 없음**. `No space left`는 안 찍히고 Pod `Evicted` · trainer `ContainerStatusUnknown`. 남는 줄은 `Process 1 got signal: 15`뿐 | 실행함 (11/30) |
 | (계획) `/dev/kmsg`에 `NVRM: Xid` 줄 | `hw` (`origin: synthetic`) | 합성 Xid 줄 | 장애 주입 CLI에 없음 |
@@ -135,7 +138,7 @@ Hugging Face(검색어 25개: `nccl` · `xid` · `gpu failure` · `cuda error` �
 
 | 원인 | 판정 | 근거 |
 |---|---|---|
-| 통신 무응답(버리기) | 모델로 가른다 | trainer에 고유한 줄이 있다 |
+| 통신 무응답(버리기) | ~~모델로 가른다~~ → **줄 하나로는 안 가른다(12/03)** | 11/30에는 이 주입에만 나오는 줄(Watchdog timeout)이었지만, 공개 글에서 이 줄이 나온 글의 원인은 `app` 30 · `network` 2였다(2.5절). 사용자 코드가 멈춰도 같은 줄이 찍힌다 |
 | 통신 끊김(끊기) | 지금 형식(한 줄)으로는 못 가른다 | `Connection closed by remote peer`는 「상대 랭크가 사라졌다」는 결과라 ① · ⑫에서도 나온다. 차이는 줄이 아니라 누가 어떻게 죽었나다: ① = 죽은 랭크에 `-9`, NCCL 오류는 다른 랭크 / 끊기 = NCCL 오류를 찍은 그 랭크가 `-6` |
 | S3 권한 | 모델로 가를 수 있다 | 고유한 줄이 있다. 다만 `trainer`가 아니라 `ckpt-sidecar` · `ckpt-init` 컨테이너다 |
 | 디스크 | 룰 | 줄이 없다. `kube_pod_status_reason{reason="Evicted"}`로 본다 |
@@ -158,5 +161,7 @@ Hugging Face(검색어 25개: `nccl` · `xid` · `gpu failure` · `cuda error` �
 | `driver` | 0 | 0 |
 
 **`network` · `infra`가 0에서 벗어났지만 각 1 ~ 2회다.** 학습하려면 방법을 바꿔 가며 반복 주입해야 하고(ADR-45 4단계), `hw` · `driver`는 여전히 합성 줄뿐이다.
+
+**12/03 저녁 — 통신 변형 2종 주입 결과**: 방식을 바꿔도(부분 손실 · 지연) `network`의 새 원인 줄은 나오지 않았다(3절 표, `docs/measurements/2026-12-03-network-degrade-node-load.md`). 우리 환경에서 통신 품질 저하는 응용 쪽에 「늦음」으로만 보인다 → 우리 주입으로 만든 `network` 평가 줄은 여전히 0줄이고, `network` 평가는 공개 글 9줄(글 5개)뿐이다. 12/02의 기준으로는 Jev 쪽이지만 자체 모델을 먼저 학습 · 채점해 본다(사용자 12/03).
 
 **12/03**: 공개 글로 `infra` · `app`의 학습 줄은 생겼지만 `network`는 44줄뿐이고, 공개 글은 우리 환경(Pod마다 랭크 1개 · TCP 소켓 · 사이드카)의 줄이 아니다. 우리 환경에서 맞히는지는 여전히 주입으로만 확인된다. `hw` · `driver`는 모델 범위에서 빠졌다(첫머리).
