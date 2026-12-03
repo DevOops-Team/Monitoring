@@ -644,10 +644,68 @@ def test_straggler_is_published_once_per_job_generation_node(slow_env):
     assert pipe.handle(straggler(), at(720)) == p.PUBLISHED
     life.apply(progress(9500), at(780))                 # 그 사이 남은 스텝이 줄어 다시 계산하면 hold가 된다
     assert pipe.handle(straggler(), at(780)) == p.DUPLICATE
-    assert pipe.handle(straggler(ts=at(3600)), at(4400)) == p.DUPLICATE     # 풀렸다가 다시 느려져도 같은 세대 · 노드면 1건
+    # 풀렸다가 다시 느려져도 같은 세대 · 노드면 1건. 10분이 지났어도 이제 옮길 만하지 않으면 다시 내지 않는다
+    assert pipe.handle(straggler(ts=at(3600)), at(4400)) == p.DUPLICATE
     assert len(fake.sent) == 1
     assert pipe.handle(straggler(rank=2), at(780)) == p.PUBLISHED           # 다른 노드는 다른 사건
     assert len(fake.sent) == 2
+
+
+def test_straggler_still_slow_is_published_again_after_10_minutes_up_to_twice(slow_env):
+    """복구가 HOLD로 끝나 노드가 계속 느리면 다시 알린다 (12/03 주입 3회, GPU-296)."""
+    pipe, fake, life = slow_env
+    life.apply(progress(5200), T0)
+    assert pipe.handle(straggler(), at(240)) == p.PUBLISHED
+    assert pipe.handle(straggler(), at(780)) == p.DUPLICATE     # 낸 지 9분
+    assert pipe.handle(straggler(), at(840)) == p.PUBLISHED     # 10분 → 다시 1
+    assert pipe.handle(straggler(), at(900)) == p.DUPLICATE
+    assert pipe.handle(straggler(), at(1440)) == p.PUBLISHED    # 다시 2
+    assert pipe.handle(straggler(), at(2040)) == p.DUPLICATE    # 2번까지만
+    assert pipe.handle(straggler(ts=at(3000)), at(3300)) == p.DUPLICATE     # 풀렸다가 다시 느려져도 같은 상한
+    events = [m["payload"] for m in fake.sent]
+    assert [m["type"] for m in fake.sent] == ["fault.detected"] * 3         # 재분류가 아니라 새 사건
+    assert len({e["event_id"] for e in events}) == 3
+    assert [e["dedup_key"] for e in events] == [f"{GPU}|straggler|{int(at(n).timestamp())}" for n in (0, 840, 1440)]
+    assert events[1]["ts"] == at(840).isoformat().replace("+00:00", "Z")    # 다시 낸 사건의 ts = 다시 낸 시각
+    # 지속 시간은 느려지기 시작한 때부터 그대로 센다
+    assert [e["straggler_evidence"]["duration_seconds"] for e in events] == [240, 840, 1440]
+    assert {e["suggested_action"] for e in events} == {"evacuate_preemptive"}
+
+
+def test_straggler_published_as_hold_is_not_published_again(env):
+    """조건 미달로 hold를 낸 사건은 나중에 옮길 만해져도 다시 내지 않는다 (처음부터 옮길 만했던 사건만)."""
+    pipe, fake, life = env
+    plain, steps = pipe.enrich, [(1.6, 1.0)]
+    pipe.enrich = lambda s: replace(plain(s), gpu_uuid=GPU, step_seconds=steps[0])
+    life.apply(progress(9600), T0)                      # 남은 400 스텝 × 0.6초 = 손해 240초 → hold
+    assert pipe.handle(straggler(), at(240)) == p.PUBLISHED
+    steps[0] = (5.0, 1.0)                               # 더 느려져 400 × 4초 = 1,600초 → 이제는 옮길 만하다
+    assert pipe.handle(straggler(), at(840)) == p.DUPLICATE
+    assert len(fake.sent) == 1
+
+
+def test_straggler_is_not_published_again_for_an_old_generation(slow_env):
+    pipe, fake, life = slow_env
+    life.apply(progress(5200), T0)
+    assert pipe.handle(straggler(), at(240)) == p.PUBLISHED
+    life.apply(lifecycle_event("job.submitted", generation=GEN + 1), at(500))   # 이전됐다
+    assert pipe.handle(straggler(), at(840)) == p.STALE
+    assert len(fake.sent) == 1
+
+
+def test_straggler_publish_again_count_survives_restart(slow_env):
+    pipe, fake, life = slow_env
+    life.apply(progress(5200), T0)
+    pipe.handle(straggler(), at(240))
+    pipe.handle(straggler(), at(840))
+    fresh_fake = FakeProducer()
+    fresh = p.Pipeline(Rules.load(), Publisher(fresh_fake, "abc1234"), pipe.enrich, life)
+    for sent in fake.sent:
+        fresh.restore(sent)
+    assert fresh.handle(straggler(), at(1380)) == p.DUPLICATE   # 마지막으로 낸 지 9분
+    assert fresh.handle(straggler(), at(1440)) == p.PUBLISHED   # 다시 2
+    assert fresh.handle(straggler(), at(2100)) == p.DUPLICATE
+    assert len(fresh_fake.sent) == 1
 
 
 @pytest.mark.parametrize("steps, with_progress", [((1.6, 1.0), False), (None, True)])
