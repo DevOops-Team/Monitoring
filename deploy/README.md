@@ -865,7 +865,12 @@ kubectl -n monitoring delete pod net-block
 **11/30 오후 재시험**(trainer에서 코어 덤프를 끈 뒤): 「taking the entire process down」 뒤 5분 기다리던 것이 없어졌다. 끊기 = 주입 47.9초 · 39.9초 뒤 `gpu.fault`(2회), 버리기 = 10분 41초 뒤(남은 10분은 PyTorch의 타임아웃). 버리기는 두 랭크가 같은 초에 죽어 사건이 2건 나갔다(Pod마다 1건, 컨트롤러는 세대를 한 번만 올림).
 「taking the entire process down」 뒤의 5분은 노드의 코어 덤프 수집이 시간 제한(5분)에 걸릴 때까지 프로세스를 붙잡는 것이다 → **오류 줄을 봤으면 되돌리고 5분을 기다린다**(되돌려도 빨라지지 않는다). 새 세대는 Pod IP가 바뀌어 남은 규칙에 걸리지 않았다.
 
-### ⑩-2 랭크 사이 통신 품질 낮추기 — 부분 손실 · 지연 (아직 실행 전, kind에서만 확인 12/02 — EKS GPU 노드 커널에 `sch_netem` · `xt_statistic` 모듈이 있는 것은 확인, GPU-191)
+### ⑩-2 랭크 사이 통신 품질 낮추기 — 부분 손실 · 지연 (12/03 첫 실행, GPU-191)
+
+**12/03 결과(EKS, 각 1회, `docs/measurements/2026-12-03-network-degrade-node-load.md`)**: 두 명령 모두 EKS GPU 노드에서 그대로 걸린다(장치 이름은 `eni…`).
+(가) 손실 30% = step이 바로 멈추고 10분 뒤 ⑩ 버리기와 **같은 줄**(`Watchdog caught collective operation timeout` → `exitcode: -6`), 주입 10분 39초 뒤 `gpu.fault`(`app` · `restart_in_place`).
+(나) 지연 100ms + 손실 10% = 안 죽는다. **한 step에 11분**, 오류 줄 0줄, 울리는 알람 없음(`TrainingStalled`는 10분 직전에 step이 하나 올라가 꺼진다) → 걸어 둔 채로 두지 말고 10분쯤 보고 푼다.
+새 줄은 얻지 못했다. 손실률을 낮춘 변형은 안 해 봤다.
 
 ⑩은 통신을 전부 막는다. 여기는 **일부만 버리거나 늦춘다** — 죽지는 않고 느려지거나, 한참 뒤 다른 오류 줄로 죽는지를 본다. 목적은 ⑩과 **다른 줄**이 남는지다(ADR-45: 같은 주입을 되풀이하지 않고 방식을 바꾼다. 여기서 나온 줄은 학습에 넣지 않고 평가에만 쓴다).
 ⑩의 Pod(`net-block-pod.yaml`)를 그대로 쓴다. `A` · `B` · `X()`는 ⑩과 같다.

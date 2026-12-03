@@ -126,6 +126,8 @@ Hugging Face(검색어 25개: `nccl` · `xid` · `gpu failure` · `cuda error` �
 | (계획) NaN · 예외 | `app` | traceback | 장애 주입 CLI에 없음 |
 | ⑩ 통신 차단 — 버리기 | `network` | 10분 뒤 `Watchdog caught collective operation timeout … Timeout(ms)=600000` → `exitcode: -6`. **이 주입에만 나오는 줄** | 실행함 (11/30) |
 | ⑩ 통신 차단 — 끊기 | `network` (줄 하나로는 ①과 못 가름) | 2초 뒤 `ncclRemoteError … Connection closed by remote peer` → `exitcode: -6`. 앞 줄은 ① · ⑫에서도 나온다 | 실행함 (11/30) |
+| ⑩-2 통신 부분 손실 30% | `network` (줄은 ⑩ 버리기와 같다) | step이 바로 멈추고 10분 뒤 `Watchdog caught collective operation timeout` → `exitcode: -6`. **새 줄 없음** | 실행함 (12/03) |
+| ⑩-2 통신 지연 100ms + 손실 10% | 라벨할 줄 없음 | **줄이 없다.** 안 죽고 한 step에 11분. 알람도 안 울린다 | 실행함 (12/03) |
 | ⑪ S3 권한 회수 | `infra` | 학습 중 `ckpt-sidecar`: `sidecar.error … (AccessDenied) when calling the PutObject operation`(trainer는 안 죽음) / 재시작 뒤 `ckpt-init`: `init.download_failed … (403) when calling the HeadObject operation: Forbidden` | 실행함 (11/30) |
 | ⑫ 디스크 채우기 (`/ckpt`) | 안 씀 (`infra`, 룰 몫) | **원인 줄 없음**. `No space left`는 안 찍히고 Pod `Evicted` · trainer `ContainerStatusUnknown`. 남는 줄은 `Process 1 got signal: 15`뿐 | 실행함 (11/30) |
 | (계획) `/dev/kmsg`에 `NVRM: Xid` 줄 | `hw` (`origin: synthetic`) | 합성 Xid 줄 | 장애 주입 CLI에 없음 |
@@ -159,5 +161,7 @@ Hugging Face(검색어 25개: `nccl` · `xid` · `gpu failure` · `cuda error` �
 | `driver` | 0 | 0 |
 
 **`network` · `infra`가 0에서 벗어났지만 각 1 ~ 2회다.** 학습하려면 방법을 바꿔 가며 반복 주입해야 하고(ADR-45 4단계), `hw` · `driver`는 여전히 합성 줄뿐이다.
+
+**12/03 저녁 — 통신 변형 2종 주입 결과**: 방식을 바꿔도(부분 손실 · 지연) `network`의 새 원인 줄은 나오지 않았다(3절 표, `docs/measurements/2026-12-03-network-degrade-node-load.md`). 우리 환경에서 통신 품질 저하는 응용 쪽에 「늦음」으로만 보인다 → 우리 주입으로 만든 `network` 평가 줄은 여전히 0줄이고, `network` 평가는 공개 글 9줄(글 5개)뿐이다. 12/02의 기준으로는 Jev 쪽이지만 자체 모델을 먼저 학습 · 채점해 본다(사용자 12/03).
 
 **12/03**: 공개 글로 `infra` · `app`의 학습 줄은 생겼지만 `network`는 44줄뿐이고, 공개 글은 우리 환경(Pod마다 랭크 1개 · TCP 소켓 · 사이드카)의 줄이 아니다. 우리 환경에서 맞히는지는 여전히 주입으로만 확인된다. `hw` · `driver`는 모델 범위에서 빠졌다(첫머리).
