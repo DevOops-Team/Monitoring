@@ -106,7 +106,8 @@ Hugging Face(검색어 25개: `nccl` · `xid` · `gpu failure` · `cuda error` �
 
 - **라벨 기준이 두 가지다.** ML 쪽 글(PyTorch · NCCL) 674건은 글을 읽고 **글의 원인**으로 붙였다(원인이 확인되지 않은 257건은 버림). AWS 쪽 글 461건은 **줄**로 붙였다 — 글의 실제 원인은 대부분 글쓴이의 설정 실수지만, 우리 학습 Pod에서는 저장소 · 인증을 플랫폼이 넣어 주므로 같은 줄이 찍히면 `infra`다.
 - **`network`가 적다.** 통신이 원인으로 확인되는 글이 드물다(674건 중 57건, 원인 줄까지 있는 글은 24건). 평가의 `network`는 글 5개뿐이다.
-- **증상 줄은 원인을 가르지 못한다는 것을 글 수로 확인했다.** Watchdog timeout이 찍힌 글의 원인은 `app` 30 · `network` 2 · `infra` 1, `unhandled system error`는 `app` 23 · `network` 20 · `infra` 4, `Connection closed by remote peer`는 `app` 9 · `network` 6이다. 3절의 「끊기는 한 줄로 못 가른다」와 같은 결론이고, **Watchdog timeout도 공개 글에서는 대부분 `app`이다**(우리 ⑩ 버리기에서는 이 줄이 `network`의 고유한 줄이었다 → 이 줄을 어떻게 다룰지는 학습 전에 정한다).
+- **증상 줄은 원인을 가르지 못한다는 것을 글 수로 확인했다.** Watchdog timeout이 찍힌 글의 원인은 `app` 30 · `network` 2 · `infra` 1, `unhandled system error`는 `app` 23 · `network` 20 · `infra` 4, `Connection closed by remote peer`는 `app` 9 · `network` 6이다. 3절의 「끊기는 한 줄로 못 가른다」와 같은 결론이고, **Watchdog timeout도 공개 글에서는 대부분 `app`이다**(우리 ⑩ 버리기에서는 이 줄이 `network`의 고유한 줄이었다).
+- **결정(2026-12-03): Watchdog timeout 줄은 증상 줄로 본다.** 이 줄 하나로는 `network`라고 판정하지 않고 「모르겠다」(hold)로 넘긴다. 학습 · 평가의 원인 줄에서도 뺀다(「상대가 끊었다」류와 같은 처리). 그래서 11/30 주입 평가의 `network` 14줄(전부 이 계열)은 평가에서 빠지고, `network` 평가는 새 주입(부분 손실 · 지연)에서 다른 줄이 남는지에 달렸다.
 - 2026-12-03에 고정했다. 이 뒤의 EKS 주입 결과를 보고 나누기 · 라벨을 고치지 않는다.
 
 ## 3. 우리 장애 주입 → 라벨
@@ -135,7 +136,7 @@ Hugging Face(검색어 25개: `nccl` · `xid` · `gpu failure` · `cuda error` �
 
 | 원인 | 판정 | 근거 |
 |---|---|---|
-| 통신 무응답(버리기) | 모델로 가른다 | trainer에 고유한 줄이 있다 |
+| 통신 무응답(버리기) | ~~모델로 가른다~~ → **줄 하나로는 안 가른다(12/03)** | 11/30에는 이 주입에만 나오는 줄(Watchdog timeout)이었지만, 공개 글에서 이 줄이 나온 글의 원인은 `app` 30 · `network` 2였다(2.5절). 사용자 코드가 멈춰도 같은 줄이 찍힌다 |
 | 통신 끊김(끊기) | 지금 형식(한 줄)으로는 못 가른다 | `Connection closed by remote peer`는 「상대 랭크가 사라졌다」는 결과라 ① · ⑫에서도 나온다. 차이는 줄이 아니라 누가 어떻게 죽었나다: ① = 죽은 랭크에 `-9`, NCCL 오류는 다른 랭크 / 끊기 = NCCL 오류를 찍은 그 랭크가 `-6` |
 | S3 권한 | 모델로 가를 수 있다 | 고유한 줄이 있다. 다만 `trainer`가 아니라 `ckpt-sidecar` · `ckpt-init` 컨테이너다 |
 | 디스크 | 룰 | 줄이 없다. `kube_pod_status_reason{reason="Evicted"}`로 본다 |
