@@ -118,6 +118,39 @@ tests:
               summary: '전역 복구 감시 · 복구 감시 신호와 GPU 장애 이벤트를 받지 못함 — 운영자 확인 필요'
               standard: MON-STD-25
 
+  # 7) 거절에서 HOLD로 옮겨 온 사유 3개(K8s #132) · job.failed 연결 사유(K8s #133)의 문구
+  - name: HOLD로 옮겨 온 사유와 연결 실패 사유의 문구
+    interval: 15s
+    input_series:
+      - series: 'recovery_hold_total{cluster="onprem-manager", instance="10.0.0.1:8080", job_id="job-a", reason="retry_limit_reached"}'
+        values: '_x7 1x60'
+      - series: 'recovery_hold_total{cluster="onprem-manager", instance="10.0.0.1:8080", job_id="job-b", reason="config_mismatch"}'
+        values: '_x7 1x60'
+      - series: 'recovery_hold_total{cluster="onprem-manager", instance="10.0.0.1:8080", job_id="job-c", reason="registration_missing"}'
+        values: '_x7 1x60'
+      - series: 'recovery_hold_total{cluster="onprem-manager", instance="10.0.0.1:8080", job_id="job-d", reason="ambiguous_job_failure"}'
+        values: '_x7 1x60'
+    alert_rule_test:
+      - eval_time: 2m30s
+        alertname: RecoveryHold
+        exp_alerts:
+          - exp_labels: {severity: critical, cluster: onprem-manager, job_id: job-a, reason: retry_limit_reached}
+            exp_annotations:
+              summary: '작업 job-a · 자동 복구 횟수 한도 도달 — 운영자 확인 필요'
+              standard: MON-STD-25
+          - exp_labels: {severity: critical, cluster: onprem-manager, job_id: job-b, reason: config_mismatch}
+            exp_annotations:
+              summary: '작업 job-b · 학습 초기화 설정 불일치 — 운영자 확인 필요'
+              standard: MON-STD-25
+          - exp_labels: {severity: critical, cluster: onprem-manager, job_id: job-c, reason: registration_missing}
+            exp_annotations:
+              summary: '작업 job-c · 작업의 펜싱 등록 정보 누락 — 운영자 확인 필요'
+              standard: MON-STD-25
+          - exp_labels: {severity: critical, cluster: onprem-manager, job_id: job-d, reason: ambiguous_job_failure}
+            exp_annotations:
+              summary: '작업 job-d · 작업 실패와 연결할 장애 사건을 특정할 수 없음 — 운영자 확인 필요'
+              standard: MON-STD-25
+
   # --- 거절(REJECTED) (MON-STD-25) ---
   # 식은 RecoveryHold와 같고 지표만 recovery_rejected_total이다. 세 절을 하나씩 본다
   - name: 새 시계열의 첫 거절을 잡고 5분 뒤 꺼진다
