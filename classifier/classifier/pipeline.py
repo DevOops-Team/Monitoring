@@ -32,6 +32,9 @@ POD_EXIT_WAIT = timedelta(seconds=30)       # 임시값. E2E에서 job.fenced와
 NODE_WAIT = timedelta(seconds=120)
 MAX_PENDING = 1000                          # 기다리는 신호의 상한. 넘으면 기다리지 않고 hold로 낸다(메모리 보호)
 RETRY_AFTER = timedelta(seconds=5)          # 기다리던 신호의 발행이 실패했을 때 다시 해 볼 간격
+# 옮기라고 낸 스트래글러가 계속 느리면(복구가 HOLD로 끝남) 이 간격으로, 이 횟수까지 새 사건으로 다시 낸다 (GPU-296)
+STRAGGLER_AGAIN_AFTER = timedelta(minutes=10)
+STRAGGLER_AGAIN_MAX = 2
 NO_RECOVERY = ("hold", "none")              # 복구를 부르지 않는 action. 원인 사건으로 치지 않는다
 
 # 처리 결과. classifier_alerts_total의 outcome 라벨 값
@@ -81,8 +84,9 @@ class Pipeline:
         # (job_id, generation) → 그 세대에 이미 낸 종료 사건의 (처음 낸 신호 종류, 시각, 낸 action들).
         # 다른 종류의 종료 신호는 같은 일을 두 번 보는 것이고, 같은 종류라도 action이 같으면 다른 랭크가 같이 죽은 것이다
         self.exits: dict[tuple[str, int], tuple[str, datetime, set[str]]] = {}
-        # (job_id, generation, node) → 이미 낸 스트래글러 사건의 신호 시각. 느린 동안 알람이 1분마다 다시 온다
-        self.stragglers: dict[tuple[str, int, str], datetime] = {}
+        # (job_id, generation, node) → 이미 낸 스트래글러 사건의 (마지막으로 낸 시각, 다시 낸 횟수).
+        # 느린 동안 알람이 1분마다 다시 온다. hold로 낸 사건은 횟수를 상한으로 적어 다시 내지 않는다
+        self.stragglers: dict[tuple[str, int, str], tuple[datetime, int]] = {}
         self._lock = threading.Lock()       # 웹훅은 스레드 풀, 대기 처리는 타이머 스레드에서 돈다
 
         self.registry = CollectorRegistry()
@@ -126,7 +130,7 @@ class Pipeline:
                 del self.causes[key]
             for key in [k for k, (_, ts, _) in self.exits.items() if ts < now - timedelta(seconds=dedup.KEEP_SECONDS)]:
                 del self.exits[key]
-            for key in [k for k, ts in self.stragglers.items() if ts < now - intended.KEEP]:
+            for key in [k for k, (ts, _) in self.stragglers.items() if ts < now - intended.KEEP]:
                 del self.stragglers[key]
 
     def restore(self, envelope: dict[str, Any]) -> None:
@@ -142,7 +146,12 @@ class Pipeline:
                 # 이득을 계산해 낸 사건만 고정한다(_straggler). 계산 못 한 hold는 중복 제거 기억(위)으로 충분하다
                 if (e["source"] == "straggler" and e.get("straggler_evidence") and e["collector_healthy"]
                         and e["job_id"] and e["generation"] is not None and e["node"]):
-                    self.stragglers[(e["job_id"], e["generation"], e["node"])] = ts
+                    key = (e["job_id"], e["generation"], e["node"])
+                    at = datetime.fromisoformat(envelope["occurred_at"].replace("Z", "+00:00"))
+                    last = self.stragglers.get(key)
+                    self.stragglers[key] = (max(at, last[0]) if last else at,
+                                            STRAGGLER_AGAIN_MAX if e["suggested_action"] == "hold"
+                                            else last[1] + 1 if last else 0)
                 if e["source"] != "pod":
                     self._remember_cause(e["job_id"], e["generation"], e["suggested_action"], ts)
                 else:       # source=pod 가운데 대상이 「cluster/작업/g세대」인 것이 작업 실패 사건이다(Pod 이름에는 /가 없다)
@@ -226,6 +235,8 @@ class Pipeline:
     def _straggler(self, s: Signal, ctx: Context, now: datetime) -> str:
         """작업 · 세대 · 노드마다 1건. 이득을 계산해 낸 뒤에는 남은 스텝이 줄어 판정이 달라져도 다시 내지 않는다
         (옮기는 중에 hold로 뒤집히면 안 된다. 이득은 처음 판정할 때가 가장 크다).
+        예외: 옮기라고 낸 뒤 STRAGGLER_AGAIN_AFTER가 지나도 같은 세대가 느리고 여전히 옮길 만하면 새 사건으로 다시 낸다
+        (STRAGGLER_AGAIN_MAX번까지). 복구가 HOLD로 끝났는지는 모른다 — 시간만 본다.
         계산하지 못하고 낸 hold(진행률 · step 시간 · 수집 경로 · job.lifecycle을 모름)는 고정하지 않는다:
         다음 알람(1분 뒤)에 다시 계산해 판정이 달라지면 재분류로 나간다(같으면 중복 제거가 거른다)."""
         if self.lifecycle.intended(s.job_id, s.generation):
@@ -233,18 +244,28 @@ class Pipeline:
         if (self.lifecycle.latest(s.job_id) or 0) > s.generation:
             return STALE
         key = (s.job_id, s.generation, s.node)
-        if key in self.stragglers:
+        last = self.stragglers.get(key)
+        if last and (now - last[0] < STRAGGLER_AGAIN_AFTER or last[1] >= STRAGGLER_AGAIN_MAX):
             return DUPLICATE
         duration = max(0, int((now - s.ts).total_seconds()))
         remaining = self.lifecycle.remaining_steps(s.job_id, s.generation)
         evidence, worth = self.rules.straggler_evidence(s.node, duration, remaining, ctx.step_seconds)
+        if last:
+            if not (worth and ctx.collector_healthy and self.lifecycle.healthy):
+                return DUPLICATE
+            # ts를 지금으로 바꿔 낸다: dedup_key의 시각이 달라져 중복 제거에 안 걸리고 컨트롤러가 새 사건으로 본다
+            outcome = self._emit(replace(s, ts=now), replace(ctx, evidence=evidence), now)
+            if outcome == PUBLISHED:
+                self.stragglers[key] = (now, last[1] + 1)
+                log("straggler.again", job_id=s.job_id, generation=s.generation, node=s.node, again=last[1] + 1)
+            return outcome
         if evidence is None:
             log("straggler.gain_unknown", job_id=s.job_id, generation=s.generation, node=s.node,
                 remaining_steps=remaining, step_seconds=ctx.step_seconds)
         # job.lifecycle을 못 읽으면 위 거르기가 비어 있다 → 취소된 작업을 옮기지 않게 hold (Pod 종료와 같은 기준)
         outcome = self._emit(s, replace(ctx, evidence=evidence, worth=worth), now, hold=not self.lifecycle.healthy)
         if outcome in (PUBLISHED, DUPLICATE) and evidence and ctx.collector_healthy and self.lifecycle.healthy:
-            self.stragglers[key] = s.ts
+            self.stragglers[key] = (now, 0 if worth else STRAGGLER_AGAIN_MAX)
         return outcome
 
     def _pod_exit(self, s: Signal, ctx: Context, now: datetime, received: datetime | None = None) -> str:
