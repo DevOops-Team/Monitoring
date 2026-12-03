@@ -712,7 +712,7 @@ date '+%T'; kubectl -n monitoring exec gpu-clock -- nvidia-smi -lgc 300,300
 | 1 | 비율 | 「학습 작업」 대시보드 스트래글러 비율 그래프 | 그 랭크만 1.5 위로. 프로파일 주기만큼 늦게 오른다 |
 | 2 | step 시간 | 같은 대시보드 step 시간 | 작업 전체가 같이 느려진다(느린 값 · 직전 값을 적어 둔다) |
 | 3 | 원인 알람 | Alertmanager | 1.5를 넘은 지 3분 뒤 `FailoverStraggler`, `signal="straggler"` · `node` · `job_id` · `generation` · `rank`, annotation `event_ts`(느려진 시각) · `ratio`. 수신자 `classifier`. **느린 동안 계속 떠 있다** |
-| 4 | 발행 | Loki `event.published` | `category` `straggler` · `action` `hold`(또는 `evacuate_preemptive`) 1건. 1분마다 다시 오는 알람은 `classifier_alerts_total{outcome="duplicate"}`만 오른다 |
+| 4 | 발행 | Loki `event.published` | `category` `straggler` · `action` `hold`(또는 `evacuate_preemptive`) 1건. 1분마다 다시 오는 알람은 `classifier_alerts_total{outcome="duplicate"}`만 오른다. `evacuate_preemptive`를 낸 뒤에도 계속 느리면 10 · 20분 뒤 사건이 한 건씩 더 나간다(분류기 로그 `straggler.again`, 12/03 GPU-296) |
 | 5 | 증거 | `gpu.fault` 사건 | `straggler_evidence.duration_seconds` ≥ 180 · `cause_node` = `node` · `estimated_gain_seconds` = 남은 스텝 × (2번의 두 값 차이) − 300에 가까운가. 증거가 없으면 대장 Pod 로그의 `straggler.gain_unknown` |
 | 6 | 컨트롤러 | #alerts-gpu `RecoveryHold` · 새 세대 Pod | 2.19.0부터: `evacuate_preemptive`면 예비 노드로 이전(새 세대), 조건 미달 · 자리 없음 · `hold` 사건이면 HOLD 1건이고 학습은 그대로 돈다. 12/01 17:10 실제 이전 확인(발행 → 재개 약 1분 55초, 측정 노트 7절) |
 
