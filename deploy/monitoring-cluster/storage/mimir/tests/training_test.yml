@@ -96,3 +96,46 @@ tests:
             exp_annotations:
               summary: '학습이 안 나아간다: job job-a · 세대 2 (eks-a) — trainer는 떠 있는데 step이 10분째 그대로이거나 지표가 없다'
               standard: MON-STD-30
+
+  # 12/03 지연 주입과 같은 모양: 12분까지 정상(15초에 10 step)이다가 10분에 한 step → 느려진 뒤 약 11분 15초(10분 창 + 2분)에 울린다
+  - name: 진행 속도가 최고 속도의 1/10 아래로 떨어지면 울린다
+    interval: 15s
+    input_series:
+      - series: 'train_current_step{cluster="eks-a", job_id="job-a", generation="2", rank="0", pod="job-a-g0002-0"}'
+        values: '0+10x48 480x39 481x39'
+    alert_rule_test:
+      - eval_time: 22m30s
+        alertname: TrainingSlow
+        exp_alerts: []
+      - eval_time: 23m30s
+        alertname: TrainingSlow
+        exp_alerts:
+          - exp_labels: {severity: warning, cluster: eks-a, job_id: job-a, generation: "2"}
+            exp_annotations:
+              summary: '학습이 아주 느리다: job job-a · 세대 2 (eks-a) — 최근 10분 진행 속도가 이 작업 최고 속도의 1/10 미만이다'
+              standard: MON-STD-35
+
+  # 스트래글러 수준(1/4 속도)은 이 알람 몫이 아니다(FailoverStraggler → 분류기)
+  - name: 1/4 속도로 느려진 것은 울리지 않는다
+    interval: 15s
+    input_series:
+      - series: 'train_current_step{cluster="eks-a", job_id="job-a", generation="1", rank="0", pod="job-a-g0001-0"}'
+        values: '0+10x48 482.5+2.5x60'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: TrainingSlow
+        exp_alerts: []
+      - eval_time: 27m
+        alertname: TrainingSlow
+        exp_alerts: []
+
+  # 세대가 시작하고 첫 10분은 10분 전 값이 없어 판정하지 않는다
+  - name: 시작하고 첫 10분은 판정하지 않는다
+    interval: 15s
+    input_series:
+      - series: 'train_current_step{cluster="eks-a", job_id="job-a", generation="1", rank="0", pod="job-a-g0001-0"}'
+        values: '0+10x8 80x40'
+    alert_rule_test:
+      - eval_time: 9m45s
+        alertname: TrainingSlow
+        exp_alerts: []
