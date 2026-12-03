@@ -77,6 +77,7 @@ GPU 지표 이름은 **dcgm-exporter 4.8.4** 기준이다 (2026-11-16 결정: 4.
 |---|---|---|---|---|---|---|---|---|---|
 | MON-STD-10 | 수집 | Agent remote_write 큐 · 샘플 누락 `prometheus_remote_storage_*` · Loki ingestion 지연 | | | | 정상 0 누락 · 경고 큐 지연 30s · 위험 5분 | 실험 (VPN 단절) | VPN 점검 런북 · `collector_healthy=false` → `hold` | 가설 |
 | MON-STD-15 | 수집 (수집 자체가 죽은 경우) | Agent 지표의 부재 `absent_over_time(up{job="prometheus-agent", cluster="<c>"}[2m])` (모니터링 · 관리 클러스터. Agent ×2 중 하나가 죽으면 30초 안에 다른 쪽 것이 저장돼 2분 빈칸은 둘 다 죽었을 때만 생긴다. `absent()`는 Agent 사망 시 stale 마커가 없어 lookback 5분 뒤에야 참(A5 테스트 9m15s vs 6m15s) → 쓰지 않음. EKS는 `FailoverSiteDown`이 본다) · kube-state-metrics 생존 = Agent는 있는데 `up{job="kube-state-metrics"} == 1`이 없음 (모니터링 · 관리 · EKS, 펜싱된 EKS 제외). **왜**: 둘 중 하나가 죽으면 지표가 0이 아니라 사라져 Pod 수 · Pod 종료 · 노드 소실 · HOLD 알람이 같이 조용해진다 | Agent 지표 빈칸 0초 · KSM 빈칸 60초 미만 (2026-11-23 ~ 25, 3일) | | Agent 지표 없음 2분 (= 범위 2m, `for` 없음. 룰 `MonitoringAgentAbsent`) · KSM 없음 · 무응답 5분 (룰 `MonitoringKsmAbsent`) | | 운영 경험 + 기준선 1회 (3일 이력에 식을 돌려 오발화 0건. 교체 예정: 실험) | 모니터링 담당 호출 런북 `deploy/README.md` 「알람이 울리면」. 수집 중단 판정 → 해당 클러스터 `collector_healthy=false` | 가설 |
+| MON-STD-35 | 학습 Job (진행 속도) | 최근 10분 진행 속도 = (`train_current_step` − 10분 전 값) ÷ 600, 그 작업 · 세대가 지금까지 낸 최고 속도(2분 평균의 6시간 최고값)와 견준다. **왜 따로 보나**: 죽지도 멈추지도 않고 아주 느리게 도는 경우는 MON-STD-30(10분째 step 0)에도 스트래글러 판정(랭크 사이 비교, MON-STD-08)에도 안 걸린다. **한계**: 세대가 시작하고 첫 10분은 판정하지 않는다(10분 전 값이 없다) · 6시간 넘게 느리면 기준이 느린 값으로 내려간다 · **전제 = 같은 세대 안에서 step이 줄지 않는다**(재시작은 새 세대. 최근 10일 시계열 186개 중 줄어든 것 0개. 되감기가 생기면 기준이 부풀어 잘못 울린다) | 최고 속도의 0.93배 이상 (2026-12-03 정상 · CPU · 디스크 부하 구간). 스트래글러(GPU 클럭 300 MHz)는 최저 0.22배 | 최고 속도의 1/10 미만 2분 (룰 `TrainingSlow`. 느려진 뒤 약 12분에 운다) | | 1/10 · 2분은 가정이다. 느려지는 다른 원인(저장소 지연 등)을 주입해 본 뒤 다시 본다 | 주입 1회 (2026-12-03 통신 지연 100ms + 손실 10%: step 하나에 11분 · 알람 없음, `docs/measurements/2026-12-03-network-degrade-node-load.md`) + 기준선 1회 (2026-11-24 ~ 12-03 이력에 식을 돌리면 그 주입 1건만 걸림) | 사람 확인 (Slack). `gpu.fault`에는 연결하지 않는다. 볼 것은 `deploy/README.md` 「알람이 울리면」 | 가설 |
 | MON-STD-32 | 수집 (로그 경로: Fluent Bit → OTel 게이트웨이 → Loki) | Fluent Bit 출력 `fluentbit_output_proc_records_total`(보낸 줄) · `fluentbit_output_dropped_records_total` · `fluentbit_output_retries_failed_total`(버림 · 재시도 포기) · Loki 수신 `loki_distributor_lines_received_total`. 지표 경로와 따로라서 지표가 멀쩡해도 로그만 끊길 수 있다. Fluent Bit Pod가 전부 죽으면 지표 자체가 없다 → MON-STD-31 | 버림 · 재시도 포기 0 · 보낸 줄 관리 약 26줄/초 · 모니터링 약 6줄/초 (3일 최저 12 · 3줄/초) · Loki 수신 약 37줄/초 (3일 최저 1.8줄/초) (2026-11-23 ~ 25) | 버림 또는 재시도 포기 > 0 (10분 증가, 룰 `LogShippingDropping`) · 보낸 줄 10분 평균 0이 10분 (룰 `LogShippingStopped`. 펜싱된 EKS 제외. 끊긴 뒤 약 20분에 운다) | Loki 수신 10분 평균 0이 10분 (룰 `LokiIngestStopped`) | 20분 → 더 짧게: 로그가 드문 시간대(새벽 · EKS 유휴)의 최저 유입을 더 본 뒤 | 기준선 1회 (3일 이력에 식을 돌려 오발화 0건. 펜싱 제외가 없으면 EKS를 끌 때 7 ~ 8분 0이 된다) | 모니터링 담당 호출 런북 `deploy/README.md` 「알람이 울리면」. `gpu.fault`에는 연결하지 않는다 | 가설 |
 
 ### 4.5 알람 · 분류
@@ -149,6 +150,7 @@ GPU 지표 이름은 **dcgm-exporter 4.8.4** 기준이다 (2026-11-16 결정: 4.
 | MON-STD-32 | `LogShippingDropping` · `LogShippingStopped` · `LokiIngestStopped` (`deploy/monitoring-cluster/storage/mimir/rules/self.yml`, 테스트 `tests/self_test.yml`) | `deploy/README.md` 「알람이 울리면」 | 「수집 파이프라인」 타일 버린 로그, 그래프 출력 오류 · 버림 · 처리한 로그 · Loki로 보낸 로그 | 2026-11-25 |
 | MON-STD-33 | `EksGpuNodesShort` (`deploy/monitoring-cluster/storage/mimir/rules/workloads.yml`, 테스트 `tests/workloads_test.yml`) | `deploy/README.md` 「알람이 울리면」 | 「Kubernetes 노드」 그 EKS의 노드 목록 | 2026-12-01 |
 | MON-STD-34 | `EksGpuNodeQuarantinedLong` (`deploy/monitoring-cluster/storage/mimir/rules/workloads.yml`, 테스트 `tests/workloads_test.yml`) | `deploy/README.md` 「알람이 울리면」 | 「Kubernetes 노드」 그 EKS의 노드 목록 | 2026-12-02 |
+| MON-STD-35 | `TrainingSlow` (`deploy/monitoring-cluster/storage/mimir/rules/training.yml`, 테스트 `tests/training_test.yml`) | `deploy/README.md` 「알람이 울리면」 | 「학습 작업」 그래프 현재 step · 진행 속도 | 2026-12-03 |
 | MON-STD-01 | | | 「GPU」 타일 온도 여유, 그래프 GPU 온도(한계 3단 점선) | 2026-11-20 |
 | MON-STD-02 | | | 「GPU」 타일 감속 GPU, 그래프 감속 사유 · 감속 시간 비율 · SM 클럭 | 2026-11-20 |
 | MON-STD-03 | | | 「GPU」 타일 ECC DBE · 폐기 대기, 그래프 ECC SBE 증가 · 페이지 폐기 | 2026-11-20 |
@@ -168,6 +170,6 @@ GPU 지표 이름은 **dcgm-exporter 4.8.4** 기준이다 (2026-11-16 결정: 4.
 | 5 SLO (5~6주) | SLO 행 목표 |
 | 6 검증 (6주) | 추적표 전 행, 상태 `측정 못 함` 정리 |
 
-- 번호는 재사용 · 재배열하지 않는다. 행 추가는 다음 번호(현재 35).
+- 번호는 재사용 · 재배열하지 않는다. 행 추가는 다음 번호(현재 36).
 - 값을 바꾸면 근거 링크를 같이 바꾼다. 근거 없는 변경은 가설 열로만.
 - 룰 annotation `standard` 값이 이 표에 없으면 CI에서 실패시킨다 (2단계에서 promtool 테스트에 추가).
