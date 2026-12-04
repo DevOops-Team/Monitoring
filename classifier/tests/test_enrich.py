@@ -189,14 +189,15 @@ OOM_LINE = "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 G
 
 
 class FakeLogs:
-    """answer = 실패 줄 조회의 답, oom = 메모리 부족 줄 조회의 답, kernel = 커널 로그 조회의 답."""
-    def __init__(self, answer, oom=None, kernel=None):
-        self.answer, self.oom, self.kernel, self.calls = answer, oom, kernel, []
+    """answer = 실패 줄 조회의 답, oom = 메모리 부족 줄 조회의 답, kernel = 커널 로그 조회의 답, exc = 예외 줄 조회의 답."""
+    def __init__(self, answer, oom=None, kernel=None, exc=None):
+        self.answer, self.oom, self.kernel, self.exc, self.calls = answer, oom, kernel, exc, []
 
     def __call__(self, query, start, end):
         self.calls.append((query, start, end))
         answer = (self.oom if "CUDA out of memory" in query else
-                  self.kernel if 'service_name="kernel"' in query else self.answer)
+                  self.kernel if 'service_name="kernel"' in query else
+                  self.exc if "|~ `" in query else self.answer)
         if isinstance(answer, Exception):
             raise answer
         return answer
@@ -491,3 +492,92 @@ def test_oom_wins_over_evicted_and_skips_the_lookup():
     ctx = Enricher(mimir, FakeLogs(None, oom=({"k8s_node_name": "n3"}, OOM_LINE)))(signal(**JOB_FAILED))
     assert (ctx.oom, ctx.evicted, ctx.node) == (True, None, "n3")
     assert all("kube_pod_status_reason" not in e for e, _ in mimir.calls)
+
+
+# ---------- 학습 코드 오류: trainer 로그의 예외 줄로 가른다 (GPU-356) ----------
+# 12/04 작업 09c20382가 step 0에서 죽을 때 남긴 줄(원문)
+COMPILER_LINE = "[rank0]: RuntimeError: Failed to find C compiler. Please specify via CC environment variable."
+FIRST_RUN = {**JOB_FAILED, "generation": 1}
+STEPS = "train_current_step"
+
+
+def exc(line, node="n7"):
+    return FakeLogs(({"k8s_node_name": "n3"}, FAILED_LINE), exc=({"k8s_node_name": node}, line))
+
+
+@pytest.mark.parametrize("line", [
+    "ModuleNotFoundError: No module named 'my_utils'",
+    "[rank1]: TypeError: forward() got an unexpected keyword argument 'labels'",
+    'SyntaxError: invalid syntax',
+    "[rank0]: transformers.utils.MyKeyError: 'text'",      # 모듈 경로가 붙어도 마지막 이름으로 본다
+])
+def test_an_exception_that_is_always_a_code_error_is_one_whatever_the_progress(line):
+    """예외 종류만으로 코드 문제다. 세대 3 · 학습 도중이어도, 진행을 묻지 않고 refuse."""
+    line = line.replace("MyKeyError", "KeyError")
+    mimir, logs = FakeMimir(up=UP[:2], **{STEPS: [{"__value__": 5000.0}]}), exc(line)
+    ctx = Enricher(mimir, logs)(signal(**JOB_FAILED))
+    assert (ctx.code_error, ctx.node, ctx.log_line, ctx.oom) == (True, "n7", line, False)
+    assert all(STEPS not in e for e, _ in mimir.calls)
+    query, start, end = logs.calls[-1]      # 메모리 부족 줄 → 예외 줄. 찾았으면 실패 줄은 안 본다
+    assert r'k8s_pod_name=~"job\\-3f9a1c2e\\-g0003\\-.+"' in query and "|~ `^(" in query and start < TS < end
+
+
+def test_first_run_that_never_made_a_step_and_died_of_any_exception_is_a_code_error():
+    mimir = FakeMimir(up=UP[:2])        # 진행 지표가 없다 = 한 step도 못 갔다
+    ctx = Enricher(mimir, exc(COMPILER_LINE))(signal(**FIRST_RUN))
+    assert (ctx.code_error, ctx.node, ctx.log_line) == (True, "n7", COMPILER_LINE)
+    expr, at = next((e, at) for e, at in mimir.calls if STEPS in e)
+    assert at is None and 'job_id="3f9a1c2e"' in expr and 'generation="1"' in expr and 'cluster="eks-a"' in expr
+
+
+@pytest.mark.parametrize("generation, steps", [
+    (1, [{"__value__": 367.0}]),            # 첫 세대지만 학습 도중이다
+    (1, TimeoutError("timed out")),         # 진행을 못 물어봤다
+    (3, []),                                # 다시 띄운 세대다
+])
+def test_other_exceptions_are_not_code_errors_unless_the_first_run_made_no_step(generation, steps):
+    """RuntimeError는 같은 이름으로 통신 · 저장소 · GPU 오류도 나온다 → 지금처럼(실패 줄의 노드, 재시작)."""
+    ctx = Enricher(FakeMimir(up=UP[:2], **{STEPS: steps}), exc(COMPILER_LINE))(signal(**{**JOB_FAILED, "generation": generation}))
+    assert (ctx.code_error, ctx.node, ctx.log_line) == (False, "n3", FAILED_LINE)
+
+
+@pytest.mark.parametrize("line", [
+    "torch.distributed.elastic.multiprocessing.errors.ChildFailedError:",          # 다른 랭크가 죽은 결과
+    "[rank0]: torch.distributed.DistBackendError: NCCL error in: ../torch/csrc/distributed/c10d/NCCLUtils.hpp:317",
+    "[rank1]: RuntimeError: NCCL communicator was aborted on rank 1.",
+    "RuntimeError: CUDA error: unspecified launch failure",
+    "TimeoutError: The client socket has timed out after 900000ms while trying to connect to (10.0.0.1, 29500).",
+    "ConnectionResetError: [Errno 104] Connection reset by peer",
+    "    raise RuntimeError('boom')",       # 트레이스백 안의 raise 줄은 예외 줄이 아니다(Loki가 잘못 줘도 안 쓴다)
+])
+def test_communication_and_gpu_side_exceptions_are_never_code_errors(line):
+    """첫 세대가 한 step도 못 갔어도, 다시 띄우면 풀릴 수 있는 것은 재시작한다."""
+    ctx = Enricher(FakeMimir(up=UP[:2]), exc(line))(signal(**FIRST_RUN))
+    assert (ctx.code_error, ctx.log_line) == (False, FAILED_LINE)
+
+
+@pytest.mark.parametrize("answer", [None, TimeoutError("timed out")])
+def test_no_exception_line_or_failed_lookup_changes_nothing(answer):
+    logs = FakeLogs(({"k8s_node_name": "n3"}, FAILED_LINE), exc=answer)
+    ctx = Enricher(FakeMimir(up=UP[:2]), logs)(signal(**FIRST_RUN))
+    assert (ctx.code_error, ctx.node, ctx.log_line) == (False, "n3", FAILED_LINE)
+
+
+def test_pod_exit_with_an_exception_line_in_any_pod_of_the_job():
+    """랭크마다 Pod 종료 사건이 온다. 판정이 랭크마다 갈리지 않게 작업 전체 로그를 본다."""
+    line = "[rank1]: AttributeError: 'NoneType' object has no attribute 'shape'"
+    logs = FakeLogs(None, exc=({"k8s_node_name": "n7"}, line))
+    ctx = Enricher(FakeMimir(kube_pod_labels=[POD], up=UP), logs)(signal(**POD_EXIT))
+    assert (ctx.code_error, ctx.oom, ctx.log_line, ctx.job_id, ctx.generation) == (True, False, line, "3f9a1c2e", 3)
+    assert len(logs.calls) == 2         # 메모리 부족 줄 → 예외 줄
+
+
+def test_oom_wins_over_code_error_and_code_error_over_evicted():
+    """메모리 부족도 예외 줄(torch.OutOfMemoryError)을 남긴다. 먼저 찾은 것이 판정이고 뒤의 것은 묻지 않는다."""
+    logs = FakeLogs(None, oom=({"k8s_node_name": "n3"}, OOM_LINE), exc=({"k8s_node_name": "n7"}, "TypeError: x"))
+    ctx = Enricher(FakeMimir(up=UP[:2]), logs)(signal(**JOB_FAILED))
+    assert (ctx.oom, ctx.code_error, ctx.log_line, len(logs.calls)) == (True, False, OOM_LINE, 1)
+    mimir = FakeMimir(kube_pod_status_reason=EVICTED, spot_rebalance_recommendation=REBALANCED, up=UP[:2])
+    ctx = Enricher(mimir, exc("TypeError: x"))(signal(**JOB_FAILED))
+    assert (ctx.code_error, ctx.evicted, ctx.rebalanced, ctx.node) == (True, None, False, "n7")
+    assert all("kube_pod_status_reason" not in e and "spot_rebalance" not in e for e, _ in mimir.calls)
