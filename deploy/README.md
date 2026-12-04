@@ -643,7 +643,7 @@ date '+%T'; aws ec2 terminate-instances --instance-ids $ID --profile devoops --r
 
 **11/30 결과**(eks-b, 2랭크 작업의 랭크 1 노드): 종료 61초 뒤 `gpu.fault` 1건(`infra` · `isolate_migrate` · `correlated` 1), 분류기 로그에 `exit.waiting_node_lost`가 찍혔고 `enrich.failed`는 없었다. 죽은 랭크만 예비 노드로 가고 살아 있던 랭크는 옛 노드에 남았으며, 마지막 승인 step부터 이어 갔다(발행 → step 진행 약 5분). 노드가 `Unknown`으로 남은 약 7분 동안 `FailoverGpuNodeLost`가 계속 울렸지만 사건은 다시 나가지 않았다. 재배치 요청의 `spec.nodes`는 보지 못했다(다음에 확인). 값과 타임라인은 `docs/measurements/2026-11-30-fault-injection.md` 2절.
 
-### ⑤ 클러스터 전체 (아직 실행 전 — 절차 초안, 11/25. 김성모 R6와 같이)
+### ⑤ 클러스터 전체 (아직 실행 전 — 절차 초안, 11/25. 김성모 R5와 같이, 12/08 예정)
 
 `FailoverSiteDown`(사이트) 첫 실전 검증이다. 노드그룹이 새로 띄우지 못하게 막고 그 클러스터 인스턴스를 한 번에 종료한다(크기를 0으로 줄이면 노드를 차례로 비워서 갑작스러운 장애가 아니다).
 **펜싱하지 않은 채로** 해야 알람이 울린다. 주입 방식은 김성모와 먼저 맞춘다.
