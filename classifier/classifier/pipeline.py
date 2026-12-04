@@ -295,7 +295,7 @@ class Pipeline:
     def _emit(self, s: Signal, ctx: Context, now: datetime, hold: bool = False,
               received: datetime | None = None) -> str:
         v = self.rules.judge(s, ctx.collector_healthy, oom=ctx.oom, worth=ctx.worth, evicted=ctx.evicted,
-                             rebalanced=ctx.rebalanced)
+                             rebalanced=ctx.rebalanced, code_error=ctx.code_error)
         if hold:
             v = self.rules.hold(v)
         if not v.matched:

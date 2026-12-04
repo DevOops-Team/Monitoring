@@ -548,6 +548,19 @@ def test_cuda_oom_from_the_log_is_published_as_refuse_with_the_line(env):
     assert (payload["suggested_action"], payload["raw"]["log_line"]) == ("refuse", OOM_LINE)
 
 
+def test_code_error_is_published_once_as_refuse_with_the_exception_line(env):
+    """두 랭크가 같이 죽어 Pod마다 신호가 와도 사건은 1건이고, 뒤따른 작업 실패 신호도 따로 나가지 않는다 (GPU-356)."""
+    pipe, fake, _ = env
+    line = "[rank0]: RuntimeError: Failed to find C compiler. Please specify via CC environment variable."
+    found = pipe.enrich
+    pipe.enrich = lambda s: replace(found(s), code_error=True, log_line=line)
+    assert pipe.handle(pod_exit(rank=0), at(45)) == p.PUBLISHED
+    assert pipe.handle(pod_exit(rank=1), at(46)) == p.ABSORBED
+    assert pipe.handle(job_failed(), at(50)) == p.ABSORBED
+    payload, = (m["payload"] for m in fake.sent)
+    assert (payload["category"], payload["suggested_action"], payload["raw"]["log_line"]) == ("app", "refuse", line)
+
+
 def test_job_failed_after_a_refused_pod_exit_is_absorbed(env):
     """refuse도 그 작업 · 세대의 사건이다. 뒤에 온 작업 실패 신호가 restart_in_place로 따로 나가면 안 된다."""
     pipe, fake, _ = env

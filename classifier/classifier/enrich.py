@@ -39,6 +39,17 @@ OOM_LINE = "CUDA out of memory"
 #   oom-kill:constraint=CONSTRAINT_MEMCG,…,oom_memcg=/kubepods.slice/…/kubepods-burstable-pod6dfe8f6f_e560_….slice/cri-containerd-….scope,…
 # 바로 뒤에 찍히는 「Memory cgroup out of memory: Killed process …」 줄에는 Pod를 가리키는 값이 없어 쓰지 않는다
 KERNEL_OOM_LINE = "oom-kill:constraint=CONSTRAINT_MEMCG"
+# 파이썬 트레이스백의 마지막 줄(예외 종류: 문구). torchrun이 붙이는 「[rank0]: 」 머리말을 허용한다. 「raise …」 줄은 들여쓰기 때문에 안 걸린다.
+# Loki(RE2)와 파이썬이 같은 식을 쓴다. 12/04 실제 줄: 「[rank0]: RuntimeError: Failed to find C compiler. …」 (GPU-356)
+EXCEPTION_LINE = r"^(\[rank[0-9]+\]: )?([A-Za-z_][A-Za-z0-9_.]*(Error|Exception))(:|$)"
+# 이 예외는 종류만으로 학습 코드 · 환경 문제다. 다시 띄워도 같은 줄에서 죽는다 → 진행 여부와 상관없이 refuse
+CODE_ERRORS = frozenset({"SyntaxError", "IndentationError", "ImportError", "ModuleNotFoundError", "NameError",
+                         "UnboundLocalError", "TypeError", "AttributeError", "KeyError", "IndexError"})
+# 첫 세대가 한 step도 못 갔어도 코드 오류로 보지 않는 것: 다시 띄우면 풀릴 수 있는 통신 · 연결 쪽과, 다른 랭크가 죽은 결과로 찍히는 줄
+NOT_CODE_ERRORS = frozenset({"ChildFailedError", "DistBackendError", "DistNetworkError", "TimeoutError",
+                             "ConnectionError", "ConnectionResetError", "ConnectionRefusedError",
+                             "ConnectionAbortedError", "BrokenPipeError"})
+NOT_CODE_WORDS = ("NCCL", "CUDA")       # 줄에 이 말이 있으면 통신 · GPU 쪽이다(Xid · 메모리 부족 · 기존 Pod 종료 경로가 맡는다)
 POD_UID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 # 로그 줄은 작업 실패(신호 시각)보다 앞선다(11/25 실측 8 ~ 45초). 뒤쪽 여유는 노드 시계 차이
 LOG_BEFORE, LOG_AFTER = timedelta(minutes=10), timedelta(minutes=1)
@@ -118,35 +129,39 @@ class Enricher:
                            jobs=self._cluster_jobs(s, node=s.node))
         if s.signal == "job_failed":    # 작업 · 세대는 알람에 있다. 노드는 로그에서 찾고, 수집 경로는 클러스터 것만 본다
             oom = self._trainer_line(s, s.job_id, s.generation, OOM_LINE) or self._kernel_oom(s)
-            node, line = oom or self._trainer_line(s, s.job_id, s.generation, FAILED_LINE) or (None, None)
-            if node is None and oom is None:    # 실패 줄은 노드를 찾으려고 보는 것이라 노드 라벨이 없으면 쓰지 않는다
+            code = None if oom else self._code_error(s, s.job_id, s.generation)    # 메모리 부족이 먼저다(rules.py)
+            # 원인 줄(메모리 부족 · 예외)을 찾았으면 그 줄과 그 Pod의 노드를 싣고, 실패 줄(결과)은 안 본다
+            node, line = oom or code or self._trainer_line(s, s.job_id, s.generation, FAILED_LINE) or (None, None)
+            if node is None and oom is None and code is None:   # 실패 줄은 노드를 찾으려고 보는 것이라 노드 라벨이 없으면 쓰지 않는다
                 line = None
-            evicted = None if oom else self._evicted(s)     # 메모리 부족이 먼저다(rules.py). 그때는 묻지 않는다
+            evicted = None if oom or code else self._evicted(s)     # 앞의 것을 찾았으면 묻지 않는다
             if evicted:     # 원인은 쫓겨난 Pod다. 다른 랭크의 실패 줄(결과)이 아니라 그 Pod의 노드를 싣는다
                 (node, kind), line = evicted, None
-            rebalanced = None if oom or evicted else self._rebalanced(s)
+            rebalanced = None if oom or code or evicted else self._rebalanced(s)
             if rebalanced:  # 원인은 노드그룹이 비운 노드다. 쫓겨난 Pod와 같은 이유로 그 노드를 싣고 실패 줄은 뺀다
                 node, line = (rebalanced[0] if len(rebalanced) == 1 else None), None
             return Context(az=self._az(s, at=s.ts, node=node) if node else UNKNOWN_AZ,
                            collector_healthy=self._collector_healthy(s, node_path=False),
                            job_id=s.job_id, generation=s.generation, node=node, log_line=line, oom=oom is not None,
-                           evicted=kind if evicted else None, rebalanced=bool(rebalanced))
+                           code_error=code is not None, evicted=kind if evicted else None, rebalanced=bool(rebalanced))
         if s.signal == "straggler":     # 작업 · 세대 · 노드는 알람에 있다(trainer 지표 라벨)
             return Context(az=self._az(s), collector_healthy=self._collector_healthy(s), job_id=s.job_id,
                            generation=s.generation, gpu_uuid=self._gpu_uuid(s), step_seconds=self._step_seconds(s))
         job_id, generation = self._job(s)
-        oom = None
+        oom = code = None
         # 종료 사유가 OOMKilled면 이미 메모리 부족이다(rules.py). 그 밖의 Pod 종료만 로그를 본다
         if s.signal == "pod_exit" and s.reason != "OOMKilled" and job_id is not None and generation is not None:
             oom = self._trainer_line(s, job_id, generation, OOM_LINE)
+            code = None if oom else self._code_error(s, job_id, generation)
         return Context(
             az=self._az(s),
             collector_healthy=self._collector_healthy(s),
             job_id=job_id,
             generation=generation,
             gpu_uuid=self._gpu_uuid(s),
-            log_line=oom[1] if oom else None,
+            log_line=(oom or code or (None, None))[1],
             oom=oom is not None,
+            code_error=code is not None,
         )
 
     def nodes_not_ready(self, cluster: str, job_id: str, generation: int) -> tuple[str, ...] | None:
@@ -236,14 +251,37 @@ class Enricher:
             log("enrich.failed", what=what, reason=str(e), cluster=s.cluster, node=s.node)
             return None
 
-    def _trainer_line(self, s: Signal, job_id: str, generation: int, needle: str) -> tuple[str | None, str] | None:
-        """그 작업 · 세대의 모든 trainer Pod 로그에서 needle이 든, 가장 먼저 찍힌 줄의 (노드, 줄). 못 찾으면 None.
+    def _code_error(self, s: Signal, job_id: str, generation: int) -> tuple[str | None, str] | None:
+        """그 작업 · 세대가 학습 코드 문제로 죽었으면 (그 노드, 예외 줄). 아니거나 확인하지 못하면 None (GPU-356).
+        가장 먼저 찍힌 예외 줄 하나로 본다. 종류가 CODE_ERRORS면 그것만으로 코드 문제다.
+        그 밖의 예외는 「첫 세대가 한 step도 못 갔을 때」만 코드 문제로 본다: 한 번도 진행한 적 없는 작업은 다시 띄워도 진행하지 못한다.
+        학습 도중의 RuntimeError · ValueError는 같은 이름으로 통신 · 저장소 · GPU 오류도 나와서 가르지 않는다(지금처럼 재시작)."""
+        found = self._trainer_line(s, job_id, generation, EXCEPTION_LINE, regex=True)
+        if found is None:
+            return None
+        m = re.match(EXCEPTION_LINE, found[1])
+        if m is None:
+            return None
+        kind = m.group(2).rsplit(".", 1)[-1]
+        if kind in CODE_ERRORS:
+            return found
+        if generation != 1 or kind in NOT_CODE_ERRORS or any(w in found[1] for w in NOT_CODE_WORDS):
+            return None
+        sel = f'{{cluster="{_q(s.cluster)}", job_id="{_q(job_id)}", generation="{generation}"}}'
+        rows = self._try("progress", s, f"max(max_over_time(train_current_step{sel}[15m]))", None)
+        if rows is None or any(r["__value__"] >= 1 for r in rows):     # 조회 실패는 확인하지 못한 것이다
+            return None
+        return found
+
+    def _trainer_line(self, s: Signal, job_id: str, generation: int, needle: str,
+                      regex: bool = False) -> tuple[str | None, str] | None:
+        """그 작업 · 세대의 모든 trainer Pod 로그에서 needle이 든(regex면 needle 식에 맞는), 가장 먼저 찍힌 줄의 (노드, 줄). 못 찾으면 None.
         Pod 하나가 아니라 작업 전체를 본다: Pod 종료 사건은 랭크마다 나가는데 판정이 랭크마다 갈리면 안 된다."""
         if self.logs is None:
             return None
         pods = _q(re.escape(f"job-{job_id}-g{generation:04d}-")) + ".+"
         query = (f'{{k8s_cluster_name="{_q(s.cluster)}", k8s_namespace_name="training", k8s_container_name="trainer",'
-                 f' k8s_pod_name=~"{pods}"}} |= "{needle}"')
+                 f' k8s_pod_name=~"{pods}"}} ' + (f"|~ `{needle}`" if regex else f'|= "{needle}"'))
         try:
             found = self.logs(query, s.ts - LOG_BEFORE, s.ts + LOG_AFTER)
         except Exception as e:
