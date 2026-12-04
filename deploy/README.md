@@ -870,7 +870,7 @@ kubectl -n monitoring delete pod net-block
 
 **12/03 결과(EKS, 각 1회, `docs/measurements/2026-12-03-network-degrade-node-load.md`)**: 두 명령 모두 EKS GPU 노드에서 그대로 걸린다(장치 이름은 `eni…`).
 (가) 손실 30% = step이 바로 멈추고 10분 뒤 ⑩ 버리기와 **같은 줄**(`Watchdog caught collective operation timeout` → `exitcode: -6`), 주입 10분 39초 뒤 `gpu.fault`(`app` · `restart_in_place`).
-(나) 지연 100ms + 손실 10% = 안 죽는다. **한 step에 11분**, 오류 줄 0줄, 12/03에는 울리는 알람이 없었다(`TrainingStalled`는 10분 직전에 step이 하나 올라가 꺼진다. 그 뒤 추가한 `TrainingSlow`가 주입 약 12분 뒤에 운다 — 실제 주입으로는 아직 확인 전) → 걸어 둔 채로 두지 말고 10분쯤 보고 푼다.
+(나) 지연 100ms + 손실 10% = 안 죽는다. **한 step에 11분**, 오류 줄 0줄, 12/03에는 울리는 알람이 없었다(`TrainingStalled`는 10분 직전에 step이 하나 올라가 꺼진다. 그 뒤 추가한 `TrainingSlow`가 주입 약 12분 뒤에 운다 — 12/04 같은 주입에서 T0 + 약 11분 24초에 울리는 것을 확인, `docs/measurements/2026-12-04-straggler-again-trainingslow-cpu-node.md` 2절) → 걸어 둔 채로 두지 말고 10분쯤 보고 푼다.
 새 줄은 얻지 못했다. 손실률을 낮춘 변형은 안 해 봤다.
 
 ⑩은 통신을 전부 막는다. 여기는 **일부만 버리거나 늦춘다** — 죽지는 않고 느려지거나, 한참 뒤 다른 오류 줄로 죽는지를 본다. 목적은 ⑩과 **다른 줄**이 남는지다(ADR-45: 같은 주입을 되풀이하지 않고 방식을 바꾼다. 여기서 나온 줄은 학습에 넣지 않고 평가에만 쓴다).
