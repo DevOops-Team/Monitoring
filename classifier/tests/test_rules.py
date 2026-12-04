@@ -85,6 +85,20 @@ def test_oom_does_not_touch_other_signals():
     assert rules.judge(signal(xid=79), True, oom=True).action == "isolate_migrate"
 
 
+@pytest.mark.parametrize("kw", [dict(signal="pod_exit", pod="p", reason="Error"),
+                                dict(signal="job_failed", node=None, job_id="3f9a1c2e", generation=1)])
+def test_code_error_is_refused(kw):
+    """다시 띄워도 같은 줄에서 죽는다 → 재시도 없이 실패 (GPU-356)."""
+    v = rules.judge(signal(source="pod", **kw), True, code_error=True)
+    assert (v.category, v.action, v.confidence) == ("app", "refuse", 0.8)
+
+
+def test_code_error_does_not_touch_other_signals_and_is_hold_when_the_collector_is_down():
+    assert rules.judge(signal(xid=79), True, code_error=True).action == "isolate_migrate"
+    v = rules.judge(signal(signal="pod_exit", source="pod", pod="p", reason="Error"), False, code_error=True)
+    assert (v.category, v.action) == ("app", "hold")
+
+
 def test_oom_with_collector_down_is_hold():
     v = rules.judge(signal(signal="pod_exit", source="pod", pod="p", reason="OOMKilled"), False)
     assert (v.category, v.action) == ("app", "hold")

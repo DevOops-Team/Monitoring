@@ -48,6 +48,11 @@ straggler: {min_duration_seconds: 180, migration_cost_seconds: 300, safety_facto
 # 다시 띄워도 같은 자리에서 죽으므로 재시도 없이 실패로 확정한다(GPU-222, 한송이 합의 11/26)
 oom: {category: app, action: refuse, confidence: 0.9}
 
+# 학습 코드 문제로 끝남(trainer 로그의 파이썬 예외 줄, enrich.py _code_error): 예외 종류가 코드 문제뿐인 것(ImportError · TypeError 등)이거나,
+# 첫 세대가 한 step도 못 가고 예외로 죽은 것. 다시 띄워도 같은 줄에서 죽으므로 재시도 없이 실패로 확정한다.
+# 12/04 실제 사례: 작업 09c20382가 step 0에서 RuntimeError로 죽었는데 restart_in_place로 나가 헛재시작 1회 + 35분 뒤 HOLD (GPU-356)
+code_error: {category: app, action: refuse, confidence: 0.8}
+
 # 학습 Pod가 쫓겨남(Evicted). 로그에 원인 줄이 없어 Pod 상태로 가른다(11/30 주입 ⑫, GPU-191).
 # evicted = 그 Pod의 한도 초과(체크포인트 볼륨 등): 다시 띄우면 볼륨이 비워진다 → 그 자리에서 재시작
 # evicted_node = 그 노드가 디스크 · 메모리 압박(또는 확인 못 함): 같은 노드에 다시 띄우면 또 쫓겨나는데
