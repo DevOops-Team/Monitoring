@@ -1,0 +1,111 @@
+import copy
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from classifier import recheck
+from classifier.intended import Lifecycle
+
+NOW = datetime(2026, 12, 7, 6, 30, 0, tzinfo=timezone.utc)
+
+# Backend #59가 실제로 만드는 봉투 (한송이 2026-12-07)
+ENVELOPE = {
+    "event_id": "hold-recheck-fault-example-01-0132e2d2-bb81-4222-8f8a-9a4060904c5d",
+    "schema_version": 1,
+    "type": "recovery.evidence_recheck_requested",
+    "occurred_at": "2026-12-07T06:30:00.000Z",
+    "source": "backend",
+    "cluster": "eks-a",
+    "job_id": "abc12345",
+    "generation": 2,
+    "payload": {
+        "request_id": "0132e2d2-bb81-4222-8f8a-9a4060904c5d",
+        "action": "recheck_fault",
+        "source_event_id": "fault-example-01",
+        "recovery_id": "fault-example-01",
+        "hold_recorded_at": 1796624970,
+        "reason_code": "old_placement_mismatch",
+        "expires_at": int((NOW + timedelta(minutes=15)).timestamp()),
+        "node": "node-a",
+    },
+}
+
+
+def envelope(**payload):
+    e = copy.deepcopy(ENVELOPE)
+    top = {k: payload.pop(k) for k in ("type", "cluster", "job_id", "generation") if k in payload}
+    e.update(top)
+    e["payload"].update(payload)
+    return e
+
+
+def inbox(*events):
+    life = Lifecycle()
+    for type_, generation in events:
+        life.apply({"type": type_, "job_id": "abc12345", "generation": generation}, NOW)
+    return recheck.Inbox(life)
+
+
+def test_accepts_backend_example():
+    outcome, r = inbox(("job.submitted", 2)).accept(ENVELOPE, NOW)
+    assert outcome == recheck.ACCEPTED
+    assert (r.cluster, r.job_id, r.generation, r.node) == ("eks-a", "abc12345", 2, "node-a")
+    assert (r.request_id, r.source_event_id) == ("0132e2d2-bb81-4222-8f8a-9a4060904c5d", "fault-example-01")
+    assert r.reason_code == "old_placement_mismatch"
+
+
+def test_node_is_optional():
+    e = envelope()
+    del e["payload"]["node"]
+    outcome, r = inbox().accept(e, NOW)
+    assert outcome == recheck.ACCEPTED and r.node is None
+
+
+@pytest.mark.parametrize("change", [{"action": "recheck_placement"}, {"action": "recheck_init"},
+                                    {"type": "recovery.held"}])
+def test_other_services_requests_are_not_ours(change):
+    assert inbox().accept(envelope(**change), NOW) == (recheck.NOT_OURS, None)
+
+
+def test_expired():
+    outcome, _ = inbox().accept(ENVELOPE, NOW + timedelta(minutes=15))
+    assert outcome == recheck.EXPIRED
+
+
+def test_same_request_only_once():
+    box = inbox()
+    assert box.accept(ENVELOPE, NOW)[0] == recheck.ACCEPTED
+    assert box.accept(ENVELOPE, NOW + timedelta(seconds=5))[0] == recheck.DUPLICATE
+    # 운영자가 다시 누르면 request_id가 새로 나온다 → 다른 요청
+    assert box.accept(envelope(request_id="11111111-2222-3333-4444-555555555555"), NOW)[0] == recheck.ACCEPTED
+
+
+def test_seen_requests_are_forgotten_after_expiry():
+    box = inbox()
+    box.accept(ENVELOPE, NOW)
+    box.accept(envelope(request_id="later", expires_at=int((NOW + timedelta(hours=1)).timestamp())),
+               NOW + timedelta(minutes=16))
+    assert list(box._seen) == [("fault-example-01", "later")]
+
+
+@pytest.mark.parametrize("events", [
+    [("job.submitted", 2), ("job.submitted", 3)],       # 세대가 올랐다
+    [("job.submitted", 2), ("job.cancelled", 2)],       # 사용자 중단
+    [("job.submitted", 2), ("job.fenced", 2)],          # 펜싱
+])
+def test_finished_execution_is_inactive(events):
+    outcome, r = inbox(*events).accept(ENVELOPE, NOW)
+    assert outcome == recheck.INACTIVE and r.generation == 2
+
+
+def test_failed_generation_is_still_active():
+    # job.failed는 의도된 종료가 아니다. unclassified_job_failure 요청이 바로 이 경우다
+    assert inbox(("job.submitted", 2), ("job.failed", 2)).accept(ENVELOPE, NOW)[0] == recheck.ACCEPTED
+
+
+@pytest.mark.parametrize("change", [
+    {"generation": "2"}, {"generation": True}, {"expires_at": "1796625900"}, {"request_id": ""},
+    {"source_event_id": None}, {"cluster": 'eks-a"} or {x="'}, {"job_id": "abc|123"}, {"node": "node a"},
+])
+def test_malformed_request_is_invalid(change):
+    assert inbox().accept(envelope(**change), NOW) == (recheck.INVALID, None)
