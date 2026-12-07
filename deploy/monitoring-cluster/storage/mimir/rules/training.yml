@@ -45,3 +45,36 @@ groups:
         annotations:
           summary: '학습이 아주 느리다: job {{ $labels.job_id }} · 세대 {{ $labels.generation }} ({{ $labels.cluster }}) — 최근 10분 진행 속도가 이 작업 최고 속도의 1/10 미만이다'
           standard: MON-STD-35
+
+  # 기록만 한다(알람 아님, GPU-191). 「조용히 멈춘 학습」 = 죽지는 않았는데 랭크들이 서로를 기다리며 멈춘 상태.
+  # 통신이 막히면 학습 로그에 아무 줄도 안 찍히고, 약 10분 뒤 NCCL이 시간 초과로 스스로 죽어야 복구가 시작된다.
+  # 그 10분을 줄이는 신호로 쓰려고, 먼저 이 조건이 실제로 언제 걸리는지 시계열로 남긴다(값 1 = 걸림).
+  #  조건(작업 · 세대마다, 전부):
+  #   · step이 0보다 크고 2분 동안 어느 랭크도 안 올랐다
+  #   · 그 작업의 노드가 둘 이상(랭크가 하나면 노드 사이 통신이 없다)
+  #   · 그 노드들의 GPU 사용률이 전부 90 이상(기다리면서 계속 돈다. 코드가 멈춘 것이면 떨어진다)
+  #   · 그 노드들의 송신량이 전부 1 MB/s 미만(정상 학습은 수백 MB/s)
+  #  근거: 11/23 ~ 12/07 이력에 대입하면 통신 주입 5건(버리기 2 · 손실 30% 1 · 지연 + 손실 2)만 걸리고 그 밖에는 0건.
+  #        주입 뒤 약 2분에 걸린다. docs/classifier.md 5.3절
+  #  한계: 노드 하나에 다른 작업이 같이 돌면 그 작업의 송신량 때문에 안 걸릴 수 있다. 통신 끊기(REJECT)는 바로 죽어서 대상이 아니다
+  - name: training-records
+    rules:
+      - record: training:silent_stall
+        expr: >
+          1 + 0 * (
+            (max by (cluster, job_id, generation) (changes(train_current_step{job="annotated-pods", namespace="training"}[2m])) == 0)
+            and
+            (max by (cluster, job_id, generation) (train_current_step{job="annotated-pods", namespace="training"}) > 0)
+          )
+          and on (cluster, job_id, generation)
+          (count by (cluster, job_id, generation) (max by (cluster, job_id, generation, node) (train_current_step{job="annotated-pods", namespace="training"})) >= 2)
+          and on (cluster, job_id, generation)
+          (min by (cluster, job_id, generation) (
+              max by (cluster, job_id, generation, node) (train_current_step{job="annotated-pods", namespace="training"}) * 0
+            + on (cluster, node) group_left () max by (cluster, node) (DCGM_FI_DEV_GPU_UTIL)
+          ) >= 90)
+          and on (cluster, job_id, generation)
+          (max by (cluster, job_id, generation) (
+              max by (cluster, job_id, generation, node) (train_current_step{job="annotated-pods", namespace="training"}) * 0
+            + on (cluster, node) group_left () sum by (cluster, node) (rate(node_network_transmit_bytes_total{device!~"lo|veth.*|eni.*"}[1m]))
+          ) < 1e6)

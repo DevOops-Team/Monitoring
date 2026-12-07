@@ -139,3 +139,51 @@ tests:
       - eval_time: 9m45s
         alertname: TrainingSlow
         exp_alerts: []
+
+  # 조용히 멈춘 학습(GPU-191, 기록만): 두 노드의 랭크가 멈췄는데 GPU는 100%로 돌고 노드 사이 송신은 끊겼다
+  - name: 멈춤 + GPU 100% + 송신 끊김이면 silent_stall이 1이 된다
+    interval: 15s
+    input_series:
+      - series: 'train_current_step{job="annotated-pods", namespace="training", cluster="eks-a", job_id="job-a", generation="1", rank="0", node="n0"}'
+        values: '0+10x20 200x40'
+      - series: 'train_current_step{job="annotated-pods", namespace="training", cluster="eks-a", job_id="job-a", generation="1", rank="1", node="n1"}'
+        values: '0+10x20 200x40'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{cluster="eks-a", node="n0", gpu="0"}'
+        values: '100x60'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{cluster="eks-a", node="n1", gpu="0"}'
+        values: '100x60'
+      # 15초마다 7.5GB(= 500 MB/s)씩 보내다가 5분에 멈춘다
+      - series: 'node_network_transmit_bytes_total{cluster="eks-a", node="n0", device="ens5"}'
+        values: '0+7500000000x20 150000000000x40'
+      - series: 'node_network_transmit_bytes_total{cluster="eks-a", node="n1", device="ens5"}'
+        values: '0+7500000000x20 150000000000x40'
+    promql_expr_test:
+      - expr: training:silent_stall
+        eval_time: 4m
+        exp_samples: []
+      - expr: training:silent_stall
+        eval_time: 8m
+        exp_samples:
+          - labels: 'training:silent_stall{cluster="eks-a", job_id="job-a", generation="1"}'
+            value: 1
+
+  # 멈췄지만 GPU가 놀고 있으면(코드가 멈춤 · 저장 중) 걸리지 않는다
+  - name: 멈췄어도 GPU 사용률이 낮으면 silent_stall이 아니다
+    interval: 15s
+    input_series:
+      - series: 'train_current_step{job="annotated-pods", namespace="training", cluster="eks-a", job_id="job-a", generation="1", rank="0", node="n0"}'
+        values: '200x40'
+      - series: 'train_current_step{job="annotated-pods", namespace="training", cluster="eks-a", job_id="job-a", generation="1", rank="1", node="n1"}'
+        values: '200x40'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{cluster="eks-a", node="n0", gpu="0"}'
+        values: '100x40'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{cluster="eks-a", node="n1", gpu="0"}'
+        values: '0x40'
+      - series: 'node_network_transmit_bytes_total{cluster="eks-a", node="n0", device="ens5"}'
+        values: '0x40'
+      - series: 'node_network_transmit_bytes_total{cluster="eks-a", node="n1", device="ens5"}'
+        values: '0x40'
+    promql_expr_test:
+      - expr: training:silent_stall
+        eval_time: 8m
+        exp_samples: []
