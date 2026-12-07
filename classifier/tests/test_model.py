@@ -91,3 +91,10 @@ def test_recorded_line_is_cut():
     r, answers, _ = recorder(lambda *a: ["E" * 1000], lambda lines: ("m1", [("app", 0.9)]))
     r.judge(ASKED)
     assert len(answers[0].line) == model.LINE_CHARS
+
+
+def test_pick_ignores_symptom_lines_and_unsure_answers():
+    """증상 줄과 확신이 낮은 답은 원인으로 고르지 않는다(12/07: 강제 종료를 network로, 통신 손실을 app 0.43으로 답했다)."""
+    lines = ["Connection closed by remote peer", "Root Cause (first observed failure):", "step 10"]
+    assert model.pick(lines, [("symptom", 1.0), ("app", 0.43), ("none", 0.9)]) == ("none", 0.9, None)
+    assert model.pick(lines, [("symptom", 1.0), ("app", 0.61), ("none", 0.9)])[:2] == ("app", 0.61)

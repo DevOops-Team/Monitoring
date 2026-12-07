@@ -24,7 +24,12 @@ TAIL_LINES = 60     # 작업 하나에서 읽는 줄 수(끝에서부터). 모�
 # 원인 줄은 신호 시각보다 앞선다(enrich.py와 같은 창)
 LOG_BEFORE, LOG_AFTER = timedelta(minutes=10), timedelta(minutes=1)
 NONE = "none"       # 모델의 「평범한 줄」 클래스
-CATEGORIES = frozenset({"app", "infra", "network", NONE})    # 모델이 낼 수 있는 답. 그 밖의 값은 실패로 본다(지표 라벨로 쓰인다)
+# 원인이 아닌 줄(v3 모델부터): 어느 장애에서나 나오는 줄(상대가 연결을 끊었다 · 종료 요약 · 스택 줄). 평범한 줄처럼 고르지 않는다
+SYMPTOM = "symptom"
+CAUSES = frozenset({"app", "infra", "network"})
+CATEGORIES = CAUSES | {NONE, SYMPTOM}       # 모델이 낼 수 있는 답. 그 밖의 값은 실패로 본다(지표 라벨로 쓰인다)
+# 이보다 확신이 낮은 줄은 원인으로 고르지 않는다. 12/07 실제 작업에서 원인 줄이 없을 때의 오답이 0.43이었고 맞는 답은 0.99 이상이었다
+MIN_CONFIDENCE = 0.6
 LINE_CHARS = 300    # 기록에 남기는 줄 길이
 
 # (LogQL, 시작, 끝, 줄 수) → 그 구간의 마지막 줄들(시간순)
@@ -63,10 +68,12 @@ def http_ask(base_url: str, timeout: float = 5.0) -> Ask:
 
 
 def pick(lines: list[str], results: list[tuple[str, float]]) -> tuple[str, float, str | None]:
-    """줄마다의 답에서 작업 하나의 답을 고른다: 「평범한 줄」이 아닌 것 중 확신이 가장 높은 줄. 전부 평범하면 none."""
-    causes = [(conf, category, line) for line, (category, conf) in zip(lines, results) if category != NONE]
+    """줄마다의 답에서 작업 하나의 답을 고른다: 원인이라고 답한 줄 중 확신이 가장 높은 것.
+    평범한 줄 · 증상 줄 · 확신이 낮은 줄은 고르지 않는다. 고를 줄이 없으면 none(= 모델은 원인을 모른다)."""
+    causes = [(conf, category, line) for line, (category, conf) in zip(lines, results)
+              if category in CAUSES and conf >= MIN_CONFIDENCE]
     if not causes:
-        return NONE, max((conf for _, conf in results), default=0.0), None
+        return NONE, max((conf for category, conf in results if category == NONE), default=0.0), None
     conf, category, line = max(causes, key=lambda x: x[0])
     return category, conf, line
 
