@@ -124,9 +124,9 @@ class Enricher:
         if s.signal == "node_lost":     # 노드가 사라졌다. 그 노드의 Fluent Bit이 꺼진 건 당연하니 클러스터 수집 경로만 본다
             return Context(az=self._az(s, at=s.ts), collector_healthy=self._collector_healthy(s, node_path=False),
                            jobs=self._cluster_jobs(s, node=s.node))
-        if s.signal == "spot":      # 예고만 왔고 노드는 아직 살아 있다. 그 노드에서 돌던 작업을 노드 소실과 같은 식으로 찾는다
+        if s.signal == "spot":      # 예고만 왔고 노드는 아직 살아 있다. 예고 시각에 그 노드에서 돌고 있는 작업만 찾는다
             return Context(az=self._az(s), collector_healthy=self._collector_healthy(s),
-                           jobs=self._cluster_jobs(s, node=s.node))
+                           jobs=self._cluster_jobs(s, node=s.node, alive=True))
         if s.signal == "job_failed":    # 작업 · 세대는 알람에 있다. 노드는 로그에서 찾고, 수집 경로는 클러스터 것만 본다
             oom = self._trainer_line(s, s.job_id, s.generation, OOM_LINE) or self._kernel_oom(s)
             code = None if oom else self._code_error(s, s.job_id, s.generation)    # 메모리 부족이 먼저다(rules.py)
@@ -320,15 +320,23 @@ class Enricher:
         generations = [int(g) for r in rows if (g := r.get("label_devoops_generation", "")).isdigit()]
         return jobs.pop(), max(generations) if generations else None
 
-    def _cluster_jobs(self, s: Signal, node: str | None = None) -> tuple[tuple[str, int | None], ...] | None:
-        """신호 시각(마지막 샘플)에 그 클러스터(node를 주면 그 노드)에서 Running이던 학습 Pod의 (작업, 가장 큰 세대). 끝난 Pod는 뺀다."""
+    def _cluster_jobs(self, s: Signal, node: str | None = None,
+                      alive: bool = False) -> tuple[tuple[str, int | None], ...] | None:
+        """신호 시각(마지막 샘플)에 그 클러스터(node를 주면 그 노드)에서 Running이던 학습 Pod의 (작업, 가장 큰 세대). 끝난 Pod는 뺀다.
+        alive = 대상이 아직 살아 있는 신호(스팟 예고). 직전 5분이 아니라 그 시각의 값만 본다: 5분 창은 방금 끝난 작업의
+        Pod까지 잡아, 같은 노드에 새 작업이 떠 있으면 작업이 둘로 보인다(12/07 실제 회수 — 4분 전 정지된 작업이 같이 잡혀
+        job_id 없는 사건이 나갔고 예고 2분을 못 썼다, GPU-219). 사라진 뒤에 오는 신호(노드 소실 · 사이트)는 창이 있어야 찾는다."""
         c = _q(s.cluster)
+
+        def last(selector: str) -> str:
+            return selector if alive else f"last_over_time({selector}[5m])"
+
         on_node = ('' if node is None else
-                   f' and on (namespace, pod) last_over_time(kube_pod_info{{cluster="{c}", node="{_q(node)}"}}[5m])')
+                   f' and on (namespace, pod) {last(f'kube_pod_info{{cluster="{c}", node="{_q(node)}"}}')}')
         rows = self._try("cluster_jobs", s,
-                         f'last_over_time(kube_pod_labels{{cluster="{c}", label_devoops_job_id!=""}}[5m])'
-                         f' and on (namespace, pod)'
-                         f' (last_over_time(kube_pod_status_phase{{cluster="{c}", phase="Running"}}[5m]) == 1)'
+                         last(f'kube_pod_labels{{cluster="{c}", label_devoops_job_id!=""}}')
+                         + ' and on (namespace, pod)'
+                         + f' ({last(f'kube_pod_status_phase{{cluster="{c}", phase="Running"}}')} == 1)'
                          + on_node, s.ts)
         if rows is None:
             return None
