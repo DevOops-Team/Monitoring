@@ -39,6 +39,7 @@ LINE_CHARS = 300    # 기록에 남기는 줄 길이
 #   전부 1 → 프로그램이 스스로 예외로 죽었다(8건). 그 밖은 모른다
 FAILED_LINE = "failed (exitcode"            # torchrun이 자기 학습 프로세스가 죽었을 때 남기는 줄(enrich.py와 같다)
 PROGRESS_LINE = '"event": "progress.sent"'  # 사이드카가 30초마다 남기는 진행 줄. step과 자기 시각이 들어 있다
+SIDECAR = "ckpt-sidecar"                    # 진행 줄을 남기는 컨테이너(플랫폼 이미지)
 STALL_BEFORE = timedelta(minutes=20)        # 멈춘 시간을 재려고 진행 줄을 읽는 창. 통신 버리기는 10 ~ 15분 멈췄다 죽는다
 STALLED_SECONDS = 300                       # step이 이보다 오래 안 오른 구간이 있고 죽었으면 「오래 멈췄다」. 실측: 강제 종료 1 ~ 28초, 통신 버리기 589 ~ 889초
 KILLED, NETWORK, EXCEPTION, UNKNOWN = "killed", "network", "exception", "unknown"
@@ -109,9 +110,12 @@ def stalled_seconds(progress: list[tuple[str, str]], until: datetime) -> float |
     for _, line in progress:
         try:
             d = json.loads(line)
-            points.append((datetime.fromisoformat(d["ts"].replace("Z", "+00:00")), int(d["step"])))
+            ts, step = datetime.fromisoformat(d["ts"].replace("Z", "+00:00")), int(d["step"])
         except (ValueError, KeyError, TypeError):
             continue
+        # 줄 안의 시각은 Pod가 적은 값이다. 시간대가 없거나 읽은 창 밖이면 버린다(계산이 죽거나 멈춘 시간이 부풀지 않게)
+        if ts.tzinfo is not None and until - STALL_BEFORE <= ts <= until + LOG_AFTER:
+            points.append((ts, step))
     if not points:
         return None
     points.sort()
@@ -208,7 +212,9 @@ class Recorder:
         """종료 코드와 멈춘 시간. 못 읽으면 모르는 값으로 둔다(모델의 답은 그대로 기록한다)."""
         try:
             failed = self.tail(f'{query} |= "{FAILED_LINE}"', a.ts - LOG_BEFORE, a.ts + LOG_AFTER, 20)
-            progress = self.tail(f"{query} |= `{PROGRESS_LINE}`", a.ts - STALL_BEFORE, a.ts + LOG_AFTER, 200)
+            # 진행 줄은 사이드카 것만 읽는다: trainer는 사용자 코드라 같은 모양의 줄을 찍을 수 있다
+            sidecar = query[:-1] + f', k8s_container_name="{SIDECAR}"}}'
+            progress = self.tail(f"{sidecar} |= `{PROGRESS_LINE}`", a.ts - STALL_BEFORE, a.ts + LOG_AFTER, 200)
         except Exception:
             return {}, None
         return exit_codes(failed), stalled_seconds(progress, a.ts)
