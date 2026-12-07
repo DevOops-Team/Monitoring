@@ -85,7 +85,7 @@ def recorder(tail: model.Tail, ask: model.Ask, pipeline: p.Pipeline) -> Callable
         p.log("model.verdict", event_id=a.asked.event_id, job_id=a.asked.job_id, generation=a.asked.generation,
               rule_category=a.asked.rule_category, rule_action=a.asked.rule_action, model_category=a.category,
               confidence=a.confidence, line=a.line, lines=a.lines, model=a.model,
-              clue=a.clue, exit_codes=a.codes, stalled_seconds=a.stalled)
+              clue=a.clue, exit_codes=a.codes, stalled_seconds=a.stalled, ask_seconds=a.ask_seconds)
 
     def failed(reason: str, asked: model.Asked) -> None:
         pipeline.model_failed.inc()

@@ -161,3 +161,11 @@ def test_clue_lookup_failure_keeps_the_model_answer():
     r, answers, failures = recorder(tail, lambda lines: ("m1", [("app", 0.9)]))
     r.judge(ASKED)
     assert (answers[0].category, answers[0].clue, answers[0].codes) == ("app", "unknown", "") and failures == []
+
+
+def test_judge_records_how_long_the_model_took(monkeypatch):
+    clock = iter([100.0, 109.5])
+    monkeypatch.setattr(model.time, "monotonic", lambda: next(clock))
+    r, answers, _ = recorder(lambda *a: [(POD0, "RuntimeError: boom")], lambda lines: ("m1", [("app", 0.9)]))
+    r.judge(ASKED)
+    assert answers[0].ask_seconds == 9.5
