@@ -40,7 +40,7 @@ LINE_CHARS = 300    # 기록에 남기는 줄 길이
 FAILED_LINE = "failed (exitcode"            # torchrun이 자기 학습 프로세스가 죽었을 때 남기는 줄(enrich.py와 같다)
 PROGRESS_LINE = '"event": "progress.sent"'  # 사이드카가 30초마다 남기는 진행 줄. step과 자기 시각이 들어 있다
 STALL_BEFORE = timedelta(minutes=20)        # 멈춘 시간을 재려고 진행 줄을 읽는 창. 통신 버리기는 10 ~ 15분 멈췄다 죽는다
-STALLED_SECONDS = 300                       # 이보다 오래 step이 안 오르다 죽었으면 「오래 멈췄다」. 실측: 강제 종료 1 ~ 28초, 통신 버리기 589 ~ 889초
+STALLED_SECONDS = 300                       # step이 이보다 오래 안 오른 구간이 있고 죽었으면 「오래 멈췄다」. 실측: 강제 종료 1 ~ 28초, 통신 버리기 589 ~ 889초
 KILLED, NETWORK, EXCEPTION, UNKNOWN = "killed", "network", "exception", "unknown"
 CLUES = frozenset({KILLED, NETWORK, EXCEPTION, UNKNOWN})
 
@@ -103,17 +103,23 @@ def exit_codes(failed: list[tuple[str, str]]) -> dict[int, int]:
 
 
 def stalled_seconds(progress: list[tuple[str, str]], until: datetime) -> float | None:
-    """진행 줄들 → 마지막으로 step이 오른 때부터 until까지(초). 진행 줄이 없으면 모른다(None)."""
-    last, top = None, -1
+    """진행 줄들 → step이 안 오른 가장 긴 구간(초). 마지막으로 오른 때부터 until까지도 한 구간이다. 진행 줄이 없으면 모른다(None).
+    「마지막으로 오른 뒤」만 재면 틀린다: 10분 멈췄던 작업이 죽는 순간 step이 한 칸 올라 4초로 읽혔다(12/07 통신 버리기)."""
+    points = []
     for _, line in progress:
         try:
             d = json.loads(line)
-            step, ts = int(d["step"]), datetime.fromisoformat(d["ts"].replace("Z", "+00:00"))
+            points.append((datetime.fromisoformat(d["ts"].replace("Z", "+00:00")), int(d["step"])))
         except (ValueError, KeyError, TypeError):
             continue
+    if not points:
+        return None
+    points.sort()
+    (last, top), longest = points[0], 0.0
+    for ts, step in points[1:]:
         if step > top:
-            last, top = ts, step
-    return None if last is None else max(0.0, (until - last).total_seconds())
+            longest, last, top = max(longest, (ts - last).total_seconds()), ts, step
+    return max(longest, (until - last).total_seconds(), 0.0)
 
 
 def clue(codes: dict[int, int], stalled: float | None) -> str:
