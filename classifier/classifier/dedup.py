@@ -15,6 +15,8 @@ NEW = "new"                     # 처음 보는 사건
 RECLASSIFIED = "reclassified"   # 같은 사건, action이 바뀜 → 새 event_id로 낸다
 DUPLICATE = "duplicate"         # 같은 사건, 같은 action → 내지 않는다
 
+HOLD = "hold"
+
 
 @dataclass(frozen=True)
 class Decision:
@@ -32,7 +34,9 @@ class Dedup:
         epoch = int(ts.timestamp())
         for ref, last in self._seen.get((target, code), {}).items():
             if abs(epoch - ref) <= WINDOW_SECONDS:
-                return Decision(f"{target}|{code}|{ref}", DUPLICATE if last == action else RECLASSIFIED)
+                # hold = 확인하지 못했다는 뜻이다. 이미 낸 조치보다 아는 것이 많지 않으므로 그 조치를 뒤집지 않는다
+                same = last == action or action == HOLD
+                return Decision(f"{target}|{code}|{ref}", DUPLICATE if same else RECLASSIFIED)
         return Decision(f"{target}|{code}|{epoch}", NEW)
 
     def record(self, key: str, action: str) -> None:
