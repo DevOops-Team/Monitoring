@@ -56,6 +56,11 @@ LOG_BEFORE, LOG_AFTER = timedelta(minutes=10), timedelta(minutes=1)
 # 스트래글러의 「정상 step 시간」을 재는 창의 끝 = 느려진 시각(알람이 pending이 된 시각)보다 이만큼 앞.
 # 랭크 계산 시간은 프로파일된 step에서만 갱신되고 수집 · 룰 평가(각 15초)도 거쳐서, 알람이 본 시각보다 조금 먼저 느려졌다
 STEP_NORMAL_BEFORE = timedelta(minutes=1)
+# 재조회(recheck.py)가 지난 실행을 찾아 거슬러 올라가는 범위. job.lifecycle 기억(intended.KEEP)과 같다:
+# 그보다 오래된 실행은 중단 · 펜싱됐는지도 알 수 없다
+RECHECK_LOOKBACK = "24h"
+RECHECK_ALERT = "HoldRecheck"       # 재조회로 만든 신호의 알람 이름 자리. 실제 알람 룰은 아니다
+MANAGER_CLUSTER = "onprem-manager"  # JobSet이 있는 곳. 룰 FailoverJobFailed와 같은 값
 # 「느린 step 시간」을 재는 창 = 느려진 시각부터 지금까지(이 범위 안에서). 고정 5분으로 재면 알람이 3분 만에 올 때
 # 창에 정상 구간이 섞이고, step 수는 정상 쪽이 훨씬 많아 평균이 정상 값 쪽으로 끌려간다(이득이 작게 계산된다, GPU-296)
 STEP_SLOW_MIN, STEP_SLOW_MAX = timedelta(minutes=1), timedelta(minutes=5)
@@ -127,23 +132,8 @@ class Enricher:
         if s.signal == "spot":      # 예고만 왔고 노드는 아직 살아 있다. 예고 시각에 그 노드에서 돌고 있는 작업만 찾는다
             return Context(az=self._az(s), collector_healthy=self._collector_healthy(s),
                            jobs=self._cluster_jobs(s, node=s.node, alive=True))
-        if s.signal == "job_failed":    # 작업 · 세대는 알람에 있다. 노드는 로그에서 찾고, 수집 경로는 클러스터 것만 본다
-            oom = self._trainer_line(s, s.job_id, s.generation, OOM_LINE) or self._kernel_oom(s)
-            code = None if oom else self._code_error(s, s.job_id, s.generation)    # 메모리 부족이 먼저다(rules.py)
-            # 원인 줄(메모리 부족 · 예외)을 찾았으면 그 줄과 그 Pod의 노드를 싣고, 실패 줄(결과)은 안 본다
-            node, line = oom or code or self._trainer_line(s, s.job_id, s.generation, FAILED_LINE) or (None, None)
-            if node is None and oom is None and code is None:   # 실패 줄은 노드를 찾으려고 보는 것이라 노드 라벨이 없으면 쓰지 않는다
-                line = None
-            evicted = None if oom or code else self._evicted(s)     # 앞의 것을 찾았으면 묻지 않는다
-            if evicted:     # 원인은 쫓겨난 Pod다. 다른 랭크의 실패 줄(결과)이 아니라 그 Pod의 노드를 싣는다
-                (node, kind), line = evicted, None
-            rebalanced = None if oom or code or evicted else self._rebalanced(s)
-            if rebalanced:  # 원인은 노드그룹이 비운 노드다. 쫓겨난 Pod와 같은 이유로 그 노드를 싣고 실패 줄은 뺀다
-                node, line = (rebalanced[0] if len(rebalanced) == 1 else None), None
-            return Context(az=self._az(s, at=s.ts, node=node) if node else UNKNOWN_AZ,
-                           collector_healthy=self._collector_healthy(s, node_path=False),
-                           job_id=s.job_id, generation=s.generation, node=node, log_line=line, oom=oom is not None,
-                           code_error=code is not None, evicted=kind if evicted else None, rebalanced=bool(rebalanced))
+        if s.signal == "job_failed":
+            return self._job_failed(s)
         if s.signal == "straggler":     # 작업 · 세대 · 노드는 알람에 있다(trainer 지표 라벨)
             return Context(az=self._az(s), collector_healthy=self._collector_healthy(s), job_id=s.job_id,
                            generation=s.generation, gpu_uuid=self._gpu_uuid(s), step_seconds=self._step_seconds(s))
@@ -164,6 +154,54 @@ class Enricher:
             code_error=code is not None,
         )
 
+    def _job_failed(self, s: Signal, at: datetime | None = None) -> Context:
+        """작업 · 세대는 신호에 있다. 노드는 로그에서 찾고, 수집 경로는 클러스터 것만 본다.
+        at = 「지금」 대신 쓸 시각. 알람은 실패 직후에 와서 지금 기준으로 묻지만, 재조회는 지난 일을 그때 기준으로 물어야 한다."""
+        oom = self._trainer_line(s, s.job_id, s.generation, OOM_LINE) or self._kernel_oom(s, at)
+        code = None if oom else self._code_error(s, s.job_id, s.generation, at)    # 메모리 부족이 먼저다(rules.py)
+        # 원인 줄(메모리 부족 · 예외)을 찾았으면 그 줄과 그 Pod의 노드를 싣고, 실패 줄(결과)은 안 본다
+        node, line = oom or code or self._trainer_line(s, s.job_id, s.generation, FAILED_LINE) or (None, None)
+        if node is None and oom is None and code is None:   # 실패 줄은 노드를 찾으려고 보는 것이라 노드 라벨이 없으면 쓰지 않는다
+            line = None
+        evicted = None if oom or code else self._evicted(s, at)     # 앞의 것을 찾았으면 묻지 않는다
+        if evicted:     # 원인은 쫓겨난 Pod다. 다른 랭크의 실패 줄(결과)이 아니라 그 Pod의 노드를 싣는다
+            (node, kind), line = evicted, None
+        rebalanced = None if oom or code or evicted else self._rebalanced(s, at)
+        if rebalanced:  # 원인은 노드그룹이 비운 노드다. 쫓겨난 Pod와 같은 이유로 그 노드를 싣고 실패 줄은 뺀다
+            node, line = (rebalanced[0] if len(rebalanced) == 1 else None), None
+        return Context(az=self._az(s, at=s.ts, node=node) if node else UNKNOWN_AZ,
+                       collector_healthy=self._collector_healthy(s, node_path=False, at=at),
+                       job_id=s.job_id, generation=s.generation, node=node, log_line=line, oom=oom is not None,
+                       code_error=code is not None, evicted=kind if evicted else None, rebalanced=bool(rebalanced))
+
+    def failed_execution(self, cluster: str, job_id: str, generation: int) -> tuple[Signal, Context] | None:
+        """지난 실행(작업 · 세대)이 그 클러스터에서 실제로 실패했으면, 작업 실패 알람이 왔을 때와 같은 (신호, 보강 값).
+        HOLD 증거 재조회용이다(docs/classifier.md 9절, GPU-365). 요청에 적힌 노드는 보지 않는다: 그 값이 틀려서 온 요청일 수 있다.
+        None = 그 실행의 Pod가 그 클러스터에 없었거나, 실패한 흔적(trainer 종료 사유 · JobSet Failed)이 지표에 없다.
+        여기의 조회가 실패하면 예외를 그대로 올린다: 「못 찾음」과 「못 물어봄」은 다른 답이다. 그 뒤 원인 조회는 알람 때처럼 모르는 값으로 둔다."""
+        c, w = _q(cluster), RECHECK_LOOKBACK
+        pods = (f'last_over_time(kube_pod_labels{{cluster="{c}", namespace="training",'
+                f' label_devoops_job_id="{_q(job_id)}", label_devoops_generation="{generation}"}}[{w}])')
+        if not self.query(f"count({pods})", None):
+            return None
+        # FailoverPodExit과 같은 근거(trainer가 Completed 아닌 사유로 끝난 시각) 가운데 가장 이른 것
+        died = self.query(
+            f'min(last_over_time(kube_pod_completion_time{{job="kube-state-metrics", cluster="{c}", namespace="training"}}[{w}])'
+            f' and on (namespace, pod) (max_over_time(kube_pod_container_status_terminated_reason{{job="kube-state-metrics",'
+            f' cluster="{c}", namespace="training", container="trainer", reason!="Completed"}}[{w}]) == 1)'
+            f' and on (namespace, pod) {pods})', None)
+        # FailoverJobFailed와 같은 근거(관리 클러스터 JobSet이 Failed가 된 시각). 죽은 Pod가 바로 지워져 위에 안 잡힌 경우
+        failed = self.query(
+            f'max(last_over_time(kube_customresource_jobset_failed_time{{job="kube-state-metrics", cluster="{MANAGER_CLUSTER}",'
+            f' namespace="training", job_id="{_q(job_id)}", generation="{generation}"}}[{w}]))', None)
+        times = [r["__value__"] for r in (*died, *failed) if r["__value__"] > 0]
+        if not times:
+            return None
+        ts = datetime.fromtimestamp(min(times), timezone.utc)
+        s = Signal(signal="job_failed", source="pod", alert=RECHECK_ALERT, cluster=cluster, ts=ts, job_id=job_id,
+                   generation=generation, log_line=f"hold recheck: job-{job_id} generation {generation} failed")
+        return s, self._job_failed(s, at=ts + LOG_AFTER)
+
     def nodes_not_ready(self, cluster: str, job_id: str, generation: int) -> tuple[str, ...] | None:
         """그 작업 · 세대의 Pod가 최근 10분 안에 있던 노드 가운데 지금 Ready가 아닌(NotReady · Unknown · 삭제) 노드. 조회 실패는 None.
         종료 신호를 판정할 때 묻는다: 노드가 죽는 중이면 곧 노드 소실 사건이 온다(pipeline.py _pod_exit, GPU-220).
@@ -181,7 +219,7 @@ class Enricher:
             return None
         return tuple(sorted(n for r in rows if (n := r.get("node"))))
 
-    def _evicted(self, s: Signal) -> tuple[str | None, str] | None:
+    def _evicted(self, s: Signal, at: datetime | None = None) -> tuple[str | None, str] | None:
         """그 작업 · 세대의 Pod 가운데 최근 10분 안에 쫓겨난(Evicted) 것이 있으면 (그 노드, "pod" | "node"). 없거나 조회 실패면 None.
         쫓겨난 Pod는 곧 지워지고 종료 시각 지표가 없어 Pod 종료 알람이 못 본다(11/30 주입 ⑫) → 작업 실패를 판정할 때 지금 시각으로 묻는다.
         "node" = 그 노드가 같은 10분 안에 디스크 · 메모리 압박이었다(같은 노드에 다시 띄우면 또 쫓겨난다). 압박을 못 물어봤어도 "node".
@@ -192,17 +230,17 @@ class Enricher:
                          f' and on (namespace, pod) last_over_time(kube_pod_labels{{cluster="{c}", namespace="training",'
                          f' label_devoops_job_id="{_q(s.job_id)}", label_devoops_generation="{s.generation}"}}[10m])'
                          f' and on (namespace, pod) (max_over_time(kube_pod_status_reason{{cluster="{c}",'
-                         f' namespace="training", reason="Evicted"}}[10m]) == 1))', None)
+                         f' namespace="training", reason="Evicted"}}[10m]) == 1))', at)
         nodes = sorted({n for r in rows or [] if (n := r.get("node"))})
         if not nodes:
             return None
         pressured = self._try("node_pressure", s,
                               f'group by (node) (max_over_time(kube_node_status_condition{{cluster="{c}",'
-                              f' condition=~"DiskPressure|MemoryPressure", status="true"}}[10m]) == 1)', None)
+                              f' condition=~"DiskPressure|MemoryPressure", status="true"}}[10m]) == 1)', at)
         under = pressured is None or any(r.get("node") in nodes for r in pressured)
         return (nodes[0] if len(nodes) == 1 else None), ("node" if under else "pod")
 
-    def _kernel_oom(self, s: Signal) -> tuple[str | None, str] | None:
+    def _kernel_oom(self, s: Signal, at: datetime | None = None) -> tuple[str | None, str] | None:
         """그 작업 · 세대의 Pod가 메모리 한도를 넘어 커널에 죽었으면 (그 노드, 커널 로그 줄). 없거나 조회 실패면 None.
         죽은 Pod가 Pod 종료 알람보다 먼저 지워지면 종료 사유(OOMKilled)를 못 보고 trainer 로그에도 줄이 없다(12/01 주입 ⑥ 2회).
         노드와 시각만으로 찾지 않고 Pod UID로 고른다: 같은 노드의 다른 컨테이너가 죽은 것까지 이 작업 탓이 되면 재시도 없이 거절된다.
@@ -213,7 +251,7 @@ class Enricher:
         rows = self._try("pod_uids", s,
                          f'group by (uid) (last_over_time(kube_pod_info{{cluster="{c}", namespace="training"}}[10m])'
                          f' and on (namespace, pod) last_over_time(kube_pod_labels{{cluster="{c}", namespace="training",'
-                         f' label_devoops_job_id="{_q(s.job_id)}", label_devoops_generation="{s.generation}"}}[10m]))', None)
+                         f' label_devoops_job_id="{_q(s.job_id)}", label_devoops_generation="{s.generation}"}}[10m]))', at)
         uids = sorted({u.replace("-", "_") for r in rows or [] if POD_UID.fullmatch(u := r.get("uid", ""))})
         if not uids:
             return None
@@ -228,7 +266,7 @@ class Enricher:
             return None
         return found[0].get("k8s_node_name") or None, found[1]
 
-    def _rebalanced(self, s: Signal) -> list[str]:
+    def _rebalanced(self, s: Signal, at: datetime | None = None) -> list[str]:
         """그 작업 · 세대의 Pod가 최근 10분 안에 있던 노드 가운데, 재조정 권고를 받았고 cordon된 노드. 없거나 조회 실패면 빈 목록.
         관리형 노드그룹은 권고를 보고 대체 노드를 띄운 뒤 그 노드를 cordon하고 비운다. Pod는 노드가 NotReady가 되기 전에 죽어서
         노드 소실로 묶이지 못하고 Pod 장애로 나갔다(11/30 시험 기록 #12, GPU-219).
@@ -241,7 +279,7 @@ class Enricher:
                          f' label_devoops_job_id="{_q(s.job_id)}", label_devoops_generation="{s.generation}"}}[10m]))'
                          f' and on (node) last_over_time(spot_rebalance_recommendation_timestamp_seconds{{cluster="{c}",'
                          f' job="annotated-pods", namespace="monitoring", container="spot-notice-exporter"}}[10m])'
-                         f' and on (node) (max_over_time(kube_node_spec_unschedulable{{cluster="{c}"}}[10m]) == 1)', None)
+                         f' and on (node) (max_over_time(kube_node_spec_unschedulable{{cluster="{c}"}}[10m]) == 1)', at)
         return sorted({n for r in rows or [] if (n := r.get("node"))})
 
     def _try(self, what: str, s: Signal, expr: str, at: datetime | None) -> list[dict[str, Any]] | None:
@@ -251,7 +289,8 @@ class Enricher:
             log("enrich.failed", what=what, reason=str(e), cluster=s.cluster, node=s.node)
             return None
 
-    def _code_error(self, s: Signal, job_id: str, generation: int) -> tuple[str | None, str] | None:
+    def _code_error(self, s: Signal, job_id: str, generation: int,
+                    at: datetime | None = None) -> tuple[str | None, str] | None:
         """그 작업 · 세대가 학습 코드 문제로 죽었으면 (그 노드, 예외 줄). 아니거나 확인하지 못하면 None (GPU-356).
         가장 먼저 찍힌 예외 줄 하나로 본다. 종류가 CODE_ERRORS면 그것만으로 코드 문제다.
         그 밖의 예외는 「첫 세대가 한 step도 못 갔을 때」만 코드 문제로 본다: 한 번도 진행한 적 없는 작업은 다시 띄워도 진행하지 못한다.
@@ -268,7 +307,7 @@ class Enricher:
         if generation != 1 or kind in NOT_CODE_ERRORS or any(w in found[1] for w in NOT_CODE_WORDS):
             return None
         sel = f'{{cluster="{_q(s.cluster)}", job_id="{_q(job_id)}", generation="{generation}"}}'
-        rows = self._try("progress", s, f"max(max_over_time(train_current_step{sel}[15m]))", None)
+        rows = self._try("progress", s, f"max(max_over_time(train_current_step{sel}[15m]))", at)
         if rows is None or any(r["__value__"] >= 1 for r in rows):     # 조회 실패는 확인하지 못한 것이다
             return None
         return found
@@ -291,13 +330,13 @@ class Enricher:
             return None
         return found[0].get("k8s_node_name") or None, found[1]
 
-    def _collector_healthy(self, s: Signal, node_path: bool = True) -> bool:
-        """분류 시점(지금) 기준. node_path=False면 그 노드의 Fluent Bit은 보지 않는다(노드가 사라진 신호)."""
+    def _collector_healthy(self, s: Signal, node_path: bool = True, at: datetime | None = None) -> bool:
+        """분류 시점(지금, at을 주면 그 시각) 기준. node_path=False면 그 노드의 Fluent Bit은 보지 않는다(노드가 사라진 신호)."""
         c = _q(s.cluster)
         expr = f'up{{cluster="{c}", job=~"prometheus-agent|otel-gateway"}}'
         if node_path:
             expr += f' or up{{cluster="{c}", job="fluent-bit", node="{_q(s.node)}"}}'
-        rows = self._try("collector", s, expr, None)
+        rows = self._try("collector", s, expr, at)
         if rows is None:
             return False
         jobs = COLLECTOR_JOBS if node_path else COLLECTOR_JOBS[:2]

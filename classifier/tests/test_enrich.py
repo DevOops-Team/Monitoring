@@ -583,3 +583,71 @@ def test_oom_wins_over_code_error_and_code_error_over_evicted():
     ctx = Enricher(mimir, exc("TypeError: x"))(signal(**JOB_FAILED))
     assert (ctx.code_error, ctx.evicted, ctx.rebalanced, ctx.node) == (True, None, False, "n7")
     assert all("kube_pod_status_reason" not in e and "spot_rebalance" not in e for e, _ in mimir.calls)
+
+
+# ---------- HOLD 증거 재조회: 지난 실행의 실패를 다시 찾는다 (GPU-365) ----------
+FAILED_AT = TS - timedelta(hours=3)
+PLACED = [{"__value__": 2.0}]
+
+
+def recheck_mimir(**answers):
+    """앞에 둔 이름이 먼저 맞는다. 종료 시각 · JobSet 실패 시각 식에도 kube_pod_labels가 들어 있어 순서가 필요하다."""
+    return FakeMimir(**{"kube_pod_completion_time": [], "kube_customresource_jobset_failed_time": [],
+                        "kube_pod_status_reason": [], "spot_rebalance": [], "kube_pod_info": [], **answers})
+
+
+def test_failed_execution_is_found_from_the_jobset_failed_time():
+    mimir = recheck_mimir(kube_customresource_jobset_failed_time=[{"__value__": FAILED_AT.timestamp()}],
+                          kube_pod_labels=PLACED, up=UP[:2])
+    logs = FakeLogs(({"k8s_node_name": "n7"}, FAILED_LINE))
+    s, ctx = Enricher(mimir, logs).failed_execution("eks-a", "3f9a1c2e", 3)
+    assert (s.signal, s.source, s.cluster, s.job_id, s.generation, s.ts, s.node) == (
+        "job_failed", "pod", "eks-a", "3f9a1c2e", 3, FAILED_AT, None)
+    assert (ctx.job_id, ctx.generation, ctx.node, ctx.log_line, ctx.collector_healthy) == (
+        "3f9a1c2e", 3, "n7", FAILED_LINE, True)
+    _, start, end = logs.calls[-1]
+    assert start < FAILED_AT < end                      # 로그는 지금이 아니라 실패 시각 둘레에서 찾는다
+    jobset = next(e for e, _ in mimir.calls if "jobset_failed_time" in e)
+    assert 'cluster="onprem-manager"' in jobset and 'job_id="3f9a1c2e", generation="3"' in jobset
+
+
+def test_failed_execution_asks_the_cause_queries_at_the_failure_time_not_now():
+    mimir = recheck_mimir(kube_customresource_jobset_failed_time=[{"__value__": FAILED_AT.timestamp()}],
+                          kube_pod_labels=PLACED, up=UP[:2])
+    Enricher(mimir, FakeLogs(None)).failed_execution("eks-a", "3f9a1c2e", 3)
+    at = {name: t for e, t in mimir.calls for name in ("up{", "Evicted", "spot_rebalance", "group by (uid)") if name in e}
+    assert at == {name: FAILED_AT + timedelta(minutes=1) for name in ("up{", "Evicted", "spot_rebalance", "group by (uid)")}
+    # 같은 조회가 알람 경로에서는 지금 기준 그대로다
+    alert = recheck_mimir(up=UP[:2])
+    Enricher(alert, FakeLogs(None))(signal(**JOB_FAILED))
+    assert {t for e, t in alert.calls if "up{" in e or "Evicted" in e or "group by (uid)" in e} == {None}
+
+
+def test_failed_execution_takes_the_earliest_of_pod_death_and_jobset_failure():
+    died = FAILED_AT - timedelta(seconds=20)
+    mimir = recheck_mimir(kube_pod_completion_time=[{"__value__": died.timestamp()}],
+                          kube_customresource_jobset_failed_time=[{"__value__": FAILED_AT.timestamp()}],
+                          kube_pod_labels=PLACED)
+    s, _ = Enricher(mimir).failed_execution("eks-a", "3f9a1c2e", 3)
+    assert s.ts == died
+    pods = next(e for e, _ in mimir.calls if "kube_pod_completion_time" in e)
+    assert 'container="trainer", reason!="Completed"' in pods and 'label_devoops_generation="3"' in pods
+
+
+def test_execution_that_was_never_in_that_cluster_is_not_found():
+    mimir = recheck_mimir(kube_customresource_jobset_failed_time=[{"__value__": FAILED_AT.timestamp()}])
+    assert Enricher(mimir).failed_execution("eks-b", "3f9a1c2e", 3) is None
+    assert len(mimir.calls) == 1 and 'cluster="eks-b"' in mimir.calls[0][0]     # 배치부터 본다. 없으면 더 묻지 않는다
+
+
+def test_execution_without_any_failure_trace_is_not_found():
+    assert Enricher(recheck_mimir(kube_pod_labels=PLACED)).failed_execution("eks-a", "3f9a1c2e", 3) is None
+
+
+@pytest.mark.parametrize("failing", ["kube_pod_labels", "kube_pod_completion_time", "kube_customresource_jobset_failed_time"])
+def test_failed_execution_lookup_failure_is_raised_not_swallowed(failing):
+    """「못 찾음」과 「못 물어봄」은 다른 답이다(no_evidence / lookup_failed)."""
+    answers = {"kube_customresource_jobset_failed_time": [{"__value__": FAILED_AT.timestamp()}],
+               "kube_pod_labels": PLACED, failing: TimeoutError("timed out")}
+    with pytest.raises(TimeoutError):
+        Enricher(recheck_mimir(**answers)).failed_execution("eks-a", "3f9a1c2e", 3)
