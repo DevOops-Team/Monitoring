@@ -58,7 +58,8 @@ def dedup_code(s: Signal) -> str:
 
 
 def build(s: Signal, v: Verdict, ctx: Context, dedup_key: str,
-          correlated: list[dict[str, str]] | None = None) -> dict[str, Any]:
+          correlated: list[dict[str, str]] | None = None, recheck: tuple[str, str] | None = None) -> dict[str, Any]:
+    """recheck = HOLD 증거 재조회로 내는 사건일 때 (요청 ID, 원본 사건 ID). 추적용 선택 필드 두 개로 실린다."""
     event_id = secrets.token_hex(16)        # trace-id와 같은 값. 판정마다 새로 만든다(재판정 포함)
     from_dcgm = s.source == "dcgm"
     metric, value = (STRAGGLER_METRIC, s.ratio) if s.signal == "straggler" else \
@@ -89,4 +90,5 @@ def build(s: Signal, v: Verdict, ctx: Context, dedup_key: str,
         "confidence": v.confidence,
         "suggested_action": v.action,
         **({"straggler_evidence": ctx.evidence} if ctx.evidence else {}),
+        **({"recheck_request_id": recheck[0], "source_event_id": recheck[1]} if recheck else {}),
     }

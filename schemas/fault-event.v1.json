@@ -248,7 +248,25 @@
           "type": "integer"
         }
       }
+    },
+    "recheck_request_id": {
+      "description": "HOLD 증거 재조회 요청(recovery.evidence_recheck_requested)의 payload.request_id. 분류기가 그 요청을 받아 지난 실패를 다시 조사해 낸 사건에만 넣는다(선택). 추적용이다: 판정 · 중복 처리의 뜻은 다른 필드와 같다",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][-A-Za-z0-9_.:]{0,199}$"
+    },
+    "source_event_id": {
+      "description": "재조회 요청이 가리킨 원본 사건(HOLD된 사건)의 ID. gpu.fault의 event_id일 수도, job.failed의 ID일 수도 있다. recheck_request_id와 항상 같이 넣는다(선택)",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][-A-Za-z0-9_.:]{0,199}$"
     }
+  },
+  "dependentRequired": {
+    "recheck_request_id": [
+      "source_event_id"
+    ],
+    "source_event_id": [
+      "recheck_request_id"
+    ]
   },
   "allOf": [
     {

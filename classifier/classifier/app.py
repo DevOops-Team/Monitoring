@@ -10,6 +10,9 @@
   MODEL_URL        예 http://classifier-model:8080. LOKI_URL과 같이 있으면 종료 사건마다 모델에 물어 답을 기록한다(model.py).
                    조치는 바꾸지 않는다. 없으면 안 묻는다
   RULE_VERSION     rules.yaml의 git SHA 앞 7자 (이미지 빌드 때 넣음). Kafka 헤더로 나간다
+  RECHECK_REQUEST_TOPIC · RECHECK_RESULT_TOPIC
+                   HOLD 증거 재조회 요청을 읽을 토픽과 결과를 낼 토픽(recheck.py, docs/classifier.md 9절). 둘 다 있어야 켜지고
+                   KAFKA_BOOTSTRAP · MIMIR_URL이 필요하다. 둘 다 없으면 꺼짐(기본). 하나만 있으면 시작하지 않는다
   LEASE_NAME       대장 선출에 쓸 Lease 이름. 있으면 Lease를 잡은 Pod만 알람을 처리한다(7절). 없으면 혼자 도는 것으로 본다
   POD_IP           LEASE_NAME과 같이 쓴다. 대기 쪽이 받은 알람을 넘겨줄 대장 주소로 Lease에 적힌다
 """
@@ -27,9 +30,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from fastapi import Body, FastAPI, HTTPException, Request, Response
-from prometheus_client import CONTENT_TYPE_LATEST, Gauge, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, generate_latest
 
-from . import dedup, intended, model, trace
+from . import dedup, intended, model, recheck, trace
 from . import pipeline as p
 from .enrich import Enricher, loki_first_line, mimir_query
 from .event import Context
@@ -73,9 +76,28 @@ def pipeline_from_env() -> tuple[p.Pipeline, Callable[[], None]]:
     model_url = os.environ.get("MODEL_URL")
     if model_url and loki:
         pipeline.model = recorder(model.loki_tail(loki), model.http_ask(model_url), pipeline)
+    rechecks = recheck_from_env(pipeline, enrich if mimir else None, producer if bootstrap else None, lifecycle)
     if not bootstrap:
         return pipeline, lambda: None
-    return pipeline, lambda: restore_from_kafka(bootstrap, pipeline, lifecycle)
+    return pipeline, lambda: restore_from_kafka(bootstrap, pipeline, lifecycle, rechecks)
+
+
+def recheck_from_env(pipeline: p.Pipeline, enrich: Enricher | None, producer,
+                     lifecycle: intended.Lifecycle) -> tuple[str, recheck.Inbox, recheck.Handler] | None:
+    """HOLD 증거 재조회를 켰으면 (요청 토픽, 받은 요청 기억, 처리기). 꺼져 있으면 None."""
+    request_topic, result_topic = os.environ.get("RECHECK_REQUEST_TOPIC"), os.environ.get("RECHECK_RESULT_TOPIC")
+    if not request_topic and not result_topic:
+        return None
+    if not (request_topic and result_topic and enrich and producer):
+        raise RuntimeError("재조회는 RECHECK_REQUEST_TOPIC · RECHECK_RESULT_TOPIC · KAFKA_BOOTSTRAP · MIMIR_URL이 모두 있어야 한다")
+    requests = Counter("classifier_recheck_requests", "HOLD 증거 재조회 요청 (처리 결과별)", ["outcome"],
+                       registry=pipeline.registry)
+    inbox = recheck.Inbox(lifecycle)
+    handler = recheck.Handler(inbox, recheck.Results(producer, result_topic),
+                              recheck.investigator(enrich.failed_execution, pipeline.republish),
+                              lambda outcome: requests.labels(outcome).inc())
+    p.log("recheck.enabled", request_topic=request_topic, result_topic=result_topic)
+    return request_topic, inbox, handler
 
 
 def recorder(tail: model.Tail, ask: model.Ask, pipeline: p.Pipeline) -> Callable[[model.Asked], None]:
@@ -109,10 +131,15 @@ def tracer(send: Callable[[dict[str, Any]], None], pipeline: p.Pipeline):
     return submit
 
 
-def restore_from_kafka(bootstrap: str, pipeline: p.Pipeline, lifecycle: intended.Lifecycle) -> None:
+def restore_from_kafka(bootstrap: str, pipeline: p.Pipeline, lifecycle: intended.Lifecycle,
+                       rechecks: tuple[str, recheck.Inbox, recheck.Handler] | None = None) -> None:
     """기억을 Kafka에서 되살린 뒤에 돌아온다. 실패하면 예외로 시작을 멈춘다(기억 없이 받으면 같은 사건을 또 낸다)."""
-    faults = TopicReader(kafka_consumer(bootstrap), "gpu.fault",
-                         timedelta(seconds=dedup.KEEP_SECONDS), pipeline.restore)
+    def restore(envelope: dict[str, Any]) -> None:
+        pipeline.restore(envelope)
+        if rechecks:
+            rechecks[1].restore(envelope)       # 재조회로 낸 사건이면 그 요청을 이미 받은 것으로
+
+    faults = TopicReader(kafka_consumer(bootstrap), "gpu.fault", timedelta(seconds=dedup.KEEP_SECONDS), restore)
     faults.catch_up()
     faults.close()      # 처리하는 쪽은 대장 하나라 그 뒤로 내가 낸 것은 내가 기억한다. 이어 읽지 않는다
 
@@ -121,6 +148,25 @@ def restore_from_kafka(bootstrap: str, pipeline: p.Pipeline, lifecycle: intended
                        on_health=lambda healthy: setattr(lifecycle, "healthy", healthy))
     jobs.catch_up()
     jobs.follow()
+    if rechecks:
+        follow_rechecks(bootstrap, rechecks[0], rechecks[2])
+
+
+def follow_rechecks(bootstrap: str, topic: str, handler: recheck.Handler) -> None:
+    """재조회 요청 토픽을 따로 스레드에서 읽기 시작한다. 알람 처리를 기다리게 하지 않는다: 밀린 요청은 조사에 시간이 걸리고,
+    토픽이 아직 없을 수도 있다. 여기서 실패하면 로그만 남기고 재조회 없이 돈다(다시 읽으려면 Pod를 다시 띄운다).
+    최근 TTL만큼 되읽는다: 대장이 바뀌는 사이에 온 요청을 놓치지 않는다. 이미 낸 것은 Inbox.restore가, 만료된 것은 expires_at이 거른다."""
+    def run() -> None:
+        try:
+            reader = TopicReader(kafka_consumer(bootstrap), topic, recheck.TTL,
+                                 lambda e: handler.handle(e, datetime.now(timezone.utc)),
+                                 on_health=lambda healthy: p.log("recheck.reader", healthy=healthy))
+            reader.catch_up(timeout=recheck.TTL.total_seconds())
+            reader.follow()
+        except Exception as e:
+            p.log("recheck.reader_failed", topic=topic, reason=repr(e))
+
+    threading.Thread(target=run, name="recheck", daemon=True).start()
 
 
 def _die(reason: str) -> None:
