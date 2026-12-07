@@ -342,3 +342,14 @@ def test_otlp_endpoint_turns_tracing_on(monkeypatch, capsys):
     while pipeline.trace_failed._value.get() == 0 and time.monotonic() < deadline:
         time.sleep(0.02)
     assert pipeline.trace_failed._value.get() == 1
+
+
+def test_model_url_needs_loki_and_turns_recording_on(monkeypatch):
+    """MODEL_URL과 LOKI_URL이 둘 다 있을 때만 모델에 묻는다(로그를 못 읽으면 보낼 줄이 없다)."""
+    for name in ("KAFKA_BOOTSTRAP", "REQUIRE_KAFKA", "MIMIR_URL", "LOKI_URL", "OTLP_ENDPOINT", "MODEL_URL"):
+        monkeypatch.delenv(name, raising=False)
+    assert pipeline_from_env()[0].model is None
+    monkeypatch.setenv("MODEL_URL", "http://127.0.0.1:9")
+    assert pipeline_from_env()[0].model is None
+    monkeypatch.setenv("LOKI_URL", "http://127.0.0.1:9")
+    assert pipeline_from_env()[0].model is not None

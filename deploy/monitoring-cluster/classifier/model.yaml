@@ -1,0 +1,75 @@
+# 분류 모델 서버 (ADR-45, GPU-191). 분류기가 종료 사건을 낸 뒤 로그 줄을 보내 물어본다. 답은 기록에만 쓰인다.
+# 이 Pod가 없거나 죽어 있어도 분류기의 판정 · 발행은 그대로다(잃는 것은 기록).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: classifier-model
+  labels:
+    app.kubernetes.io/name: classifier-model
+spec:
+  replicas: 2                     # 둘 다 답한다(상태가 없어 대장을 뽑지 않는다). 노드 하나가 죽어도 하나가 남는다
+  strategy:                       # 하나씩 바꾼다. 노드마다 하나라 여분 Pod를 띄울 자리를 기대하지 않는다(분류기와 같다)
+    rollingUpdate: {maxSurge: 0, maxUnavailable: 1}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: classifier-model
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: classifier-model
+    spec:
+      automountServiceAccountToken: false     # 쿠버네티스 API를 쓰지 않는다
+      affinity:
+        podAntiAffinity:                      # 두 Pod를 서로 다른 노드에
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: classifier-model
+      imagePullSecrets: [{name: ghcr-pull}]   # GHCR 패키지가 비공개다(분류기와 같은 Secret)
+      securityContext:
+        runAsUser: 1000
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: model
+          # 배포 봇을 쓰지 않는다. 모델 · 서버 코드(classifier-model/)가 바뀌어 새 이미지가 나오면 이 태그를 손으로 올린다
+          image: ghcr.io/devoops-team/classifier-model:1.66.0
+          ports:
+            - {name: http, containerPort: 8080}
+          # 가중치(약 600MB)를 올린 뒤에 포트가 열린다
+          startupProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+            failureThreshold: 36
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 20
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          resources:              # CPU는 한도 없이 요청만(추론할 때만 쓴다). 메모리는 실측 약 0.9GB
+            requests: {cpu: 100m, memory: 1Gi}
+            limits: {memory: 2Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+# 클러스터 안에서만 연다. 분류기가 쓰는 주소: http://classifier-model.monitoring.svc:8080/predict
+apiVersion: v1
+kind: Service
+metadata:
+  name: classifier-model
+  labels:
+    app.kubernetes.io/name: classifier-model
+spec:
+  selector:
+    app.kubernetes.io/name: classifier-model
+  ports:
+    - {name: http, port: 8080, targetPort: http}
