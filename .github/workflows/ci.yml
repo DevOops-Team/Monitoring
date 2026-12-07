@@ -1,9 +1,12 @@
-# Monitoring 이미지 CI (ADR-26 GHCR · ADR-40 버전). Data · K8s 레포 ci.yml과 같은 흐름이고 이미지는 둘이다.
+# Monitoring 이미지 CI (ADR-26 GHCR · ADR-40 버전). Data · K8s 레포 ci.yml과 같은 흐름이고 이미지는 셋이다.
 #
 #   이미지                                   Dockerfile                    쓰임
 #   ghcr.io/devoops-team/classifier          classifier/Dockerfile         분류기, 온프레 모니터링 클러스터 (ADR-18 · ADR-29, docs/classifier.md)
 #   ghcr.io/devoops-team/dcgm-hostengine     dcgm-hostengine/Dockerfile    dcgm-exporter 사이드카, EKS GPU 노드 (Xid 주입용 엔진, GPU-92)
 #
+#   ghcr.io/devoops-team/classifier-model    classifier-model/Dockerfile   분류 모델 서버, 온프레 모니터링 클러스터 (ADR-45, GPU-191)
+#
+#   classifier-model도 배포 봇을 쓰지 않는다: 매니페스트의 태그를 손으로 올린다(모델 · 서버 코드가 바뀔 때만 새 이미지가 나온다)
 #   dcgm-hostengine은 배포 봇을 쓰지 않는다: EKS 수집 층은 Gitops overlay 없이 이 레포 main을 따라가므로
 #   deploy/eks/dcgm-exporter/daemonset.yaml의 태그를 손으로 올린다. GHCR 패키지는 공개(EKS에 pull secret 없음)
 #
@@ -57,6 +60,7 @@ jobs:
     outputs:
       classifier: ${{ steps.diff.outputs.classifier }}
       hostengine: ${{ steps.diff.outputs.hostengine }}
+      model: ${{ steps.diff.outputs.model }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -68,6 +72,7 @@ jobs:
         run: |
           changed=true
           hostengine=true
+          model=true
           base=""
           if [ "$EVENT" = pull_request ] && git rev-parse -q --verify 'HEAD^2' >/dev/null; then
             base='HEAD^1'      # PR merge ref: 첫 부모 = base 브랜치 끝, 둘째 부모 = PR head
@@ -80,9 +85,11 @@ jobs:
             printf '바뀐 파일:\n%s\n' "$files"
             grep -qE '^(classifier/|schemas/fault-event\.v1\.json$|\.dockerignore$|\.github/workflows/ci\.yml$)' <<<"$files" || changed=false
             grep -qE '^(dcgm-hostengine/|\.github/workflows/ci\.yml$)' <<<"$files" || hostengine=false
+            grep -qE '^(classifier-model/|\.github/workflows/ci\.yml$)' <<<"$files" || model=false
           fi
           echo "classifier=$changed" >> "$GITHUB_OUTPUT"
           echo "hostengine=$hostengine" >> "$GITHUB_OUTPUT"
+          echo "model=$model" >> "$GITHUB_OUTPUT"
           echo "### classifier 이미지 대상: $changed · dcgm-hostengine 이미지 대상: $hostengine" >> "$GITHUB_STEP_SUMMARY"
 
   test:
@@ -100,6 +107,9 @@ jobs:
       - name: test
         working-directory: classifier
         run: python -m pytest -q          # schemas/examples와 같은 판정이 나오는지, 낸 이벤트가 v1 스키마를 통과하는지 포함
+      - name: classifier-model test
+        working-directory: classifier-model
+        run: pip install -r requirements-dev.txt && python -m pytest -q   # HTTP 층만(가짜 판정 함수). 실제 모델은 classifier-model · image가 본다
 
   # 알람 룰 검사 (GPU-284). 룰 문법 · 단위 테스트(deploy/monitoring-cluster/storage/mimir/tests)와 「룰 파일이 ConfigMap에 등록됐는지」를 본다.
   #   로컬의 scripts/deploy-k8s.sh --lint-only가 하던 것 중 룰 부분이다. 이미지 태그는 그 스크립트의 PROMETHEUS_IMAGE와 같게 둔다
@@ -291,6 +301,74 @@ jobs:
         run: |
           docker push --all-tags "$IMAGE" | tee push.log
           echo "### dcgm-hostengine \`${IMAGE}@$(grep -oE 'sha256:[0-9a-f]{64}' push.log | sort -u | head -1)\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # 분류 모델 서버 (ADR-45, GPU-191). 흐름은 dcgm-hostengine과 같다(빌드 한 번 → 점검 → main 릴리스면 그 이미지를 push).
+  #   가중치는 빌드 때 GitHub 릴리스에서 받는다(Dockerfile의 MODEL_RELEASE · 체크섬)
+  model-image:
+    name: classifier-model · image
+    needs: [changes, plan]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/devoops-team/classifier-model
+      LOCAL: devoops/classifier-model:ci
+      BUILD: ${{ needs.changes.outputs.model == 'true' }}
+      PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.release == 'true' && needs.changes.outputs.model == 'true' && vars.VERSION_APP_ID != '' }}
+    steps:
+      - name: 건너뜀 (classifier-model 변경 없음)
+        if: env.BUILD != 'true'
+        run: echo "### classifier-model — 바뀐 파일이 없어 이미지 빌드를 건너뜀" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@v4
+        if: env.BUILD == 'true'
+      - uses: docker/setup-buildx-action@v3
+        if: env.BUILD == 'true'
+      - id: meta
+        if: env.BUILD == 'true'
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.plan.outputs.version }},enable=${{ env.PUSH }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.plan.outputs.version }},enable=${{ env.PUSH }}
+            type=raw,value=main,enable=${{ env.PUSH }}
+            type=sha,prefix=sha-,format=short,enable=${{ env.PUSH }}
+          labels: |
+            org.opencontainers.image.title=classifier-model
+      - name: 이미지 빌드
+        if: env.BUILD == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: classifier-model
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: |
+            ${{ env.LOCAL }}
+            ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=classifier-model
+          cache-to: type=gha,mode=max,scope=classifier-model
+      - name: 이미지 점검
+        if: env.BUILD == 'true'
+        run: |
+          # 실제 모델을 올려 클래스마다 뻔한 줄 하나씩 맞히는지 (가중치 · 토크나이저 · 클래스 순서가 어긋나면 여기서 틀린다)
+          docker run --rm --read-only --tmpfs /tmp -e PYTHONPATH=/app -v "$PWD/classifier-model/tools:/tools:ro" "$LOCAL" python /tools/smoke.py
+          test "$(docker run --rm "$LOCAL" id -u)" = "1000"
+          echo "### classifier-model 크기 $(docker image inspect "$LOCAL" --format '{{.Size}}' | numfmt --to=iec)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Log in to GHCR
+        if: env.PUSH == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: GHCR push (점검한 이미지 그대로)
+        if: env.PUSH == 'true'
+        run: |
+          docker push --all-tags "$IMAGE" | tee push.log
+          echo "### classifier-model \`${IMAGE}@$(grep -oE 'sha256:[0-9a-f]{64}' push.log | sort -u | head -1)\`" >> "$GITHUB_STEP_SUMMARY"
 
   # push한 이미지를 Gitops overlay에 반영한다 (ADR-23). 바꾸는 것은 overlay의 images 항목(newTag · digest)과
   #   원격 base ?ref= 태그다 (base-ref, GPU-212). 태그는 release job이 만들므로 그 뒤에 돈다.

@@ -1,0 +1,8 @@
+# 학습 이미지(Data trainer/Dockerfile)와 같은 버전으로 고정한다. 추론은 CPU라 torch는 CPU 빌드
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.5.1
+transformers==4.48.3
+tokenizers==0.21.0
+safetensors==0.4.5
+fastapi>=0.115,<1
+uvicorn>=0.30,<1

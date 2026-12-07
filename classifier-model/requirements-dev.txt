@@ -1,0 +1,4 @@
+# HTTP 층 테스트는 가짜 판정 함수로 돈다 → torch · transformers 없이 실행한다
+fastapi>=0.115,<1
+pytest>=8,<9
+httpx>=0.27,<1
