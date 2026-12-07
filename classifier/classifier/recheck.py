@@ -173,7 +173,7 @@ class Handler:
         new_event_id = None
         if outcome == ACCEPTED:
             try:
-                new_event_id = self.investigate(r, now)
+                new_event_id = self.investigate(r, now) or None
                 outcome = PUBLISHED if new_event_id else NO_EVIDENCE
             except LookupFailed as e:
                 outcome = LOOKUP_FAILED
@@ -189,7 +189,7 @@ class Handler:
         if outcome in RESULT_CODES:
             try:
                 self.results.publish(r, outcome, now, new_event_id)
-            except RuntimeError as e:   # 새 사건은 이미 나갔을 수 있다. 결과만 못 알린 것이고 Admin에는 요청이 만료로 보인다
-                log("recheck.result_failed", request_id=r.request_id, outcome=outcome, reason=str(e))
+            except Exception as e:      # 새 사건은 이미 나갔을 수 있다. 결과만 못 알린 것이고 Admin에는 요청이 만료로 보인다
+                log("recheck.result_failed", request_id=r.request_id, outcome=outcome, reason=repr(e))
                 self.count("result_failed")
         return outcome

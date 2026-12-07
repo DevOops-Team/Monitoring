@@ -224,7 +224,18 @@ def test_handler_answers_nothing_for_filtered_requests():
     assert len(producer.sent) == 1 and counts == ["no_evidence", *outcomes]
 
 
-def test_handler_survives_result_delivery_failure():
-    h, _, counts = handler(lambda r, now: None, producer=FakeProducer(error="broker down"))
+class FullProducer(FakeProducer):
+    def produce(self, *args, **kwargs):
+        raise BufferError("queue full")     # confluent-kafka가 보낼 자리가 없을 때 내는 예외
+
+
+@pytest.mark.parametrize("producer", [FakeProducer(error="broker down"), FullProducer()])
+def test_handler_survives_result_delivery_failure(producer):
+    h, _, counts = handler(lambda r, now: None, producer=producer)
     assert h.handle(ENVELOPE, NOW) == recheck.NO_EVIDENCE
     assert counts == ["no_evidence", "result_failed"]
+
+
+def test_handler_treats_empty_event_id_as_no_evidence():
+    h, producer, _ = handler(lambda r, now: "")
+    assert h.handle(ENVELOPE, NOW) == recheck.NO_EVIDENCE and result_codes(producer) == ["no_evidence"]
