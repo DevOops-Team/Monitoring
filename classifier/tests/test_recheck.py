@@ -266,3 +266,35 @@ def test_investigator_nothing_found_is_no_evidence():
 def test_investigator_cannot_tell_is_lookup_failed(find, republish):
     with pytest.raises(recheck.LookupFailed):
         recheck.investigator(find, republish)(REQUEST, NOW)
+
+
+# ---------- 재시작 뒤: 재조회로 이미 낸 사건의 요청은 다시 받지 않는다 ----------
+def published_fault(**payload):
+    return {"source": "classifier", "type": "fault.detected", "occurred_at": "2026-12-07T06:29:00Z",
+            "payload": {"event_id": "4bf92f3577b34da6a3ce929d0e0e4736", "recheck_request_id": REQUEST.request_id,
+                        "source_event_id": REQUEST.source_event_id, **payload}}
+
+
+def test_restored_recheck_event_makes_its_request_a_duplicate():
+    box = inbox()
+    box.restore(published_fault())
+    assert box.accept(ENVELOPE, NOW)[0] == recheck.DUPLICATE
+    assert box.accept(envelope(request_id="another"), NOW)[0] == recheck.ACCEPTED
+
+
+def test_restore_ignores_ordinary_and_foreign_events():
+    box = inbox()
+    ordinary = published_fault()
+    del ordinary["payload"]["recheck_request_id"], ordinary["payload"]["source_event_id"]
+    for e in (ordinary, {**published_fault(), "source": "someone-else"}, {**published_fault(), "occurred_at": "어제"},
+              {"source": "classifier", "payload": None}):
+        box.restore(e)
+    assert box.accept(ENVELOPE, NOW)[0] == recheck.ACCEPTED
+
+
+def test_restored_request_is_forgotten_after_the_ttl():
+    box = inbox()
+    box.restore(published_fault())      # 06:29에 냈다 → 06:44까지 기억
+    box.accept(envelope(request_id="later", expires_at=int((NOW + timedelta(hours=1)).timestamp())),
+               NOW + timedelta(minutes=15))
+    assert list(box._seen) == [("fault-example-01", "later")]

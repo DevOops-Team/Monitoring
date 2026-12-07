@@ -11,7 +11,7 @@ import json
 import re
 import threading
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from .event import Context, iso_z
@@ -44,6 +44,9 @@ class LookupFailed(Exception):
 
 # (요청, 지금) → 새로 낸 gpu.fault의 event_id. 근거를 못 찾았으면 None, 조회가 실패했으면 LookupFailed
 Investigate = Callable[["Request", datetime], "str | None"]
+
+# 요청이 유효한 시간. Backend가 요청마다 expires_at에 넣는 값과 같다(recheckTTL). 시작할 때 되읽는 범위로 쓴다
+TTL = timedelta(minutes=15)
 
 # 조회식(PromQL · LogQL)에 들어가는 값이라 모양을 좁게 받는다
 _NAME = re.compile(r"^[A-Za-z0-9]([-A-Za-z0-9_.]{0,251}[A-Za-z0-9])?$")
@@ -95,6 +98,23 @@ class Inbox:
         self.lifecycle = lifecycle
         self._lock = threading.Lock()
         self._seen: dict[tuple[str, str], datetime] = {}    # (source_event_id, request_id) → expires_at
+
+    def restore(self, envelope: dict[str, Any]) -> None:
+        """시작할 때 Kafka gpu.fault에서 읽은 사건 1건. 재조회로 낸 사건이면 그 요청을 이미 받은 것으로 기억한다.
+        요청 토픽도 최근 TTL만큼 되읽으므로, 이것이 없으면 재시작 뒤 같은 요청으로 같은 사건을 또 낸다.
+        사건을 내지 않고 끝난 요청(근거 없음 등)은 되살리지 않는다: 다시 조사해도 사건은 나가지 않는다."""
+        e = envelope.get("payload")
+        if envelope.get("source") != SOURCE or not isinstance(e, dict):
+            return
+        key = (e.get("source_event_id"), e.get("recheck_request_id"))
+        if not all(isinstance(k, str) for k in key):
+            return
+        try:
+            at = datetime.fromisoformat(str(envelope.get("occurred_at")).replace("Z", "+00:00"))
+        except ValueError:
+            return
+        with self._lock:
+            self._seen[key] = at + TTL
 
     def accept(self, envelope: dict[str, Any], now: datetime) -> tuple[str, Request | None]:
         try:

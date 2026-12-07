@@ -389,4 +389,9 @@ Pod 2개가 서로 다른 노드에 뜨고, 쿠버네티스 Lease `classifier`�
 
 payload 공통 필드: `request_id` · `source_event_id` · `action`(`recheck_fault`) · `result_code`. 결과를 못 보내면 로그 `recheck.result_failed`만 남긴다(새 사건은 이미 나갔을 수 있어 다시 처리하지 않는다). Admin에는 그 요청이 만료로 보인다.
 
-**아직 연결하지 않았다.** 요청 · 결과 토픽 이름이 정해지지 않았고(Backend 쪽 `HOLD_EVIDENCE_REQUEST_TOPIC`), 토픽을 읽는 연결과 배포 설정은 다음 변경이다. 그 전까지 이 코드는 어디에서도 불리지 않는다.
+**켜기와 재시작** (`app.py`). 환경 변수 `RECHECK_REQUEST_TOPIC` · `RECHECK_RESULT_TOPIC`이 둘 다 있어야 켜진다. 둘 다 없으면 꺼져 있고(기본), 하나만 있거나 `KAFKA_BOOTSTRAP` · `MIMIR_URL`이 없으면 시작하지 않는다. 토픽 이름은 Backend의 `HOLD_EVIDENCE_REQUEST_TOPIC`과 맞춘다. 배포 매니페스트에는 아직 넣지 않았다.
+
+- 요청은 대장만 읽는다. 대장이 되어 기억 복원(7절)이 끝나면 **따로 스레드에서** 요청 토픽을 읽기 시작한다. 알람 처리를 기다리게 하지 않는다: 밀린 요청은 조사에 시간이 걸리고, 토픽이 아직 없을 수도 있다
+- 읽기 시작에 실패하면(토픽 없음 · 브로커 접속 불가) 로그 `recheck.reader_failed`만 남기고 재조회 없이 돈다. 알람 처리에는 영향이 없다. 다시 읽으려면 Pod를 다시 띄운다
+- 시작할 때 요청 토픽의 최근 15분(요청 유효 시간)을 되읽는다. 대장이 바뀌는 사이에 온 요청을 놓치지 않으려는 것이다. 그 사이 이미 사건을 낸 요청은 `gpu.fault` 복원 때 사건의 `recheck_request_id`로 알아보고 다시 받지 않는다. 사건 없이 끝난 요청(근거 없음 등)은 한 번 더 조사하지만 사건은 나가지 않고, 결과만 같은 `event_id`로 한 번 더 나간다
+- 지표 `classifier_recheck_requests_total{outcome}`: `published` · `no_evidence` · `lookup_failed` · `execution_inactive` · `expired` · `duplicate` · `not_ours` · `invalid` · `result_failed`(결과를 못 보냄). 로그 `recheck`(요청마다) · `recheck.enabled` · `recheck.reader`
