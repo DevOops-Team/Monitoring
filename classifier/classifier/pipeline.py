@@ -99,8 +99,9 @@ class Pipeline:
         self.invalid = Counter("classifier_events_invalid", "스키마 검증 실패로 내지 않은 이벤트", registry=self.registry)
         self.published = Counter("classifier_events_published", "발행한 이벤트",
                                  ["type", "category", "action"], registry=self.registry)
-        self.model_verdicts = Counter("classifier_model_verdicts", "모델이 답한 종료 사건 (판정 표의 category · 모델의 category). 기록만 한다",
-                                      ["rule", "model"], registry=self.registry)
+        self.model_verdicts = Counter("classifier_model_verdicts",
+                                      "모델이 답한 종료 사건 (판정 표의 category · 모델의 category · 줄 밖의 단서로 본 답). 기록만 한다",
+                                      ["rule", "model", "clue"], registry=self.registry)
         self.model_failed = Counter("classifier_model_failed", "모델의 답을 못 받은 종료 사건 (판정 · 발행과는 무관)",
                                     registry=self.registry)
         self.trace_failed = Counter("classifier_trace_export_failed", "보내지 못한 trace (판정 · 발행과는 무관)",
