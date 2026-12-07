@@ -353,3 +353,58 @@ def test_model_url_needs_loki_and_turns_recording_on(monkeypatch):
     assert pipeline_from_env()[0].model is None
     monkeypatch.setenv("LOKI_URL", "http://127.0.0.1:9")
     assert pipeline_from_env()[0].model is not None
+
+
+# ---------- HOLD 증거 재조회 켜기 (GPU-365) ----------
+from prometheus_client import generate_latest  # noqa: E402
+
+
+def test_recheck_is_off_by_default(monkeypatch):
+    for name in ("KAFKA_BOOTSTRAP", "RECHECK_REQUEST_TOPIC", "RECHECK_RESULT_TOPIC"):
+        monkeypatch.delenv(name, raising=False)
+    pipeline, _ = pipeline_from_env()
+    assert b"classifier_recheck_requests" not in generate_latest(pipeline.registry)
+
+
+@pytest.mark.parametrize("env", [
+    {"RECHECK_REQUEST_TOPIC": "req"},                                               # 결과 토픽이 없다
+    {"RECHECK_RESULT_TOPIC": "res"},
+    {"RECHECK_REQUEST_TOPIC": "req", "RECHECK_RESULT_TOPIC": "res"},                # Kafka · Mimir가 없다
+    {"RECHECK_REQUEST_TOPIC": "req", "RECHECK_RESULT_TOPIC": "res", "MIMIR_URL": "http://127.0.0.1:9"},
+])
+def test_half_configured_recheck_does_not_start(monkeypatch, env):
+    for name in ("KAFKA_BOOTSTRAP", "MIMIR_URL", "RECHECK_REQUEST_TOPIC", "RECHECK_RESULT_TOPIC"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(RuntimeError, match="재조회"):
+        pipeline_from_env()
+
+
+def test_recheck_from_env_wires_lookup_publish_and_counter(monkeypatch):
+    from classifier import recheck
+    from classifier.app import recheck_from_env
+    from classifier.enrich import Enricher
+    from classifier.intended import Lifecycle
+    monkeypatch.setenv("RECHECK_REQUEST_TOPIC", "req")
+    monkeypatch.setenv("RECHECK_RESULT_TOPIC", "res")
+    sent = []
+
+    class Producer:
+        def produce(self, topic, *, key, value, headers, on_delivery):
+            sent.append((topic, json.loads(value)))
+            on_delivery(None, None)
+
+        def flush(self, timeout):
+            return 0
+
+    pipeline = Pipeline(Rules.load(), Publisher(Producer(), "abc1234"), lambda s: None, Lifecycle())
+    topic, inbox, handler = recheck_from_env(pipeline, Enricher(lambda expr, at=None: []), Producer(), pipeline.lifecycle)
+    assert topic == "req"
+    now = datetime.now(timezone.utc)
+    request = {"type": recheck.REQUEST_TYPE, "cluster": "eks-a", "job_id": "abc12345", "generation": 2,
+               "payload": {"action": recheck.ACTION, "request_id": "r1", "source_event_id": "e1",
+                           "expires_at": now.timestamp() + 900}}
+    assert handler.handle(request, now) == recheck.NO_EVIDENCE      # 가짜 Mimir는 아무것도 모른다
+    assert [(t, e["payload"]["result_code"]) for t, e in sent] == [("res", "no_evidence")]
+    assert b'classifier_recheck_requests_total{outcome="no_evidence"} 1.0' in generate_latest(pipeline.registry)

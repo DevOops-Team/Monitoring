@@ -122,3 +122,15 @@ def test_stdout_producer(capsys):
     Publisher(StdoutProducer(), "dev").publish(make(signal()), dedup.NEW, NOW)
     out = json.loads(capsys.readouterr().out)
     assert (out["topic"], out["key"], out["value"]["type"]) == ("gpu.fault", "ip-10-0-1-23", "fault.detected")
+
+
+# ---------- HOLD 증거 재조회로 낸 사건의 추적 필드 (GPU-365) ----------
+def test_recheck_fields_are_optional_and_come_together():
+    event = make(signal())
+    validate(event)                                                         # 없어도 된다(알람으로 낸 사건)
+    validate({**event, "recheck_request_id": "0132e2d2-bb81-4222-8f8a-9a4060904c5d", "source_event_id": "fault-example-01"})
+    for broken in ({"recheck_request_id": "0132e2d2"}, {"source_event_id": "fault-example-01"},     # 하나만 있음
+                   {"recheck_request_id": "", "source_event_id": "fault-example-01"},
+                   {"recheck_request_id": "a b", "source_event_id": "fault-example-01"}):
+        with pytest.raises(InvalidEvent):
+            validate({**event, **broken})

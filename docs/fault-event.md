@@ -21,7 +21,7 @@
 
 ## 2. 필드
 
-모든 필드는 필수다. 해당 없는 값은 빼지 않고 `null`로 보낸다 (DB 컬럼이 항상 같도록).
+「(선택)」이라고 적은 필드 말고는 모두 필수다. 해당 없는 값은 빼지 않고 `null`로 보낸다 (DB 컬럼이 항상 같도록).
 
 | 필드 | 타입 | 뜻 |
 |---|---|---|
@@ -43,6 +43,7 @@
 | `confidence` | 0~1 | 분류 확신도. Xid 하나로 원인 확정 불가(NVIDIA 공식 입장)라서 둠 |
 | `suggested_action` | enum | 아래 3절 8개 |
 | `straggler_evidence` | 객체 (선택) | 스트래글러 판정 근거. `category: straggler`일 때만 넣는다. `duration_seconds`(느린 상태가 이어진 시간) · `cause_node`(원인 노드, **이벤트의 `node`와 같은 값** — 스키마로는 못 막아서 분류기 테스트로 검증) · `estimated_gain_seconds`(순절감 = 그대로 둘 때 손해 − 이전 비용 C, 음수 가능). 시간은 전부 **정수 초**. 필드 이름은 컨트롤러 FSDP-002와 같다 |
+| `recheck_request_id` · `source_event_id` | 문자열 (선택, 둘이 항상 같이) | **HOLD 증거 재조회로 낸 사건에만 있다**(2026-12-07 GPU-365, 한송이 확인). 운영자가 Admin에서 HOLD 사건의 증거 재조회를 요청하면(`recovery.evidence_recheck_requested`, `action: recheck_fault`) 분류기가 그 작업 · 세대의 실패를 다시 조사해 새 사건을 낸다. `recheck_request_id` = 그 요청의 `request_id`, `source_event_id` = 요청이 가리킨 원본 사건의 ID(`gpu.fault`의 `event_id`일 수도, `job.failed`의 ID일 수도 있다). **추적용이다.** 다른 필드의 뜻과 컨트롤러의 판단은 알람으로 낸 사건과 같다. 알람으로 낸 사건에는 두 필드가 없다(null로도 보내지 않는다) — `docs/classifier.md` 9절 |
 
 스키마가 강제하는 규칙 두 개:
 
@@ -50,6 +51,7 @@
 - `category: site`면 `node` · `gpu_uuid`는 null
 - `category: straggler` + `suggested_action: evacuate_preemptive`면 `straggler_evidence` 필수, `duration_seconds` ≥ 180 · `estimated_gain_seconds` ≥ 1 (ADR-37, 컨트롤러 조건과 같은 값. 2026-12-02에 600 → 180, GPU-296)
 - `straggler_evidence`는 `category: straggler`에만 허용. `hold`에는 값 제한 없이 넣을 수 있다(HOLD 이유 확인용)
+- `recheck_request_id`와 `source_event_id`는 둘 다 있거나 둘 다 없어야 한다
 - `dedup_key`는 `대상|코드|10자리 epoch 초` 형식만 허용 (ISO 시각 문자열 금지: `…11Z`와 `…11.000Z`가 다른 키가 되는 것 방지)
 
 ### 2.1 중복 처리 규칙
@@ -83,6 +85,7 @@
 - **한 작업의 랭크들이 같이 죽은 경우**(2026-12-01 GPU-220): Pod 종료 사건의 대상은 Pod라 키가 랭크마다 다르지만, 같은 `job_id` · `generation`에 같은 `suggested_action`의 종료 사건(`source: pod`)을 이미 냈으면 둘째부터는 내지 않는다. 그 전에는 랭크 수만큼 나갔다(컨트롤러 거절 카운터도 작업당 2). action이 다르면(한 랭크만 메모리 부족 등) 각각 나간다
 - 키는 같고 action이 바뀌었으면 **새 `event_id`로** 보낸다(재판정 `fault.reclassified`, `dedup_key`는 그대로). 컨트롤러는 새 사건으로 받고, 실제로 새 복구를 시작할지는 그때의 실행 세대와 펜싱 상태를 보고 정한다 (예: 08 `hold` → 01 `isolate_migrate`)
 - 단, **이미 낸 조치를 `hold`로 낮추는 재판정은 내지 않는다.** `hold`는 「확인하지 못했다」는 뜻이라 먼저 낸 판정보다 아는 것이 많지 않다(2026-12-07 실제 스팟 회수: 예고 알람이 다시 왔을 때 노드가 이미 내려가는 중이라 수집 경로를 확인하지 못했고, 그 `hold`가 진행 중이던 이전을 멈췄다 — GPU-219)
+- **HOLD 증거 재조회로 낸 사건은 이 규칙을 건너뛴다**(2026-12-07 GPU-365): 같은 실패로 이미 낸 사건이 있고 `suggested_action`이 같아도 **새 `event_id`로** 낸다. 운영자가 다시 조사하라고 한 것이기 때문이다. `dedup_key`는 같은 실패의 먼저 낸 사건과 같고(측정 뷰는 한 건으로 센다), 봉투 type은 `fault.detected`다. 같은 요청을 두 번 처리하지 않는 것은 분류기가 `(source_event_id, request_id)`로 한다. `hold`로는 내지 않는다
 
 ## 3. suggested_action → 컨트롤러 동작
 

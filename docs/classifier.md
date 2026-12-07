@@ -339,3 +339,59 @@ Pod 2개가 서로 다른 노드에 뜨고, 쿠버네티스 Lease `classifier`�
 - [ ] (나) 알람이 한꺼번에 몰릴 때(GPU-344): 알람 하나를 잠금 하나 안에서(조회 → 판정 → 발행) 처리하므로 한 번에 한 건이다. kind 시험(12/02, `scripts/classifier-burst-kind.sh`)에서 동시 30건까지 누락 · 중복은 없었고, 지연은 건수 × 한 건 처리 시간(조회 약 3번)이었다. 운영 실사건의 한 건 처리는 0.02 ~ 0.07초라 평소에는 15건 동시여도 약 1초지만, Mimir 조회가 1초 느려지면 15건의 마지막 사건이 약 80초에 나간다. **고칠지(조회를 잠금 밖으로)는 EKS가 켜진 상태에서 조회 부하(k6)를 걸고 분류기의 조회 시간을 실측한 뒤 정한다.** 값은 `docs/measurements/2026-12-02-classifier-burst.md`
 - [ ] (김현수) `job.lifecycle` 토픽 보존 기간, rank별 종료 사유 `job.trainer_exited` 도입 여부
 - [x] (나) 종료 코드 75 무시 삭제(11/25, GPU-223): trainer(GPU-244) · Backend jobspec에서 75가 없어져 판정 표 `ignore.exit_code`를 `[0]`으로, 3.1절 · fault-event.md 「이벤트를 만들지 않는 종료」도 고침
+
+## 9. HOLD 증거 재조회 (2026-12-07, GPU-365)
+
+알람이 아니라 **요청**으로 움직이는 유일한 길이다. 운영자가 Admin 화면에서 HOLD 사건의 「증거 재조회」를 누르면 Backend가 요청 토픽에 봉투 1건을 내고(Backend #59), 분류기가 그 작업 · 세대의 실패를 다시 조사한다. 계약은 한송이와 2026-12-07에 맞췄다.
+
+**받는 것.** type `recovery.evidence_recheck_requested`이면서 `payload.action`이 `recheck_fault`인 것만. 배치 · init 재확인(`recheck_placement` · `recheck_init`)은 다른 서비스 몫이라 건드리지 않는다. Backend가 이 조치를 내는 HOLD 사유는 둘이다.
+
+| HOLD 사유 | 뜻 |
+|---|---|
+| `unclassified_job_failure` | `job.failed`가 왔는데 컨트롤러가 300초를 기다려도 맞는 분류기 사건이 없었다 |
+| `old_placement_mismatch` | 분류기 사건의 세대 · 클러스터 · 노드가 컨트롤러의 배치 기록(그 세대의 `active_nodes`)과 안 맞는다 |
+
+쓰는 값: 봉투의 `cluster` · `job_id` · `generation`(= 확인할 원래 세대), payload의 `request_id` · `source_event_id` · `expires_at`(Unix 초). `source_event_id`는 `job.failed`의 ID일 수도 있어 **조회 키로 쓰지 않는다.** payload의 `node`도 쓰지 않는다 — 그 값이 틀려서 온 요청일 수 있다.
+
+**거르기** (`recheck.py` `Inbox`). 조사 전에 순서대로 본다.
+
+| 경우 | 처리 | 결과 토픽 |
+|---|---|---|
+| 다른 type · 다른 action | 버림 | 안 냄 |
+| 값이 없거나 모양이 틀림(작업 ID · 클러스터 등은 조회식에 들어가므로 좁게 받는다) | 버림 | 안 냄 |
+| `expires_at`이 지남 | 버림. Backend가 이미 만료로 본다 | 안 냄 |
+| 같은 `(source_event_id, request_id)`를 이미 받음 | 버림 | 안 냄 |
+| 그 세대가 끝났다(세대가 올랐거나 `job.cancelled` · `job.fenced`) | 조사하지 않음 | `execution_inactive` |
+
+`job.lifecycle`을 못 읽고 있으면 마지막 줄을 못 거르고 조사한다. 새 사건이 나가도 복구 여부는 컨트롤러가 다시 확인한다.
+
+**조사** (`enrich.py` `failed_execution` → `pipeline.py` `republish`). 두 HOLD 사유 모두 같은 방법이다.
+
+1. 그 작업 · 세대의 Pod가 그 클러스터에 있었나(KSM `kube_pod_labels`, 최근 24시간). 없으면 근거 없음
+2. 실패 시각을 찾는다: trainer가 `Completed`가 아닌 사유로 끝난 시각(룰 `FailoverPodExit`과 같은 근거)과 관리 클러스터 JobSet이 Failed가 된 시각(룰 `FailoverJobFailed`와 같은 근거) 가운데 이른 쪽. 둘 다 없으면 근거 없음
+3. 작업 실패 알람이 왔을 때와 같은 원인 조회(3.3절: 실패 줄의 노드 · 메모리 부족 · 코드 오류 · 쫓겨남 · 재조정)를 **지금이 아니라 실패 시각 기준으로** 돌린다
+4. 같은 판정 표로 판정해 새 `event_id`로 `gpu.fault`를 낸다. 사건에 `recheck_request_id` · `source_event_id`가 실린다(fault-event.md 2절)
+
+- 노드는 그 실행의 로그 · Pod에서 나온 것만 싣는다. 「세대 1이 node-a에 있었다」는 것만으로 노드를 바꾸지 않는다
+- 중복 제거를 건너뛴다. `dedup_key`는 같은 실패의 먼저 낸 사건과 같다(fault-event.md 2.1절)
+- 그때 수집 경로가 죽어 있었으면(`collector_healthy: false`) 판정이 `hold`가 된다. 이 사건은 내지 않는다: 확인하지 못했다는 사건을 또 보내도 HOLD는 그대로다
+- 24시간보다 오래된 실패는 찾지 않는다. 그보다 오래되면 그 작업이 중단 · 펜싱됐는지도 모른다(`job.lifecycle` 기억이 24시간, 7절)
+- **종료형 장애만 다시 찾는다.** 원본이 Xid 같은 하드웨어 사건이었어도 재조회로 나가는 것은 작업 실패 사건(`source: pod`)이다
+
+**결과.** 조사했거나 끝난 세대였으면, 새 사건을 냈든 안 냈든 결과 토픽에 type `recovery.evidence_recheck_result` 1건을 낸다. 봉투는 요청과 같은 형식(`source: classifier`, 파티션 키 `job_id`)이고 `event_id`는 `hold-recheck-result/<source_event_id>/<request_id>`로 요청마다 고정이다.
+
+| `payload.result_code` | 뜻 | `payload.new_event_id` |
+|---|---|---|
+| `published` | 그 실행의 실패를 확인했고 새 `gpu.fault`를 냈다 | 그 사건의 `event_id` |
+| `no_evidence` | 조회는 됐는데 그 실행의 Pod나 실패 흔적이 없다 | 없음 |
+| `lookup_failed` | 판단하지 못했다: Mimir 조회 실패 · 그때 수집 경로가 죽어 있었음 · `gpu.fault` 발행 실패 | 없음 |
+| `execution_inactive` | 그 세대는 끝났다(세대가 올랐거나 사용자 중단 · 펜싱) | 없음 |
+
+payload 공통 필드: `request_id` · `source_event_id` · `action`(`recheck_fault`) · `result_code`. 결과를 못 보내면 로그 `recheck.result_failed`만 남긴다(새 사건은 이미 나갔을 수 있어 다시 처리하지 않는다). Admin에는 그 요청이 만료로 보인다.
+
+**켜기와 재시작** (`app.py`). 환경 변수 `RECHECK_REQUEST_TOPIC` · `RECHECK_RESULT_TOPIC`이 둘 다 있어야 켜진다. 둘 다 없으면 꺼져 있고(기본), 하나만 있거나 `KAFKA_BOOTSTRAP` · `MIMIR_URL`이 없으면 시작하지 않는다. 토픽 이름은 Backend의 `HOLD_EVIDENCE_REQUEST_TOPIC`과 맞춘다. 배포 매니페스트에는 아직 넣지 않았다.
+
+- 요청은 대장만 읽는다. 대장이 되어 기억 복원(7절)이 끝나면 **따로 스레드에서** 요청 토픽을 읽기 시작한다. 알람 처리를 기다리게 하지 않는다: 밀린 요청은 조사에 시간이 걸리고, 토픽이 아직 없을 수도 있다
+- 읽기 시작에 실패하면(토픽 없음 · 브로커 접속 불가) 로그 `recheck.reader_failed`만 남기고 재조회 없이 돈다. 알람 처리에는 영향이 없다. 다시 읽으려면 Pod를 다시 띄운다
+- 시작할 때 요청 토픽의 최근 15분(요청 유효 시간)을 되읽는다. 대장이 바뀌는 사이에 온 요청을 놓치지 않으려는 것이다. 그 사이 이미 사건을 낸 요청은 `gpu.fault` 복원 때 사건의 `recheck_request_id`로 알아보고 다시 받지 않는다. 사건 없이 끝난 요청(근거 없음 등)은 한 번 더 조사하지만 사건은 나가지 않고, 결과만 같은 `event_id`로 한 번 더 나간다
+- 지표 `classifier_recheck_requests_total{outcome}`: `published` · `no_evidence` · `lookup_failed` · `execution_inactive` · `expired` · `duplicate` · `not_ours` · `invalid` · `result_failed`(결과를 못 보냄). 로그 `recheck`(요청마다) · `recheck.enabled` · `recheck.reader`
