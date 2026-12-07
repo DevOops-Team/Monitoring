@@ -194,8 +194,8 @@ Pod 종료 · 작업 실패 사건을 발행한 뒤, 분류기는 모델 서버(
 | 모델 | ModernBERT-base 미세조정. 로그 한 줄 → 원인 `app` · `infra` · `network`, 평범한 줄 `none`, 원인이 아닌 줄 `symptom`(12/07 v3부터). 가중치는 릴리스 `classifier-model-<작업 ID>`에 첨부하고 이미지 빌드 때 받는다 |
 | 보내는 줄 | 그 작업 · 세대의 학습 Pod(컨테이너 전부) 로그에서 신호 시각 앞 10분 ~ 뒤 1분의 끝 60줄. `normalize()`를 거쳐 같은 줄은 한 번만 |
 | 작업 하나의 답 | 원인이라고 답한 줄 중 확신이 가장 높은 것. 평범한 줄 · 증상 줄 · 확신 0.6 미만은 고르지 않는다. 고를 줄이 없으면 `none`(= 모델은 원인을 모른다) |
-| 남는 것 | 로그 `model.verdict`(`rule_category` · `rule_action` · `model_category` · `confidence` · `line` · `model`) · 지표 `classifier_model_verdicts_total{rule, model}` · 실패는 `classifier_model_failed_total`과 로그 `model.failed` |
-| 판정을 막지 않는다 | 발행이 끝난 뒤 큐(100건)에 넣고 별도 스레드가 Loki 조회(3초) · 모델 요청(5초)을 한다. 실패하면 버린다 |
+| 남는 것 | 로그 `model.verdict`(`rule_category` · `rule_action` · `model_category` · `confidence` · `line` · `model` · `ask_seconds`) · 지표 `classifier_model_verdicts_total{rule, model}` · 실패는 `classifier_model_failed_total`과 로그 `model.failed` |
+| 판정을 막지 않는다 | 발행이 끝난 뒤 큐(100건)에 넣고 별도 스레드가 Loki 조회(3초) · 모델 요청(30초)을 한다. 실패하면 버린다. 모델 요청은 5초였는데 실제 작업의 50줄에 9.5초가 걸려 실제 사건마다 시간 초과였다(12/07 주입 3건). 걸린 시간은 `ask_seconds`로 남긴다 — 조치에 연결할 때는 발행을 늦추지 않게 다시 줄인다 |
 | 끄기 | `MODEL_URL` 또는 `LOKI_URL`이 없으면 아무것도 안 한다(kind에는 모델 서버가 없다) |
 | 모델 바꾸기 | `classifier-model/tools/export_model.py` → 새 릴리스에 첨부 → `classifier-model/Dockerfile`의 `MODEL_RELEASE` · 체크섬 → 새 이미지가 나온 뒤 `deploy/monitoring-cluster/classifier/model.yaml`의 태그를 손으로 올린다(배포 봇 없음) |
 

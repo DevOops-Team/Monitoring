@@ -12,6 +12,7 @@ import json
 import queue
 import re
 import threading
+import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -66,7 +67,8 @@ def loki_tail(base_url: str, timeout: float = 3.0) -> Tail:
     return tail
 
 
-def http_ask(base_url: str, timeout: float = 5.0) -> Ask:
+def http_ask(base_url: str, timeout: float = 30.0) -> Ask:
+    # 30초: 실제 작업의 50줄에 9.5초가 걸렸다(12/07, CPU). 5초로는 실제 사건마다 시간 초과였다. 별도 스레드라 발행은 기다리지 않는다
     url = base_url.rstrip("/") + "/predict"
 
     def ask(lines: list[str]) -> tuple[str, list[tuple[str, float]]]:
@@ -149,6 +151,7 @@ class Answer:
     clue: str = UNKNOWN     # 줄 밖의 단서로 본 답(killed · network · exception · unknown)
     codes: str = ""         # 랭크별 종료 코드 「0:-6 1:-9」
     stalled: float | None = None    # 마지막으로 step이 오른 뒤 신호까지(초)
+    ask_seconds: float = 0.0        # 모델 요청에 걸린 시간(초)
 
 
 class Recorder:
@@ -185,13 +188,15 @@ class Recorder:
         if not lines:
             self.on_fail("no_lines", a)
             return
+        started = time.monotonic()
         model, results = self.ask(lines)
+        took = time.monotonic() - started
         if len(results) != len(lines) or any(category not in CATEGORIES for category, _ in results):
             raise ValueError("모델 응답이 약속과 다르다")
         category, confidence, line = pick(lines, results)
         codes, stalled = self._clues(a, query)
         self.on_answer(Answer(a, model[:64], category, confidence, line and line[:LINE_CHARS], len(lines),
-                              clue(codes, stalled), " ".join(f"{r}:{c}" for r, c in sorted(codes.items())), stalled))
+                              clue(codes, stalled), " ".join(f"{r}:{c}" for r, c in sorted(codes.items())), stalled, round(took, 2)))
 
     def _clues(self, a: Asked, query: str) -> tuple[dict[int, int], float | None]:
         """종료 코드와 멈춘 시간. 못 읽으면 모르는 값으로 둔다(모델의 답은 그대로 기록한다)."""
