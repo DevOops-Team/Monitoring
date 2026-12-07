@@ -1,4 +1,5 @@
 """모델 기록 (ADR-45, GPU-191): 종료 사건의 로그 끝부분을 모델에 보내고 답을 기록만 한다."""
+import json
 import threading
 from datetime import datetime, timedelta, timezone
 
@@ -27,8 +28,11 @@ def test_judge_reads_the_whole_job_and_sends_normalized_distinct_lines():
     seen = {}
 
     def tail(query, start, end, limit):
+        if "|=" in query:       # 단서 조회(실패 줄 · 진행 줄)는 이 시험에서 비워 둔다
+            return []
         seen.update(query=query, start=start, end=end, limit=limit)
-        return ["2026-12-04T09:00:01Z step 10", "2026-12-04T09:00:02Z step 10", "", "init.download_failed (403) Forbidden"]
+        return [("p", "2026-12-04T09:00:01Z step 10"), ("p", "2026-12-04T09:00:02Z step 10"), ("p", ""),
+                ("p", "init.download_failed (403) Forbidden")]
 
     def ask(lines):
         seen["lines"] = lines
@@ -62,7 +66,7 @@ def test_a_failed_request_is_reported_and_the_thread_keeps_going():
         done.set()
         return "m1", [("none", 0.9)]
 
-    r, answers, failures = recorder(lambda *a: ["x"], ask)
+    r, answers, failures = recorder(lambda *a: [("p", "x")], ask)
     r.submit(ASKED)
     r.submit(ASKED)
     assert done.wait(2)
@@ -81,14 +85,14 @@ def test_full_queue_drops_without_waiting():
 
 def test_an_answer_outside_the_known_classes_is_a_failure():
     """모델의 category는 지표 라벨이 된다. 모르는 값 · 개수가 안 맞는 응답은 기록하지 않는다."""
-    r, answers, failures = recorder(lambda *a: ["x"], lambda lines: ("m1", [("whatever", 0.9)]))
+    r, answers, failures = recorder(lambda *a: [("p", "x")], lambda lines: ("m1", [("whatever", 0.9)]))
     r.submit(ASKED)
     r.queue.join()
     assert answers == [] and "약속과 다르다" in failures[0][0]
 
 
 def test_recorded_line_is_cut():
-    r, answers, _ = recorder(lambda *a: ["E" * 1000], lambda lines: ("m1", [("app", 0.9)]))
+    r, answers, _ = recorder(lambda *a: [("p", "E" * 1000)], lambda lines: ("m1", [("app", 0.9)]))
     r.judge(ASKED)
     assert len(answers[0].line) == model.LINE_CHARS
 
@@ -98,3 +102,62 @@ def test_pick_ignores_symptom_lines_and_unsure_answers():
     lines = ["Connection closed by remote peer", "Root Cause (first observed failure):", "step 10"]
     assert model.pick(lines, [("symptom", 1.0), ("app", 0.43), ("none", 0.9)]) == ("none", 0.9, None)
     assert model.pick(lines, [("symptom", 1.0), ("app", 0.61), ("none", 0.9)])[:2] == ("app", 0.61)
+
+
+# --- 줄 밖의 단서: 종료 코드와 멈춘 시간 (12/07 주입 작업 31개로 확인한 규칙) ---
+
+POD0, POD1 = "job-8390e869-g0002-workers-0-0-abcde", "job-8390e869-g0002-workers-0-1-fghij"
+
+
+def failed(code):
+    return f"E1204 08:57:17.1 1 site-packages/torch/distributed/elastic/multiprocessing/api.py:869] failed (exitcode: {code}) local_rank: 0"
+
+
+def progress(seconds_before, step):
+    ts = (T0 - timedelta(seconds=seconds_before)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    return ("sidecar", json.dumps({"ts": ts, "event": "progress.sent", "step": step, "status": "RUNNING"}))
+
+
+def test_exit_codes_take_the_rank_from_the_pod_name():
+    assert model.exit_codes([(POD1, failed(-9)), (POD0, failed(-6)), (POD1, failed(1)), ("other", failed(1))]) == {1: -9, 0: -6}
+
+
+def test_stalled_seconds_counts_from_the_last_step_that_advanced():
+    lines = [progress(700, 300), progress(670, 305), progress(640, 305), progress(30, 305), ("sidecar", "not json")]
+    assert model.stalled_seconds(lines, T0) == 670
+    assert model.stalled_seconds([], T0) is None
+
+
+def test_clue_rules():
+    assert model.clue({0: -6, 1: -9}, 5) == "killed"                # 누가 죽였다
+    assert model.clue({0: -6, 1: -6}, 603) == "network"             # 같이 abort + 오래 멈춤
+    assert model.clue({0: -6, 1: -6}, 20) == "unknown"              # 멈춘 적 없이 같이 abort
+    assert model.clue({1: -6}, 304) == "unknown"                    # 한 랭크만 abort(통신 끊기와 못 가른다)
+    assert model.clue({0: 1, 1: 1}, 9) == "exception"
+    assert model.clue({}, None) == "unknown"                        # Pod가 통째로 사라짐
+
+
+def test_judge_records_the_clue_next_to_the_model_answer():
+    def tail(query, start, end, limit):
+        if "failed (exitcode" in query:
+            return [(POD0, failed(-6)), (POD1, failed(-6))]
+        if "progress.sent" in query:
+            assert start == T0 - timedelta(minutes=20)
+            return [progress(650, 300), progress(620, 304), progress(20, 304)]
+        return [(POD0, "socketProgress: Connection closed by remote peer")]
+
+    r, answers, _ = recorder(tail, lambda lines: ("m1", [("symptom", 1.0)]))
+    r.judge(ASKED)
+    (a,) = answers
+    assert (a.category, a.clue, a.codes, a.stalled) == ("none", "network", "0:-6 1:-6", 620)
+
+
+def test_clue_lookup_failure_keeps_the_model_answer():
+    def tail(query, start, end, limit):
+        if "|=" in query:
+            raise TimeoutError("loki slow")
+        return [(POD0, "x")]
+
+    r, answers, failures = recorder(tail, lambda lines: ("m1", [("app", 0.9)]))
+    r.judge(ASKED)
+    assert (answers[0].category, answers[0].clue, answers[0].codes) == ("app", "unknown", "") and failures == []
