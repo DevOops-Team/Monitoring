@@ -660,6 +660,8 @@ def test_straggler_is_published_once_per_job_generation_node(slow_env):
     # 풀렸다가 다시 느려져도 같은 세대 · 노드면 1건. 10분이 지났어도 이제 옮길 만하지 않으면 다시 내지 않는다
     assert pipe.handle(straggler(ts=at(3600)), at(4400)) == p.DUPLICATE
     assert len(fake.sent) == 1
+    plain = pipe.enrich
+    pipe.enrich = lambda s: replace(plain(s), gpu_uuid=GPU[:-1] + "8")      # 다른 노드의 GPU
     assert pipe.handle(straggler(rank=2), at(780)) == p.PUBLISHED           # 다른 노드는 다른 사건
     assert len(fake.sent) == 2
 
@@ -915,6 +917,17 @@ def test_spot_notice_is_evacuate_preemptive_for_the_job_on_the_node():
     assert (e["source"], e["category"], e["suggested_action"], e["job_id"], e["generation"], e["node"]) == (
         "spot", "infra", "evacuate_preemptive", JOB, GEN, "node-0")
     assert pipe.handle(spot_notice(), at(90)) == p.DUPLICATE        # 예고가 있는 동안 Alertmanager가 다시 보낸다
+
+
+def test_resent_spot_notice_does_not_downgrade_the_published_action_to_hold():
+    """12/07 eks-c 실제 회수: 예고가 다시 왔을 때 노드는 이미 내려가는 중이라 수집 경로를 확인하지 못했고,
+    그 hold가 재분류로 나가 진행 중이던 이전을 컨트롤러가 HOLD로 멈췄다."""
+    pipe, fake, _ = node_pipe(((JOB, GEN),))
+    assert pipe.handle(spot_notice(), at(30)) == p.PUBLISHED
+    plain = pipe.enrich
+    pipe.enrich = lambda s: replace(plain(s), collector_healthy=False)
+    assert pipe.handle(spot_notice(), at(150)) == p.DUPLICATE
+    assert [m["payload"]["suggested_action"] for m in fake.sent] == ["evacuate_preemptive"]
 
 
 def test_spot_notice_on_a_node_without_job_publishes_nothing():
