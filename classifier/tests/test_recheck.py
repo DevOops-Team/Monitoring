@@ -133,12 +133,21 @@ def test_result_envelope_matches_request():
     (topic, key, env), = producer.sent
     assert (topic, key) == ("results", b"abc12345")         # 요청과 같은 파티션 키
     assert env == {
-        "event_id": "hold-recheck-result-fault-example-01-0132e2d2-bb81-4222-8f8a-9a4060904c5d",
+        "event_id": "hold-recheck-result/fault-example-01/0132e2d2-bb81-4222-8f8a-9a4060904c5d",
         "schema_version": 1, "type": "recovery.evidence_recheck_result", "occurred_at": "2026-12-07T06:30:00Z",
         "source": "classifier", "cluster": "eks-a", "job_id": "abc12345", "generation": 2,
         "payload": {"request_id": "0132e2d2-bb81-4222-8f8a-9a4060904c5d", "source_event_id": "fault-example-01",
                     "action": "recheck_fault", "result_code": "no_evidence"},
     }
+
+
+def test_result_event_id_is_unambiguous():
+    def event_id(source_event_id, request_id):
+        r = recheck.parse(envelope(source_event_id=source_event_id, request_id=request_id))
+        return recheck.result(r, recheck.NO_EVIDENCE, NOW)["event_id"]
+    assert event_id("a-b", "c") != event_id("a", "b-c")
+    with pytest.raises(ValueError):         # 구분자는 ID에 들어올 수 없다
+        recheck.parse(envelope(request_id="a/b"))
 
 
 def test_new_event_id_only_when_published():

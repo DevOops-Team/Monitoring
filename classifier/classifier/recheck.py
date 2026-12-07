@@ -118,14 +118,17 @@ class Inbox:
 
 
 def result(r: Request, code: str, now: datetime, new_event_id: str | None = None) -> dict[str, Any]:
-    """요청과 같은 봉투 형식. 같은 요청의 결과는 event_id가 같아 받는 쪽이 한 번만 반영할 수 있다."""
+    """요청과 같은 봉투 형식. 같은 요청의 결과는 event_id가 같아 받는 쪽이 한 번만 반영할 수 있다.
+
+    두 ID 사이는 ID에 올 수 없는 글자(/)로 나눈다. -로 이으면 ("a-b", "c")와 ("a", "b-c")가 같은 event_id가 된다.
+    """
     if code not in RESULT_CODES or (code == PUBLISHED) != (new_event_id is not None):
         raise ValueError(f"result_code {code}: new_event_id는 published일 때만, 그리고 반드시 붙는다")
     payload = {"request_id": r.request_id, "source_event_id": r.source_event_id, "action": ACTION, "result_code": code}
     if new_event_id is not None:
         payload["new_event_id"] = new_event_id
     return {
-        "event_id": f"hold-recheck-result-{r.source_event_id}-{r.request_id}",
+        "event_id": f"hold-recheck-result/{r.source_event_id}/{r.request_id}",
         "schema_version": ENVELOPE_SCHEMA_VERSION,
         "type": RESULT_TYPE,
         "occurred_at": iso_z(now),
