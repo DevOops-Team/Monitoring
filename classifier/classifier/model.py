@@ -32,8 +32,19 @@ CATEGORIES = CAUSES | {NONE, SYMPTOM}       # 모델이 낼 수 있는 답. 그 
 MIN_CONFIDENCE = 0.6
 LINE_CHARS = 300    # 기록에 남기는 줄 길이
 
-# (LogQL, 시작, 끝, 줄 수) → 그 구간의 마지막 줄들(시간순)
-Tail = Callable[[str, datetime, datetime, int], list[str]]
+
+# 줄 밖의 단서(12/07, 원인을 아는 주입 작업 31개의 실제 로그로 확인 — docs/classifier.md 5.2절):
+#   종료 코드에 -9가 있다 → 누가 죽였다(9건 전부) / 전부 -6이고 오래 멈췄다 죽었다 → 통신이 조용히 막혔다(3건 전부)
+#   전부 1 → 프로그램이 스스로 예외로 죽었다(8건). 그 밖은 모른다
+FAILED_LINE = "failed (exitcode"            # torchrun이 자기 학습 프로세스가 죽었을 때 남기는 줄(enrich.py와 같다)
+PROGRESS_LINE = '"event": "progress.sent"'  # 사이드카가 30초마다 남기는 진행 줄. step과 자기 시각이 들어 있다
+STALL_BEFORE = timedelta(minutes=20)        # 멈춘 시간을 재려고 진행 줄을 읽는 창. 통신 버리기는 10 ~ 15분 멈췄다 죽는다
+STALLED_SECONDS = 300                       # 이보다 오래 step이 안 오르다 죽었으면 「오래 멈췄다」. 실측: 강제 종료 1 ~ 28초, 통신 버리기 589 ~ 889초
+KILLED, NETWORK, EXCEPTION, UNKNOWN = "killed", "network", "exception", "unknown"
+CLUES = frozenset({KILLED, NETWORK, EXCEPTION, UNKNOWN})
+
+# (LogQL, 시작, 끝, 줄 수) → 그 구간의 마지막 줄들(시간순)의 (Pod 이름, 줄)
+Tail = Callable[[str, datetime, datetime, int], "list[tuple[str, str]]"]
 # 정규화한 줄들 → (모델 버전, 줄마다 (category, 확신도))
 Ask = Callable[[list[str]], "tuple[str, list[tuple[str, float]]]"]
 
@@ -41,15 +52,16 @@ Ask = Callable[[list[str]], "tuple[str, list[tuple[str, float]]]"]
 def loki_tail(base_url: str, timeout: float = 3.0) -> Tail:
     url = base_url.rstrip("/") + "/loki/api/v1/query_range"
 
-    def tail(query: str, start: datetime, end: datetime, limit: int) -> list[str]:
+    def tail(query: str, start: datetime, end: datetime, limit: int) -> list[tuple[str, str]]:
         params = {"query": query, "start": f"{start.timestamp():.0f}", "end": f"{end.timestamp():.0f}",
                   "direction": "backward", "limit": str(limit)}
         with urllib.request.urlopen(f"{url}?{urllib.parse.urlencode(params)}", timeout=timeout) as r:
             body = json.load(r)
         if body.get("status") != "success":
             raise RuntimeError(f"Loki: {body.get('error')}")
-        lines = sorted((int(ts), line) for stream in body["data"]["result"] for ts, line in stream["values"])
-        return [line for _, line in lines[-limit:]]
+        lines = sorted((int(ts), stream["stream"].get("k8s_pod_name", ""), line)
+                       for stream in body["data"]["result"] for ts, line in stream["values"])
+        return [(pod, line) for _, pod, line in lines[-limit:]]
 
     return tail
 
@@ -78,6 +90,42 @@ def pick(lines: list[str], results: list[tuple[str, float]]) -> tuple[str, float
     return category, conf, line
 
 
+def exit_codes(failed: list[tuple[str, str]]) -> dict[int, int]:
+    """실패 줄들 → 랭크별 종료 코드(랭크마다 처음 찍힌 것). 랭크는 Pod 이름 끝의 번호(…-workers-0-<랭크>-xxxxx)."""
+    codes: dict[int, int] = {}
+    for pod, line in failed:
+        rank, code = re.search(r"-workers-\d+-(\d+)", pod), re.search(r"failed \(exitcode: (-?\d+)\)", line)
+        if rank and code:
+            codes.setdefault(int(rank.group(1)), int(code.group(1)))
+    return codes
+
+
+def stalled_seconds(progress: list[tuple[str, str]], until: datetime) -> float | None:
+    """진행 줄들 → 마지막으로 step이 오른 때부터 until까지(초). 진행 줄이 없으면 모른다(None)."""
+    last, top = None, -1
+    for _, line in progress:
+        try:
+            d = json.loads(line)
+            step, ts = int(d["step"]), datetime.fromisoformat(d["ts"].replace("Z", "+00:00"))
+        except (ValueError, KeyError, TypeError):
+            continue
+        if step > top:
+            last, top = ts, step
+    return None if last is None else max(0.0, (until - last).total_seconds())
+
+
+def clue(codes: dict[int, int], stalled: float | None) -> str:
+    """줄 밖의 단서로 본 답. 모델의 답과 나란히 기록만 한다."""
+    values = set(codes.values())
+    if -9 in values:
+        return KILLED
+    if values == {-6} and len(codes) >= 2 and stalled is not None and stalled >= STALLED_SECONDS:
+        return NETWORK
+    if values == {1}:
+        return EXCEPTION
+    return UNKNOWN
+
+
 @dataclass(frozen=True)
 class Asked:
     """발행한 종료 사건 하나. 모델에 물어볼 대상과, 나란히 적을 판정 표의 답."""
@@ -98,6 +146,9 @@ class Answer:
     confidence: float
     line: str | None        # 그 답을 낸 줄(정규화된 것). none이면 없다
     lines: int              # 모델에 보낸 줄 수
+    clue: str = UNKNOWN     # 줄 밖의 단서로 본 답(killed · network · exception · unknown)
+    codes: str = ""         # 랭크별 종료 코드 「0:-6 1:-9」
+    stalled: float | None = None    # 마지막으로 step이 오른 뒤 신호까지(초)
 
 
 class Recorder:
@@ -130,7 +181,7 @@ class Recorder:
         pods = re.escape(f"job-{a.job_id}-g{a.generation:04d}-") + ".+"
         query = f'{{k8s_cluster_name="{_q(a.cluster)}", k8s_namespace_name="training", k8s_pod_name=~"{_q(pods)}"}}'
         raw = self.tail(query, a.ts - LOG_BEFORE, a.ts + LOG_AFTER, TAIL_LINES)
-        lines = list(dict.fromkeys(normalize(line) for line in raw if line.strip()))    # 같은 줄은 한 번만, 순서는 그대로
+        lines = list(dict.fromkeys(normalize(line) for _, line in raw if line.strip()))     # 같은 줄은 한 번만, 순서는 그대로
         if not lines:
             self.on_fail("no_lines", a)
             return
@@ -138,7 +189,18 @@ class Recorder:
         if len(results) != len(lines) or any(category not in CATEGORIES for category, _ in results):
             raise ValueError("모델 응답이 약속과 다르다")
         category, confidence, line = pick(lines, results)
-        self.on_answer(Answer(a, model[:64], category, confidence, line and line[:LINE_CHARS], len(lines)))
+        codes, stalled = self._clues(a, query)
+        self.on_answer(Answer(a, model[:64], category, confidence, line and line[:LINE_CHARS], len(lines),
+                              clue(codes, stalled), " ".join(f"{r}:{c}" for r, c in sorted(codes.items())), stalled))
+
+    def _clues(self, a: Asked, query: str) -> tuple[dict[int, int], float | None]:
+        """종료 코드와 멈춘 시간. 못 읽으면 모르는 값으로 둔다(모델의 답은 그대로 기록한다)."""
+        try:
+            failed = self.tail(f'{query} |= "{FAILED_LINE}"', a.ts - LOG_BEFORE, a.ts + LOG_AFTER, 20)
+            progress = self.tail(f"{query} |= `{PROGRESS_LINE}`", a.ts - STALL_BEFORE, a.ts + LOG_AFTER, 200)
+        except Exception:
+            return {}, None
+        return exit_codes(failed), stalled_seconds(progress, a.ts)
 
 
 def _q(value: str) -> str:

@@ -81,10 +81,11 @@ def pipeline_from_env() -> tuple[p.Pipeline, Callable[[], None]]:
 def recorder(tail: model.Tail, ask: model.Ask, pipeline: p.Pipeline) -> Callable[[model.Asked], None]:
     """발행 직후 불린다. 큐에 넣기만 하고 돌아온다(로그 조회 · 모델 요청은 별도 스레드). 답은 로그와 지표로만 남는다."""
     def answered(a: model.Answer) -> None:
-        pipeline.model_verdicts.labels(a.asked.rule_category, a.category).inc()
+        pipeline.model_verdicts.labels(a.asked.rule_category, a.category, a.clue).inc()
         p.log("model.verdict", event_id=a.asked.event_id, job_id=a.asked.job_id, generation=a.asked.generation,
               rule_category=a.asked.rule_category, rule_action=a.asked.rule_action, model_category=a.category,
-              confidence=a.confidence, line=a.line, lines=a.lines, model=a.model)
+              confidence=a.confidence, line=a.line, lines=a.lines, model=a.model,
+              clue=a.clue, exit_codes=a.codes, stalled_seconds=a.stalled)
 
     def failed(reason: str, asked: model.Asked) -> None:
         pipeline.model_failed.inc()
