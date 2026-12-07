@@ -196,7 +196,7 @@ def test_handler_no_evidence():
 
 
 def _raise(error):
-    def investigate(r, now):
+    def investigate(*args):
         raise error
     return investigate
 
@@ -239,3 +239,30 @@ def test_handler_survives_result_delivery_failure(producer):
 def test_handler_treats_empty_event_id_as_no_evidence():
     h, producer, _ = handler(lambda r, now: "")
     assert h.handle(ENVELOPE, NOW) == recheck.NO_EVIDENCE and result_codes(producer) == ["no_evidence"]
+
+
+FOUND = ("signal", "context")
+
+
+def test_investigator_looks_up_by_execution_and_republishes():
+    asked, sent = [], []
+    investigate = recheck.investigator(lambda *a: asked.append(a) or FOUND,
+                                       lambda s, ctx, now: sent.append((s, ctx, now)) or ("published", "abc"))
+    assert investigate(REQUEST, NOW) == "abc"
+    assert asked == [("eks-a", "abc12345", 2)]          # 요청에 적힌 노드(node-a)는 넘기지 않는다
+    assert sent == [(*FOUND, NOW)]
+
+
+def test_investigator_nothing_found_is_no_evidence():
+    investigate = recheck.investigator(lambda *a: None, _raise(AssertionError("내면 안 된다")))
+    assert investigate(REQUEST, NOW) is None
+
+
+@pytest.mark.parametrize("find, republish", [
+    (_raise(TimeoutError("mimir")), lambda *a: ("published", "abc")),       # 못 물어봤다
+    (lambda *a: FOUND, lambda *a: ("hold", None)),                          # 그때 수집 경로가 죽어 있었다
+    (lambda *a: FOUND, lambda *a: ("publish_failed", None)),                # gpu.fault를 못 냈다
+])
+def test_investigator_cannot_tell_is_lookup_failed(find, republish):
+    with pytest.raises(recheck.LookupFailed):
+        recheck.investigator(find, republish)(REQUEST, NOW)

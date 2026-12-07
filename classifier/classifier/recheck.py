@@ -14,10 +14,11 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from .event import iso_z
+from .event import Context, iso_z
 from .intended import Lifecycle
 from .pipeline import log, logger
 from .publish import ENVELOPE_SCHEMA_VERSION, SOURCE, Producer
+from .signals import Signal
 
 REQUEST_TYPE = "recovery.evidence_recheck_requested"
 ACTION = "recheck_fault"
@@ -155,6 +156,25 @@ class Results:
         if self.producer.flush(10.0) or failed:
             raise RuntimeError(f"Kafka 전달 실패: {failed[0] if failed else '10초 안에 확인 못 함'}")
         return env
+
+
+def investigator(find: Callable[[str, str, int], "tuple[Signal, Context] | None"],
+                 republish: Callable[[Signal, Context, datetime], "tuple[str, str | None]"]) -> Investigate:
+    """조사 = 그 실행의 실패를 다시 찾고(enrich.py failed_execution), 찾았으면 새 사건으로 낸다(pipeline.py republish).
+    요청에 적힌 노드는 넘기지 않는다: 그 값이 틀려서 온 요청일 수 있다. 작업 · 세대 · 클러스터로만 찾는다."""
+    def investigate(r: Request, now: datetime) -> str | None:
+        try:
+            found = find(r.cluster, r.job_id, r.generation)
+        except Exception as e:
+            raise LookupFailed(f"조회 실패: {e!r}") from e
+        if found is None:
+            return None
+        outcome, event_id = republish(*found, now)
+        if event_id is None:    # 그때 수집 경로가 죽어 있어 확인하지 못했거나(hold), 사건을 내지 못했다
+            raise LookupFailed(f"새 사건을 내지 못함: {outcome}")
+        return event_id
+
+    return investigate
 
 
 class Handler:

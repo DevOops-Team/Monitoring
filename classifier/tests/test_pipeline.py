@@ -982,3 +982,52 @@ def test_model_failure_does_not_change_the_outcome(env):
     pipe.handle(pod_exit(), at(10))
     pipe.flush(at(30))
     assert len(fake.sent) == 1 and pipe.model_failed._value.get() == 1
+
+
+# ---------- HOLD 증거 재조회가 다시 찾은 실패를 낸다 (GPU-365) ----------
+def refound(ts=T0, **ctx):
+    from classifier.signals import Signal
+    s = Signal(signal="job_failed", source="pod", alert="HoldRecheck", cluster="eks-a", ts=ts, job_id=JOB, generation=GEN,
+               log_line="hold recheck")
+    return s, Context(**{**dict(az="us-east-2a", collector_healthy=True, job_id=JOB, generation=GEN, node="node-1"), **ctx})
+
+
+def test_republish_sends_a_new_event_even_when_the_same_failure_was_already_published(env):
+    pipe, fake, _ = env
+    assert pipe.handle(job_failed(), at(31)) == p.PUBLISHED
+    first = fake.sent[0]["payload"]
+    assert pipe.handle(job_failed(), at(60)) == p.DUPLICATE            # 알람 재전송은 걸러진다
+
+    outcome, event_id = pipe.republish(*refound(), at(3600))
+    assert outcome == p.PUBLISHED and len(fake.sent) == 2
+    again = fake.sent[1]
+    assert again["type"] == "fault.detected" and again["payload"]["event_id"] == event_id != first["event_id"]
+    assert again["payload"]["dedup_key"] == first["dedup_key"]         # 같은 실패다. 측정 뷰가 한 건으로 센다
+    assert (again["payload"]["node"], again["payload"]["suggested_action"]) == ("node-1", "restart_in_place")
+
+
+def test_republish_uses_the_same_rules_as_an_alert(env):
+    pipe, fake, _ = env
+    assert pipe.republish(*refound(oom=True), at(3600))[0] == p.PUBLISHED
+    assert (fake.sent[0]["payload"]["category"], fake.sent[0]["payload"]["suggested_action"]) == ("app", "refuse")
+
+
+def test_republish_does_not_send_a_hold(env):
+    """그때 수집 경로가 죽어 있었으면 확인하지 못한 것이다. hold 사건을 또 보내도 HOLD는 그대로다."""
+    pipe, fake, _ = env
+    assert pipe.republish(*refound(collector_healthy=False), at(3600)) == ("hold", None)
+    assert fake.sent == []
+
+
+def test_republish_reports_a_failed_delivery_and_remembers_nothing(env):
+    pipe, fake, _ = env
+    fake.fail = True
+    assert pipe.republish(*refound(), at(3600)) == (p.PUBLISH_FAILED, None)
+    fake.fail = False
+    assert pipe.handle(job_failed(), at(3601)) == p.PUBLISHED          # 기억하지 않았으니 알람은 그대로 나간다
+
+
+def test_republished_exit_is_remembered_like_any_exit(env):
+    pipe, _, _ = env
+    pipe.republish(*refound(), at(3600))
+    assert pipe.handle(pod_exit(ts=at(3590)), at(3640)) == p.ABSORBED  # 같은 작업 · 세대의 다른 종료 신호는 같은 일이다

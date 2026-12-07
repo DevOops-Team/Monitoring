@@ -319,20 +319,38 @@ class Pipeline:
             log("exit.absorbed", alert=s.alert, pod=s.pod, job_id=ctx.job_id, generation=ctx.generation, action=v.action)
             return ABSORBED
 
-        absorbed = self._absorbable(s, ctx, v)
+        return self._send(s, v, ctx, d.key, d.kind, self._absorbable(s, ctx, v), now, received)[0]
+
+    def republish(self, s: Signal, ctx: Context, now: datetime) -> tuple[str, str | None]:
+        """HOLD 증거 재조회(recheck.py)가 다시 찾은 지난 실패를 새 사건으로 낸다. (처리 결과, 낸 사건의 event_id).
+        중복 제거를 건너뛴다: 같은 실패로 이미 낸 사건이 있어도 운영자가 다시 조사하라고 한 것이다. 같은 요청을 두 번 받지 않는 것은 받는 쪽이 한다.
+        dedup_key는 같은 실패의 먼저 낸 사건과 같게 둔다(측정 뷰가 한 건으로 센다). event_id는 새로 만든다.
+        hold로는 내지 않는다: 확인하지 못했다는 사건을 다시 보내도 HOLD가 그대로다 → (HOLD, None)."""
+        with self._lock:
+            v = self.rules.judge(s, ctx.collector_healthy, oom=ctx.oom, worth=ctx.worth, evicted=ctx.evicted,
+                                 rebalanced=ctx.rebalanced, code_error=ctx.code_error)
+            if v is None or v.action == dedup.HOLD:
+                return dedup.HOLD, None
+            key = self.dedup.decide(dedup_target(s, ctx), dedup_code(s), s.ts, v.action).key
+            outcome, event = self._send(s, v, ctx, key, dedup.NEW, [], now, None)
+            return outcome, event["event_id"] if event else None
+
+    def _send(self, s: Signal, v: Verdict, ctx: Context, key: str, kind: str, absorbed: list[Pending],
+              now: datetime, received: datetime | None) -> tuple[str, dict[str, Any] | None]:
+        """사건을 조립해 내고, 낸 것을 기억한다. (처리 결과, 낸 사건). 못 냈으면 사건은 None."""
         correlated = [{"alert": p.s.alert, "source": p.s.source, "ts": iso_z(p.s.ts)} for p in absorbed]
-        event = build(s, v, ctx, d.key, correlated)
+        event = build(s, v, ctx, key, correlated)
         try:
-            env = self.publisher.publish(event, d.kind, now)
+            env = self.publisher.publish(event, kind, now)
         except InvalidEvent as e:
             self.invalid.inc()
             log("event.invalid", reason=str(e), event=event)
-            return INVALID
+            return INVALID, None
         except Exception as e:      # Kafka 전달 실패. 기억하지 않으므로 재전송 때 다시 시도한다
-            log("event.publish_failed", reason=str(e), dedup_key=d.key)
-            return PUBLISH_FAILED
+            log("event.publish_failed", reason=str(e), dedup_key=key)
+            return PUBLISH_FAILED, None
 
-        self.dedup.record(d.key, v.action)
+        self.dedup.record(key, v.action)
         if s.signal in EXIT_SIGNALS:
             self._remember_exit(s.signal, ctx.job_id, ctx.generation, v.action, s.ts)
         else:
@@ -341,7 +359,7 @@ class Pipeline:
             self.pending.remove(p)
             self.alerts.labels(ABSORBED).inc()
         self.published.labels(env["type"], v.category, v.action).inc()
-        log("event.published", event_id=event["event_id"], type=env["type"], dedup_key=d.key,
+        log("event.published", event_id=event["event_id"], type=env["type"], dedup_key=key,
             category=v.category, action=v.action, node=event["node"], job_id=ctx.job_id, correlated=len(correlated))
         if self.model and s.signal in EXIT_SIGNALS and ctx.job_id is not None and ctx.generation is not None:
             try:        # 기록만 한다. 여기서 무슨 일이 나도 발행 결과를 바꾸지 않는다
@@ -355,7 +373,7 @@ class Pipeline:
             except Exception as e:
                 self.trace_failed.inc()
                 log("trace.failed", reason=repr(e), event_id=event["event_id"])
-        return PUBLISHED
+        return PUBLISHED, event
 
     def _absorbable(self, s: Signal, ctx: Context, v: Verdict) -> list[Pending]:
         """이 사건이 원인이면, 기다리고 있던 같은 작업 · 세대의 Pod 종료를 함께 묶는다."""
