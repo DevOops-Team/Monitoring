@@ -1,4 +1,5 @@
 import copy
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -109,3 +110,54 @@ def test_failed_generation_is_still_active():
 ])
 def test_malformed_request_is_invalid(change):
     assert inbox().accept(envelope(**change), NOW) == (recheck.INVALID, None)
+
+
+class FakeProducer:
+    def __init__(self, error=None, pending=0):
+        self.sent, self.error, self.pending = [], error, pending
+
+    def produce(self, topic, *, key, value, headers, on_delivery):
+        self.sent.append((topic, key, json.loads(value)))
+        on_delivery(self.error, None)
+
+    def flush(self, timeout):
+        return self.pending
+
+
+REQUEST = recheck.parse(ENVELOPE)
+
+
+def test_result_envelope_matches_request():
+    producer = FakeProducer()
+    recheck.Results(producer, "results").publish(REQUEST, recheck.NO_EVIDENCE, NOW)
+    (topic, key, env), = producer.sent
+    assert (topic, key) == ("results", b"abc12345")         # 요청과 같은 파티션 키
+    assert env == {
+        "event_id": "hold-recheck-result-fault-example-01-0132e2d2-bb81-4222-8f8a-9a4060904c5d",
+        "schema_version": 1, "type": "recovery.evidence_recheck_result", "occurred_at": "2026-12-07T06:30:00Z",
+        "source": "classifier", "cluster": "eks-a", "job_id": "abc12345", "generation": 2,
+        "payload": {"request_id": "0132e2d2-bb81-4222-8f8a-9a4060904c5d", "source_event_id": "fault-example-01",
+                    "action": "recheck_fault", "result_code": "no_evidence"},
+    }
+
+
+def test_new_event_id_only_when_published():
+    env = recheck.result(REQUEST, recheck.PUBLISHED, NOW, new_event_id="4bf92f3577b34da6a3ce929d0e0e4736")
+    assert env["payload"]["new_event_id"] == "4bf92f3577b34da6a3ce929d0e0e4736"
+    for code in (recheck.LOOKUP_FAILED, recheck.INACTIVE):
+        assert "new_event_id" not in recheck.result(REQUEST, code, NOW)["payload"]
+
+
+@pytest.mark.parametrize("code, new_event_id", [
+    (recheck.PUBLISHED, None), (recheck.NO_EVIDENCE, "4bf92f3577b34da6a3ce929d0e0e4736"),
+    (recheck.EXPIRED, None), (recheck.DUPLICATE, None), ("accepted", None),
+])
+def test_wrong_result_is_not_built(code, new_event_id):
+    with pytest.raises(ValueError):
+        recheck.result(REQUEST, code, NOW, new_event_id)
+
+
+@pytest.mark.parametrize("producer", [FakeProducer(error="broker down"), FakeProducer(pending=1)])
+def test_undelivered_result_raises(producer):
+    with pytest.raises(RuntimeError):
+        recheck.Results(producer, "results").publish(REQUEST, recheck.NO_EVIDENCE, NOW)

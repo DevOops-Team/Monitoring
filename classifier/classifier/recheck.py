@@ -2,17 +2,21 @@
 
 운영자가 Admin 화면에서 HOLD 사건의 「증거 재조회」를 누르면 Backend가 요청 토픽에 봉투 1건을 낸다.
 분류기 몫은 action=recheck_fault뿐이다(배치 · init 재확인은 다른 서비스가 받는다).
-여기서는 「이 요청을 조사할 것인가」만 정한다. 조사와 발행은 받는 쪽이 한다.
+여기서는 「이 요청을 조사할 것인가」를 정하고(Inbox), 조사 결과를 결과 토픽에 낸다(Results).
+새 장애 사건은 여기서 내지 않는다. 그것은 기존 gpu.fault 경로가 낸다.
 """
 from __future__ import annotations
 
+import json
 import re
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from .event import iso_z
 from .intended import Lifecycle
+from .publish import ENVELOPE_SCHEMA_VERSION, SOURCE, Producer
 
 REQUEST_TYPE = "recovery.evidence_recheck_requested"
 ACTION = "recheck_fault"
@@ -23,6 +27,13 @@ INVALID = "invalid"             # 필요한 값이 없거나 모양이 틀림
 EXPIRED = "expired"             # expires_at이 지남. Backend가 이미 만료로 본다
 DUPLICATE = "duplicate"         # 같은 (source_event_id, request_id)를 이미 받음
 INACTIVE = "execution_inactive"     # 그 세대는 끝났다(세대가 올랐거나 사용자 중단 · 펜싱). 결과 토픽의 result_code와 같은 이름
+
+# 결과 토픽의 result_code (한송이 2026-12-07). INACTIVE까지 넷
+RESULT_TYPE = "recovery.evidence_recheck_result"
+PUBLISHED = "published"         # 장애가 확인돼 새 gpu.fault를 냈다. new_event_id가 붙는다
+NO_EVIDENCE = "no_evidence"     # 조회는 됐는데 그 실행에서 장애 근거를 못 찾았다
+LOOKUP_FAILED = "lookup_failed"     # Mimir · Loki 조회가 실패해 판단하지 못했다
+RESULT_CODES = (PUBLISHED, NO_EVIDENCE, LOOKUP_FAILED, INACTIVE)
 
 # 조회식(PromQL · LogQL)에 들어가는 값이라 모양을 좁게 받는다
 _NAME = re.compile(r"^[A-Za-z0-9]([-A-Za-z0-9_.]{0,251}[A-Za-z0-9])?$")
@@ -95,3 +106,40 @@ class Inbox:
         if self.lifecycle.intended(r.job_id, r.generation) or (latest is not None and latest > r.generation):
             return INACTIVE, r
         return ACCEPTED, r
+
+
+def result(r: Request, code: str, now: datetime, new_event_id: str | None = None) -> dict[str, Any]:
+    """요청과 같은 봉투 형식. 같은 요청의 결과는 event_id가 같아 받는 쪽이 한 번만 반영할 수 있다."""
+    if code not in RESULT_CODES or (code == PUBLISHED) != (new_event_id is not None):
+        raise ValueError(f"result_code {code}: new_event_id는 published일 때만, 그리고 반드시 붙는다")
+    payload = {"request_id": r.request_id, "source_event_id": r.source_event_id, "action": ACTION, "result_code": code}
+    if new_event_id is not None:
+        payload["new_event_id"] = new_event_id
+    return {
+        "event_id": f"hold-recheck-result-{r.source_event_id}-{r.request_id}",
+        "schema_version": ENVELOPE_SCHEMA_VERSION,
+        "type": RESULT_TYPE,
+        "occurred_at": iso_z(now),
+        "source": SOURCE,
+        "cluster": r.cluster,
+        "job_id": r.job_id,
+        "generation": r.generation,
+        "payload": payload,
+    }
+
+
+class Results:
+    def __init__(self, producer: Producer, topic: str):
+        self.producer = producer
+        self.topic = topic
+
+    def publish(self, r: Request, code: str, now: datetime, new_event_id: str | None = None) -> dict[str, Any]:
+        """브로커가 받았다고 답할 때까지 기다린다. 파티션 키는 요청과 같은 job_id."""
+        env = result(r, code, now, new_event_id)
+        failed: list[Any] = []
+        self.producer.produce(
+            self.topic, key=r.job_id.encode(), value=json.dumps(env, ensure_ascii=False).encode(), headers=[],
+            on_delivery=lambda err, _msg: failed.append(err) if err is not None else None)
+        if self.producer.flush(10.0) or failed:
+            raise RuntimeError(f"Kafka 전달 실패: {failed[0] if failed else '10초 안에 확인 못 함'}")
+        return env
