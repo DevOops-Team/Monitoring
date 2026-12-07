@@ -128,6 +128,21 @@ def test_stalled_seconds_counts_from_the_last_step_that_advanced():
     assert model.stalled_seconds([], T0) is None
 
 
+def test_stalled_seconds_survives_a_last_step_right_before_death():
+    """12/07 통신 버리기(55d0420c): 9분 35초 멈췄다가 죽기 4초 전에 step이 한 칸 올랐다."""
+    lines = [progress(610, 206), progress(580, 207), progress(5, 208), progress(2, 208)]
+    assert model.stalled_seconds(lines, T0) == 575
+    assert model.clue({0: -6, 1: -6}, model.stalled_seconds(lines, T0)) == "network"
+    assert model.stalled_seconds([progress(60, 10), progress(30, 30), progress(1, 49)], T0) == 30    # 평소(30초마다 오른다)
+
+
+def test_stalled_seconds_ignores_timestamps_it_cannot_trust():
+    naive = ("sidecar", json.dumps({"ts": "2026-12-07T08:00:00", "event": "progress.sent", "step": 1}))
+    lines = [progress(60, 10), progress(30, 30), naive, progress(86400, 0), progress(-3600, 99)]   # 시간대 없음 · 창 밖
+    assert model.stalled_seconds(lines, T0) == 30
+    assert model.stalled_seconds([naive], T0) is None
+
+
 def test_clue_rules():
     assert model.clue({0: -6, 1: -9}, 5) == "killed"                # 누가 죽였다
     assert model.clue({0: -6, 1: -6}, 603) == "network"             # 같이 abort + 오래 멈춤
@@ -142,7 +157,7 @@ def test_judge_records_the_clue_next_to_the_model_answer():
         if "failed (exitcode" in query:
             return [(POD0, failed(-6)), (POD1, failed(-6))]
         if "progress.sent" in query:
-            assert start == T0 - timedelta(minutes=20)
+            assert start == T0 - timedelta(minutes=20) and 'k8s_container_name="ckpt-sidecar"}' in query
             return [progress(650, 300), progress(620, 304), progress(20, 304)]
         return [(POD0, "socketProgress: Connection closed by remote peer")]
 

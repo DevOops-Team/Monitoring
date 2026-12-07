@@ -139,6 +139,7 @@ def test_node_lost_finds_the_running_job_on_that_node():
     assert (ctx.jobs, ctx.job_id, ctx.collector_healthy, ctx.az) == ((("3f9a1c2e", 3),), None, True, "us-east-2a")
     jobs_expr, jobs_at = next((e, t) for e, t in mimir.calls if "kube_pod_labels" in e)
     assert jobs_at == TS and 'phase="Running"' in jobs_expr and 'kube_pod_info{cluster="eks-a", node="n1"}' in jobs_expr
+    assert jobs_expr.count("last_over_time(") == 3      # 노드가 이미 사라졌다: 직전 5분의 마지막 값으로 찾는다
     up_expr = next(e for e, _ in mimir.calls if e.startswith("up{"))
     assert "fluent-bit" not in up_expr
     az_expr, az_at = next((e, t) for e, t in mimir.calls if "kube_node_labels" in e)
@@ -153,6 +154,7 @@ def test_spot_finds_the_running_job_on_that_node():
     assert (ctx.jobs, ctx.job_id) == ((("3f9a1c2e", 3),), None)
     jobs_expr = next(e for e, _ in mimir.calls if "kube_pod_labels" in e)
     assert 'phase="Running"' in jobs_expr and 'kube_pod_info{cluster="eks-a", node="n1"}' in jobs_expr
+    assert "last_over_time" not in jobs_expr       # 노드가 살아 있다: 방금 끝난 작업의 Pod(직전 5분)를 같이 세지 않는다
     up = {"__value__": 1.0}
     assert Enricher(FakeMimir(**{"kube-state-metrics": [up]}))(spot).jobs == ()
     assert Enricher(FakeMimir(kube_pod_labels=RuntimeError("down")))(spot).jobs is None
