@@ -21,6 +21,7 @@ from . import dedup, intended
 from .event import Context, build, dedup_code, dedup_target, iso_z
 from .intended import Lifecycle
 from .publish import SOURCE, InvalidEvent, Publisher, validate
+from .model import Asked
 from .rules import EXIT_SIGNALS, Rules, Verdict
 from .signals import RejectError, Signal, parse_alert
 
@@ -71,6 +72,8 @@ class Pipeline:
                  node_check: Callable[[str, str, int], tuple[str, ...] | None] | None = None):
         # (사건, 알람 이름, 봉투 type, 알람을 처음 받은 시각, 대기했는가) → 발행한 사건을 trace로 내보낸다. app.py가 채운다. 없으면 안 낸다
         self.tracer: Callable[[dict[str, Any], str, str, datetime, bool], None] | None = None
+        # 발행한 종료 사건을 넘기면 모델에 물어보고 답을 기록만 한다(model.py). app.py가 채운다. 없으면 안 묻는다
+        self.model: Callable[[Asked], None] | None = None
         self.rules = rules
         self.signals = signals              # 받을 신호 종류. None이면 전부. 라우팅(Alertmanager)이 틀려도 여기서 막는다
         self.publisher = publisher
@@ -96,6 +99,10 @@ class Pipeline:
         self.invalid = Counter("classifier_events_invalid", "스키마 검증 실패로 내지 않은 이벤트", registry=self.registry)
         self.published = Counter("classifier_events_published", "발행한 이벤트",
                                  ["type", "category", "action"], registry=self.registry)
+        self.model_verdicts = Counter("classifier_model_verdicts", "모델이 답한 종료 사건 (판정 표의 category · 모델의 category). 기록만 한다",
+                                      ["rule", "model"], registry=self.registry)
+        self.model_failed = Counter("classifier_model_failed", "모델의 답을 못 받은 종료 사건 (판정 · 발행과는 무관)",
+                                    registry=self.registry)
         self.trace_failed = Counter("classifier_trace_export_failed", "보내지 못한 trace (판정 · 발행과는 무관)",
                                     registry=self.registry)
         # 0이면 Pod 종료 신호가 전부 hold로 나간다. 재시작 전까지 0으로 남는 경우도 있어 알람으로 봐야 한다
@@ -335,6 +342,12 @@ class Pipeline:
         self.published.labels(env["type"], v.category, v.action).inc()
         log("event.published", event_id=event["event_id"], type=env["type"], dedup_key=d.key,
             category=v.category, action=v.action, node=event["node"], job_id=ctx.job_id, correlated=len(correlated))
+        if self.model and s.signal in EXIT_SIGNALS and ctx.job_id is not None and ctx.generation is not None:
+            try:        # 기록만 한다. 여기서 무슨 일이 나도 발행 결과를 바꾸지 않는다
+                self.model(Asked(event["event_id"], s.cluster, ctx.job_id, ctx.generation, s.ts, v.category, v.action))
+            except Exception as e:
+                self.model_failed.inc()
+                log("model.failed", reason=repr(e), event_id=event["event_id"])
         if self.tracer:
             try:        # trace는 덤이다. 여기서 무슨 일이 나도 발행 결과를 바꾸지 않는다
                 self.tracer(event, s.alert, env["type"], received or now, received is not None)

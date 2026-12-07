@@ -941,3 +941,31 @@ def test_spot_notice_skips_fenced_and_stale_jobs():
     life.apply(lifecycle_event("job.submitted", GEN + 1), at(5))
     assert pipe.handle(spot_notice(), at(30)) == p.STALE
     assert fake.sent == []
+
+
+# --- 모델 기록 (ADR-45, GPU-191): 발행한 종료 사건만 넘기고, 사건 · 조치는 그대로다 ---
+
+def test_model_is_asked_only_about_published_exit_events(env):
+    pipe, fake, _ = env
+    asked = []
+    pipe.model = asked.append
+    pipe.handle(pod_exit(), at(10))
+    assert asked == []                                      # 기다리는 동안에는 낸 사건이 없다
+    pipe.flush(at(30))
+    (a,) = asked
+    exit_event = fake.sent[-1]["payload"]
+    assert (a.event_id, a.job_id, a.generation) == (exit_event["event_id"], exit_event["job_id"], exit_event["generation"])
+    assert (a.rule_category, a.rule_action) == (exit_event["category"], exit_event["suggested_action"])
+    assert pipe.handle(xid(rank=1), at(40)) == p.PUBLISHED and len(asked) == 1     # Xid는 판정 표가 정한다. 모델에 안 묻는다
+
+
+def test_model_failure_does_not_change_the_outcome(env):
+    pipe, fake, _ = env
+
+    def boom(_asked):
+        raise RuntimeError("model hook broke")
+
+    pipe.model = boom
+    pipe.handle(pod_exit(), at(10))
+    pipe.flush(at(30))
+    assert len(fake.sent) == 1 and pipe.model_failed._value.get() == 1

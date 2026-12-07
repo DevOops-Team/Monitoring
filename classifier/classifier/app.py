@@ -7,6 +7,8 @@
   LOKI_URL         예 http://loki:3100. trainer 로그에서 작업 실패 사건의 죽은 노드와 GPU 메모리 부족 줄을 찾는다.
                    없으면 노드 없이, 메모리 부족은 종료 사유(OOMKilled)로만 판정한다
   OTLP_ENDPOINT    예 http://tempo-distributor:4318. 있으면 발행한 사건마다 trace를 보낸다(trace.py). 없으면 안 보낸다
+  MODEL_URL        예 http://classifier-model:8080. LOKI_URL과 같이 있으면 종료 사건마다 모델에 물어 답을 기록한다(model.py).
+                   조치는 바꾸지 않는다. 없으면 안 묻는다
   RULE_VERSION     rules.yaml의 git SHA 앞 7자 (이미지 빌드 때 넣음). Kafka 헤더로 나간다
   LEASE_NAME       대장 선출에 쓸 Lease 이름. 있으면 Lease를 잡은 Pod만 알람을 처리한다(7절). 없으면 혼자 도는 것으로 본다
   POD_IP           LEASE_NAME과 같이 쓴다. 대기 쪽이 받은 알람을 넘겨줄 대장 주소로 Lease에 적힌다
@@ -27,7 +29,7 @@ from typing import Any, Callable
 from fastapi import Body, FastAPI, HTTPException, Request, Response
 from prometheus_client import CONTENT_TYPE_LATEST, Gauge, generate_latest
 
-from . import dedup, intended, trace
+from . import dedup, intended, model, trace
 from . import pipeline as p
 from .enrich import Enricher, loki_first_line, mimir_query
 from .event import Context
@@ -61,16 +63,34 @@ def pipeline_from_env() -> tuple[p.Pipeline, Callable[[], None]]:
     enrich = Enricher(mimir_query(mimir), loki_first_line(loki) if loki else None) if mimir else _unknown_context
     signals = enabled_signals()
     p.log("startup", kafka=bootstrap or "stdout", mimir=mimir or "none", loki=loki or "none", signals=sorted(signals),
-          otlp=os.environ.get("OTLP_ENDPOINT") or "none")
+          otlp=os.environ.get("OTLP_ENDPOINT") or "none", model=os.environ.get("MODEL_URL") or "none")
     lifecycle = intended.Lifecycle()
     pipeline = p.Pipeline(Rules.load(), Publisher(producer, os.environ.get("RULE_VERSION", "dev")), enrich, lifecycle,
                           signals, enrich.nodes_not_ready if mimir else None)
     otlp = os.environ.get("OTLP_ENDPOINT")
     if otlp:
         pipeline.tracer = tracer(trace.http_send(otlp), pipeline)
+    model_url = os.environ.get("MODEL_URL")
+    if model_url and loki:
+        pipeline.model = recorder(model.loki_tail(loki), model.http_ask(model_url), pipeline)
     if not bootstrap:
         return pipeline, lambda: None
     return pipeline, lambda: restore_from_kafka(bootstrap, pipeline, lifecycle)
+
+
+def recorder(tail: model.Tail, ask: model.Ask, pipeline: p.Pipeline) -> Callable[[model.Asked], None]:
+    """발행 직후 불린다. 큐에 넣기만 하고 돌아온다(로그 조회 · 모델 요청은 별도 스레드). 답은 로그와 지표로만 남는다."""
+    def answered(a: model.Answer) -> None:
+        pipeline.model_verdicts.labels(a.asked.rule_category, a.category).inc()
+        p.log("model.verdict", event_id=a.asked.event_id, job_id=a.asked.job_id, generation=a.asked.generation,
+              rule_category=a.asked.rule_category, rule_action=a.asked.rule_action, model_category=a.category,
+              confidence=a.confidence, line=a.line, lines=a.lines, model=a.model)
+
+    def failed(reason: str, asked: model.Asked) -> None:
+        pipeline.model_failed.inc()
+        p.log("model.failed", reason=reason, event_id=asked.event_id, job_id=asked.job_id)
+
+    return model.Recorder(tail, ask, answered, failed).submit
 
 
 def tracer(send: Callable[[dict[str, Any]], None], pipeline: p.Pipeline):
