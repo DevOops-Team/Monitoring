@@ -20,6 +20,13 @@ def test_two_paths_share_key_and_reclassify():
     assert d.decide(GPU, "79", DMESG_TS, "isolate_migrate").kind == DUPLICATE   # Alertmanager 재전송
 
 
+def test_hold_does_not_replace_a_published_action():
+    d = Dedup()
+    d.record(d.decide(GPU, "79", DCGM_TS, "isolate_migrate").key, "isolate_migrate")
+    assert d.decide(GPU, "79", DMESG_TS, "hold").kind == DUPLICATE      # 확인하지 못한 재판정은 낸 조치를 뒤집지 않는다
+    assert d.decide(GPU, "79", DMESG_TS, "reset_then_migrate").kind == RECLASSIFIED
+
+
 def test_outside_window_is_new():
     d = Dedup()
     d.record(d.decide(GPU, "79", DCGM_TS, "isolate_migrate").key, "isolate_migrate")

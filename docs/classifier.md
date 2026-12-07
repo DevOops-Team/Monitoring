@@ -254,7 +254,7 @@ Pod 종료 · 작업 실패 사건을 발행한 뒤, 분류기는 모델 서버(
 |---|---|
 | `event_id` | payload의 `event_id`와 같은 값 (= trace-id) |
 | `schema_version` | 정수 `1` (payload 안의 `schema_version`은 문자열 `"1"`) |
-| `type` | `fault.reclassified`(같은 `dedup_key`로 action이 바뀜. `hold`로 바뀐 경우도 이것) · `fault.held`(처음부터 `hold`) · `fault.detected`(그 밖) |
+| `type` | `fault.reclassified`(같은 `dedup_key`로 action이 바뀜. `hold`로 바뀌는 재판정은 내지 않는다 — `fault-event.md` 2.1절) · `fault.held`(처음부터 `hold`) · `fault.detected`(그 밖) |
 | `occurred_at` | 분류기 판정 시각 (ADR-15) |
 | `source` | `classifier` |
 | `cluster` · `node` · `job_id` · `generation` | payload와 같은 값 |
