@@ -24,6 +24,8 @@ TAIL_LINES = 60     # 작업 하나에서 읽는 줄 수(끝에서부터). 모�
 # 원인 줄은 신호 시각보다 앞선다(enrich.py와 같은 창)
 LOG_BEFORE, LOG_AFTER = timedelta(minutes=10), timedelta(minutes=1)
 NONE = "none"       # 모델의 「평범한 줄」 클래스
+CATEGORIES = frozenset({"app", "infra", "network", NONE})    # 모델이 낼 수 있는 답. 그 밖의 값은 실패로 본다(지표 라벨로 쓰인다)
+LINE_CHARS = 300    # 기록에 남기는 줄 길이
 
 # (LogQL, 시작, 끝, 줄 수) → 그 구간의 마지막 줄들(시간순)
 Tail = Callable[[str, datetime, datetime, int], list[str]]
@@ -126,8 +128,10 @@ class Recorder:
             self.on_fail("no_lines", a)
             return
         model, results = self.ask(lines)
+        if len(results) != len(lines) or any(category not in CATEGORIES for category, _ in results):
+            raise ValueError("모델 응답이 약속과 다르다")
         category, confidence, line = pick(lines, results)
-        self.on_answer(Answer(a, model, category, confidence, line, len(lines)))
+        self.on_answer(Answer(a, model[:64], category, confidence, line and line[:LINE_CHARS], len(lines)))
 
 
 def _q(value: str) -> str:

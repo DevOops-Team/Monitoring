@@ -77,3 +77,17 @@ def test_full_queue_drops_without_waiting():
         r.submit(ASKED)
     assert ("queue_full", ASKED) in failures
     gate.set()
+
+
+def test_an_answer_outside_the_known_classes_is_a_failure():
+    """모델의 category는 지표 라벨이 된다. 모르는 값 · 개수가 안 맞는 응답은 기록하지 않는다."""
+    r, answers, failures = recorder(lambda *a: ["x"], lambda lines: ("m1", [("whatever", 0.9)]))
+    r.submit(ASKED)
+    r.queue.join()
+    assert answers == [] and "약속과 다르다" in failures[0][0]
+
+
+def test_recorded_line_is_cut():
+    r, answers, _ = recorder(lambda *a: ["E" * 1000], lambda lines: ("m1", [("app", 0.9)]))
+    r.judge(ASKED)
+    assert len(answers[0].line) == model.LINE_CHARS
