@@ -10,6 +10,8 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
+# 폴더를 먼저 만든다: ADD --chmod=644가 폴더까지 만들면 폴더도 644가 돼 uid 1000이 안을 못 읽는다
+RUN mkdir /model
 ARG MODEL_RELEASE=classifier-model-ac594608
 ARG BASE_URL=https://github.com/DevOops-Team/Monitoring/releases/download/${MODEL_RELEASE}
 ADD --chmod=644 --checksum=sha256:e20dc32fe38ac155d0a0cf3177cf8100a17814b8016fe97799bb1bc746a2f500 ${BASE_URL}/config.json /model/
