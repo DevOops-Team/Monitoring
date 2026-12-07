@@ -2,8 +2,8 @@
 
 운영자가 Admin 화면에서 HOLD 사건의 「증거 재조회」를 누르면 Backend가 요청 토픽에 봉투 1건을 낸다.
 분류기 몫은 action=recheck_fault뿐이다(배치 · init 재확인은 다른 서비스가 받는다).
-여기서는 「이 요청을 조사할 것인가」를 정하고(Inbox), 조사 결과를 결과 토픽에 낸다(Results).
-새 장애 사건은 여기서 내지 않는다. 그것은 기존 gpu.fault 경로가 낸다.
+여기서는 「이 요청을 조사할 것인가」를 정하고(Inbox), 조사 결과를 결과 토픽에 낸다(Results). Handler가 둘을 잇는다.
+새 장애 사건은 여기서 내지 않는다. 조사(investigate)를 맡은 쪽이 기존 gpu.fault 경로로 낸다.
 """
 from __future__ import annotations
 
@@ -12,10 +12,11 @@ import re
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 
 from .event import iso_z
 from .intended import Lifecycle
+from .pipeline import log, logger
 from .publish import ENVELOPE_SCHEMA_VERSION, SOURCE, Producer
 
 REQUEST_TYPE = "recovery.evidence_recheck_requested"
@@ -34,6 +35,14 @@ PUBLISHED = "published"         # 장애가 확인돼 새 gpu.fault를 냈다. n
 NO_EVIDENCE = "no_evidence"     # 조회는 됐는데 그 실행에서 장애 근거를 못 찾았다
 LOOKUP_FAILED = "lookup_failed"     # Mimir · Loki 조회가 실패해 판단하지 못했다
 RESULT_CODES = (PUBLISHED, NO_EVIDENCE, LOOKUP_FAILED, INACTIVE)
+
+
+class LookupFailed(Exception):
+    """Mimir · Loki 조회가 실패해 장애가 있었는지 없었는지 말할 수 없다."""
+
+
+# (요청, 지금) → 새로 낸 gpu.fault의 event_id. 근거를 못 찾았으면 None, 조회가 실패했으면 LookupFailed
+Investigate = Callable[["Request", datetime], "str | None"]
 
 # 조회식(PromQL · LogQL)에 들어가는 값이라 모양을 좁게 받는다
 _NAME = re.compile(r"^[A-Za-z0-9]([-A-Za-z0-9_.]{0,251}[A-Za-z0-9])?$")
@@ -143,3 +152,41 @@ class Results:
         if self.producer.flush(10.0) or failed:
             raise RuntimeError(f"Kafka 전달 실패: {failed[0] if failed else '10초 안에 확인 못 함'}")
         return env
+
+
+class Handler:
+    """요청 토픽의 봉투 1건 → 걸러서 → 조사 → 결과 토픽. 토픽을 읽는 스레드가 부른다."""
+
+    def __init__(self, inbox: Inbox, results: Results, investigate: Investigate,
+                 count: Callable[[str], None] = lambda outcome: None):
+        self.inbox = inbox
+        self.results = results
+        self.investigate = investigate
+        self.count = count      # 처리 결과별 횟수를 올린다(지표)
+
+    def handle(self, envelope: dict[str, Any], now: datetime) -> str:
+        """예외를 밖으로 내지 않는다. 읽는 스레드는 handle이 실패하면 재시작 전까지 「못 읽음」으로 남는다."""
+        outcome, r = self.inbox.accept(envelope, now)
+        new_event_id = None
+        if outcome == ACCEPTED:
+            try:
+                new_event_id = self.investigate(r, now)
+                outcome = PUBLISHED if new_event_id else NO_EVIDENCE
+            except LookupFailed as e:
+                outcome = LOOKUP_FAILED
+                log("recheck.lookup_failed", request_id=r.request_id, reason=str(e))
+            except Exception:       # 조사 코드의 버그. 요청한 사람에게는 「판단 못 함」으로 돌려준다
+                outcome = LOOKUP_FAILED
+                logger.exception("recheck failed")
+        if r is not None:
+            log("recheck", outcome=outcome, request_id=r.request_id, source_event_id=r.source_event_id,
+                cluster=r.cluster, job_id=r.job_id, generation=r.generation, reason_code=r.reason_code,
+                new_event_id=new_event_id)
+        self.count(outcome)
+        if outcome in RESULT_CODES:
+            try:
+                self.results.publish(r, outcome, now, new_event_id)
+            except RuntimeError as e:   # 새 사건은 이미 나갔을 수 있다. 결과만 못 알린 것이고 Admin에는 요청이 만료로 보인다
+                log("recheck.result_failed", request_id=r.request_id, outcome=outcome, reason=str(e))
+                self.count("result_failed")
+        return outcome

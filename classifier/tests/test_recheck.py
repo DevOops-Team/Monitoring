@@ -161,3 +161,61 @@ def test_wrong_result_is_not_built(code, new_event_id):
 def test_undelivered_result_raises(producer):
     with pytest.raises(RuntimeError):
         recheck.Results(producer, "results").publish(REQUEST, recheck.NO_EVIDENCE, NOW)
+
+
+def handler(investigate, producer=None, events=()):
+    producer, counts = producer or FakeProducer(), []
+    h = recheck.Handler(inbox(*events), recheck.Results(producer, "results"), investigate, counts.append)
+    return h, producer, counts
+
+
+def result_codes(producer):
+    return [env["payload"]["result_code"] for _, _, env in producer.sent]
+
+
+def test_handler_publishes_new_event_id():
+    seen = []
+    h, producer, counts = handler(lambda r, now: seen.append(r) or "4bf92f3577b34da6a3ce929d0e0e4736")
+    assert h.handle(ENVELOPE, NOW) == recheck.PUBLISHED
+    assert seen == [REQUEST] and counts == ["published"]
+    assert producer.sent[0][2]["payload"]["new_event_id"] == "4bf92f3577b34da6a3ce929d0e0e4736"
+
+
+def test_handler_no_evidence():
+    h, producer, _ = handler(lambda r, now: None)
+    assert h.handle(ENVELOPE, NOW) == recheck.NO_EVIDENCE and result_codes(producer) == ["no_evidence"]
+
+
+def _raise(error):
+    def investigate(r, now):
+        raise error
+    return investigate
+
+
+@pytest.mark.parametrize("error", [recheck.LookupFailed("mimir timeout"), KeyError("bug")])
+def test_handler_lookup_failed_and_bugs_do_not_escape(error):
+    h, producer, _ = handler(_raise(error))
+    assert h.handle(ENVELOPE, NOW) == recheck.LOOKUP_FAILED and result_codes(producer) == ["lookup_failed"]
+
+
+def test_handler_inactive_execution_is_answered_without_investigating():
+    h, producer, _ = handler(_raise(AssertionError("조사하면 안 된다")),
+                             events=[("job.submitted", 2), ("job.cancelled", 2)])
+    assert h.handle(ENVELOPE, NOW) == recheck.INACTIVE and result_codes(producer) == ["execution_inactive"]
+
+
+def test_handler_answers_nothing_for_filtered_requests():
+    h, producer, counts = handler(lambda r, now: None)
+    h.handle(ENVELOPE, NOW)
+    outcomes = [h.handle(ENVELOPE, NOW),                                    # 중복
+                h.handle(envelope(request_id="late"), NOW + timedelta(hours=1)),    # 만료
+                h.handle(envelope(action="recheck_init"), NOW),             # 다른 서비스 몫
+                h.handle(envelope(generation="2", request_id="bad"), NOW)]  # 모양이 틀림
+    assert outcomes == [recheck.DUPLICATE, recheck.EXPIRED, recheck.NOT_OURS, recheck.INVALID]
+    assert len(producer.sent) == 1 and counts == ["no_evidence", *outcomes]
+
+
+def test_handler_survives_result_delivery_failure():
+    h, _, counts = handler(lambda r, now: None, producer=FakeProducer(error="broker down"))
+    assert h.handle(ENVELOPE, NOW) == recheck.NO_EVIDENCE
+    assert counts == ["no_evidence", "result_failed"]
