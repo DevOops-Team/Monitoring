@@ -7,9 +7,9 @@ metadata:
   labels:
     app.kubernetes.io/name: classifier-model
 spec:
-  replicas: 1                     # 기록 전용이라 하나로 둔다
-  strategy:
-    type: Recreate                # 가중치를 올린 Pod 둘이 한 노드에 잠깐 같이 뜨지 않게
+  replicas: 2                     # 둘 다 답한다(상태가 없어 대장을 뽑지 않는다). 노드 하나가 죽어도 하나가 남는다
+  strategy:                       # 하나씩 바꾼다. 노드마다 하나라 여분 Pod를 띄울 자리를 기대하지 않는다(분류기와 같다)
+    rollingUpdate: {maxSurge: 0, maxUnavailable: 1}
   selector:
     matchLabels:
       app.kubernetes.io/name: classifier-model
@@ -19,6 +19,13 @@ spec:
         app.kubernetes.io/name: classifier-model
     spec:
       automountServiceAccountToken: false     # 쿠버네티스 API를 쓰지 않는다
+      affinity:
+        podAntiAffinity:                      # 두 Pod를 서로 다른 노드에
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: classifier-model
       imagePullSecrets: [{name: ghcr-pull}]   # GHCR 패키지가 비공개다(분류기와 같은 Secret)
       securityContext:
         runAsUser: 1000
