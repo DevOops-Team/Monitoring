@@ -321,8 +321,9 @@ class Pipeline:
 
         return self._send(s, v, ctx, d.key, d.kind, self._absorbable(s, ctx, v), now, received)[0]
 
-    def republish(self, s: Signal, ctx: Context, now: datetime) -> tuple[str, str | None]:
+    def republish(self, s: Signal, ctx: Context, now: datetime, recheck: tuple[str, str]) -> tuple[str, str | None]:
         """HOLD 증거 재조회(recheck.py)가 다시 찾은 지난 실패를 새 사건으로 낸다. (처리 결과, 낸 사건의 event_id).
+        recheck = (요청 ID, 원본 사건 ID). 사건에 실어 어느 요청의 답인지 따라갈 수 있게 한다.
         중복 제거를 건너뛴다: 같은 실패로 이미 낸 사건이 있어도 운영자가 다시 조사하라고 한 것이다. 같은 요청을 두 번 받지 않는 것은 받는 쪽이 한다.
         dedup_key는 같은 실패의 먼저 낸 사건과 같게 둔다(측정 뷰가 한 건으로 센다). event_id는 새로 만든다.
         hold로는 내지 않는다: 확인하지 못했다는 사건을 다시 보내도 HOLD가 그대로다 → (HOLD, None)."""
@@ -332,14 +333,15 @@ class Pipeline:
             if v is None or v.action == dedup.HOLD:
                 return dedup.HOLD, None
             key = self.dedup.decide(dedup_target(s, ctx), dedup_code(s), s.ts, v.action).key
-            outcome, event = self._send(s, v, ctx, key, dedup.NEW, [], now, None)
+            outcome, event = self._send(s, v, ctx, key, dedup.NEW, [], now, None, recheck)
             return outcome, event["event_id"] if event else None
 
     def _send(self, s: Signal, v: Verdict, ctx: Context, key: str, kind: str, absorbed: list[Pending],
-              now: datetime, received: datetime | None) -> tuple[str, dict[str, Any] | None]:
+              now: datetime, received: datetime | None,
+              recheck: tuple[str, str] | None = None) -> tuple[str, dict[str, Any] | None]:
         """사건을 조립해 내고, 낸 것을 기억한다. (처리 결과, 낸 사건). 못 냈으면 사건은 None."""
         correlated = [{"alert": p.s.alert, "source": p.s.source, "ts": iso_z(p.s.ts)} for p in absorbed]
-        event = build(s, v, ctx, key, correlated)
+        event = build(s, v, ctx, key, correlated, recheck)
         try:
             env = self.publisher.publish(event, kind, now)
         except InvalidEvent as e:

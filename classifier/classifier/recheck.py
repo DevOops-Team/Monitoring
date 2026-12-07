@@ -159,7 +159,8 @@ class Results:
 
 
 def investigator(find: Callable[[str, str, int], "tuple[Signal, Context] | None"],
-                 republish: Callable[[Signal, Context, datetime], "tuple[str, str | None]"]) -> Investigate:
+                 republish: Callable[[Signal, Context, datetime, "tuple[str, str]"],
+                                     "tuple[str, str | None]"]) -> Investigate:
     """조사 = 그 실행의 실패를 다시 찾고(enrich.py failed_execution), 찾았으면 새 사건으로 낸다(pipeline.py republish).
     요청에 적힌 노드는 넘기지 않는다: 그 값이 틀려서 온 요청일 수 있다. 작업 · 세대 · 클러스터로만 찾는다."""
     def investigate(r: Request, now: datetime) -> str | None:
@@ -169,7 +170,7 @@ def investigator(find: Callable[[str, str, int], "tuple[Signal, Context] | None"
             raise LookupFailed(f"조회 실패: {e!r}") from e
         if found is None:
             return None
-        outcome, event_id = republish(*found, now)
+        outcome, event_id = republish(*found, now, (r.request_id, r.source_event_id))
         if event_id is None:    # 그때 수집 경로가 죽어 있어 확인하지 못했거나(hold), 사건을 내지 못했다
             raise LookupFailed(f"새 사건을 내지 못함: {outcome}")
         return event_id

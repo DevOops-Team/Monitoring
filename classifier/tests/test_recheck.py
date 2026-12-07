@@ -247,10 +247,10 @@ FOUND = ("signal", "context")
 def test_investigator_looks_up_by_execution_and_republishes():
     asked, sent = [], []
     investigate = recheck.investigator(lambda *a: asked.append(a) or FOUND,
-                                       lambda s, ctx, now: sent.append((s, ctx, now)) or ("published", "abc"))
+                                       lambda *a: sent.append(a) or ("published", "abc"))
     assert investigate(REQUEST, NOW) == "abc"
     assert asked == [("eks-a", "abc12345", 2)]          # 요청에 적힌 노드(node-a)는 넘기지 않는다
-    assert sent == [(*FOUND, NOW)]
+    assert sent == [(*FOUND, NOW, ("0132e2d2-bb81-4222-8f8a-9a4060904c5d", "fault-example-01"))]
 
 
 def test_investigator_nothing_found_is_no_evidence():
