@@ -1,7 +1,7 @@
 """HTTP 층만 본다(가짜 판정 함수). 실제 모델을 올리는 것은 이미지 점검(CI)에서 본다."""
 from fastapi.testclient import TestClient
 
-from model_server.app import MAX_LINES, create_app
+from model_server.app import MAX_CHARS, MAX_LINES, create_app
 
 
 def fake(lines):
@@ -26,3 +26,10 @@ def test_rejects_empty_and_too_many_lines():
 
 def test_healthz():
     assert client.get("/healthz").json() == {"status": "ok", "model": "dev"}
+
+
+def test_long_line_is_cut_before_the_model_sees_it():
+    seen = []
+    c = TestClient(create_app(lambda lines: seen.extend(lines) or [("none", 0.5)] * len(lines)))
+    assert c.post("/predict", json={"lines": ["x" * (MAX_CHARS + 500)]}).status_code == 200
+    assert len(seen[0]) == MAX_CHARS

@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 MAX_LEN = 256      # 학습 때와 같다(train.py). 넘는 토큰은 자른다
 MAX_LINES = 64     # 한 요청에 받는 줄 수
+MAX_CHARS = 4000   # 줄 하나에서 읽는 글자 수. 256토큰은 이 안에 들어온다 → 토크나이저에 긴 줄을 통째로 넘기지 않는다
 BATCH = 16
 
 Predict = Callable[[list[str]], list[tuple[str, float]]]
@@ -64,6 +65,6 @@ def create_app(predict: Predict | None = None) -> FastAPI:
     @app.post("/predict")
     def run(req: Request) -> dict[str, object]:
         return {"model": version,
-                "results": [{"category": c, "confidence": p} for c, p in predict(req.lines)]}
+                "results": [{"category": c, "confidence": p} for c, p in predict([line[:MAX_CHARS] for line in req.lines])]}
 
     return app
