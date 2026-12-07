@@ -191,15 +191,24 @@ Pod 종료 · 작업 실패 사건을 발행한 뒤, 분류기는 모델 서버(
 
 | | 값 |
 |---|---|
-| 모델 | ModernBERT-base 미세조정. 로그 한 줄 → `app` · `infra` · `network` · `none`. 가중치는 릴리스 `classifier-model-<작업 ID>`에 첨부하고 이미지 빌드 때 받는다 |
+| 모델 | ModernBERT-base 미세조정. 로그 한 줄 → 원인 `app` · `infra` · `network`, 평범한 줄 `none`, 원인이 아닌 줄 `symptom`(12/07 v3부터). 가중치는 릴리스 `classifier-model-<작업 ID>`에 첨부하고 이미지 빌드 때 받는다 |
 | 보내는 줄 | 그 작업 · 세대의 학습 Pod(컨테이너 전부) 로그에서 신호 시각 앞 10분 ~ 뒤 1분의 끝 60줄. `normalize()`를 거쳐 같은 줄은 한 번만 |
-| 작업 하나의 답 | `none`이 아닌 줄 중 확신이 가장 높은 것. 전부 `none`이면 `none` |
+| 작업 하나의 답 | 원인이라고 답한 줄 중 확신이 가장 높은 것. 평범한 줄 · 증상 줄 · 확신 0.6 미만은 고르지 않는다. 고를 줄이 없으면 `none`(= 모델은 원인을 모른다) |
 | 남는 것 | 로그 `model.verdict`(`rule_category` · `rule_action` · `model_category` · `confidence` · `line` · `model`) · 지표 `classifier_model_verdicts_total{rule, model}` · 실패는 `classifier_model_failed_total`과 로그 `model.failed` |
 | 판정을 막지 않는다 | 발행이 끝난 뒤 큐(100건)에 넣고 별도 스레드가 Loki 조회(3초) · 모델 요청(5초)을 한다. 실패하면 버린다 |
 | 끄기 | `MODEL_URL` 또는 `LOKI_URL`이 없으면 아무것도 안 한다(kind에는 모델 서버가 없다) |
 | 모델 바꾸기 | `classifier-model/tools/export_model.py` → 새 릴리스에 첨부 → `classifier-model/Dockerfile`의 `MODEL_RELEASE` · 체크섬 → 새 이미지가 나온 뒤 `deploy/monitoring-cluster/classifier/model.yaml`의 태그를 손으로 올린다(배포 봇 없음) |
 
-**지금 모델을 조치에 쓰면 안 되는 이유(12/07, 실제 작업 6개 중 3개 틀림)**: 평가(253/262)는 원인 줄만 모은 것인데 실제로는 증상 줄이 같이 들어온다. 워커 강제 종료는 살아 있던 랭크의 `Connection closed by remote peer`를 보고 `network`로, 통신 손실 30%는 원인 줄이 없어 종료 요약 줄을 보고 `app`으로, S3 403 준비 단계 실패는 `app`으로 답했다. 다음 순서: ① 증상 줄 클래스를 추가해 재학습 ② 입력에 랭크별 종료 코드 · 먼저 죽은 랭크를 더함 ③ 기록으로 실제 장애의 일치율을 본 뒤 조치에 연결.
+**모델 판 (가중치 릴리스)**
+
+| 판 | 학습 | 줄 단위 | 실제 작업 6개(12/03 ~ 12/04의 로그를 운영 Loki에서 읽음) |
+|---|---|---|---|
+| `classifier-model-ac594608` | 12/04, 2,431줄 · 답 4가지 | 253/262 | 3개 오답: 워커 강제 종료 → `network`(살아 있던 랭크의 `Connection closed by remote peer`), 통신 손실 30% → `app`(종료 요약 줄), S3 403 → `app` |
+| `classifier-model-a3f82561` | 12/07, 2,941줄 · 답 5가지(`symptom` 추가, 운영 Loki 실제 줄 포함) · 5 epoch | 482/501 | 4개 정답(S3 403 → `infra` 0.99 · 코드 오류 2건 → `app` · 정상 → `none`). 강제 종료 · 통신 손실은 원인 줄이 없어 `none`(0.43으로 고른 답은 0.6 기준으로 버림) |
+
+두 판의 줄 단위 값은 평가 묶음이 달라 서로 비교하지 않는다. 데이터 만드는 법과 출처는 Confluence 「분류기 AI 모델(ADR-45) 데이터 출처 정리」(44171343).
+
+**아직 조치에 쓰지 않는 이유**: 원인 줄이 남지 않는 장애(워커 강제 종료 · 통신 손실)는 줄만으로는 가를 수 없어 답이 `none`이다. 다음 순서: ① 입력에 랭크별 종료 코드 · 먼저 죽은 랭크를 더함 ② 기록(`model.verdict`)으로 실제 장애의 일치율을 본 뒤 조치에 연결.
 
 ## 6. 발행
 

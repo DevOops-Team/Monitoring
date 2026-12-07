@@ -34,7 +34,7 @@ spec:
       containers:
         - name: model
           # 배포 봇을 쓰지 않는다. 모델 · 서버 코드(classifier-model/)가 바뀌어 새 이미지가 나오면 이 태그를 손으로 올린다
-          image: ghcr.io/devoops-team/classifier-model:1.66.0
+          image: ghcr.io/devoops-team/classifier-model:1.68.0
           ports:
             - {name: http, containerPort: 8080}
           # 가중치(약 600MB)를 올린 뒤에 포트가 열린다

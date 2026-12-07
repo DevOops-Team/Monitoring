@@ -12,13 +12,13 @@ RUN pip install -r requirements.txt
 
 # 폴더를 먼저 만든다: ADD --chmod=644가 폴더까지 만들면 폴더도 644가 돼 uid 1000이 안을 못 읽는다
 RUN mkdir /model
-ARG MODEL_RELEASE=classifier-model-ac594608
+ARG MODEL_RELEASE=classifier-model-a3f82561
 ARG BASE_URL=https://github.com/DevOops-Team/Monitoring/releases/download/${MODEL_RELEASE}
-ADD --chmod=644 --checksum=sha256:e20dc32fe38ac155d0a0cf3177cf8100a17814b8016fe97799bb1bc746a2f500 ${BASE_URL}/config.json /model/
+ADD --chmod=644 --checksum=sha256:5574b22ff010bd7f7d4a2929e0ab622093d2a5bf6f1ae67d4d641a4be4e725b1 ${BASE_URL}/config.json /model/
 ADD --chmod=644 --checksum=sha256:ea97ecdbcc73713039d8d64dbb05e3689495c96657fbd9a18f5bed381be81049 ${BASE_URL}/special_tokens_map.json /model/
 ADD --chmod=644 --checksum=sha256:2966a59b9e9cf122279aec1249e22e5bc7ad8430c754e95031b13fd128d4e560 ${BASE_URL}/tokenizer_config.json /model/
 ADD --chmod=644 --checksum=sha256:6c8aaa9a542084f2457eab775d4eeb51f92a70c0fd9de28d5edb0ddec3c08d30 ${BASE_URL}/tokenizer.json /model/
-ADD --chmod=644 --checksum=sha256:96bccb1679e00113234baf53ab82e11037b3d20de579c83fe19aa79cf127b300 ${BASE_URL}/model.safetensors /model/
+ADD --chmod=644 --checksum=sha256:e93357871df0462068a82cb3adeeb9a7011256cf3a56c65f2f20b78256da2ef4 ${BASE_URL}/model.safetensors /model/
 
 COPY model_server/ model_server/
 
