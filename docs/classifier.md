@@ -176,7 +176,7 @@ Alertmanager 웹훅 ─▶ signals ─▶ enrich ─▶ intended ─▶ rules �
 `rules.py`가 맞추지 못한 신호는 함수 `unmatched()` 하나로 모인다. 지금은 `hold` 이벤트를 내고 카운터 `classifier_unmatched_total`과 로그 줄을 남긴다.
 모델(형식 없는 로그 줄 · 신호 충돌 판정)을 붙일 때는 이 함수만 바꾼다. 그때도 조건은 같다: 룰 우선, 저확신은 `hold`, 되돌릴 수 있는 조치만, 스키마 검증을 통과한 것만 발행.
 
-**로그 줄 정규화 (ADR-45, GPU-191)**: 모델에 넣기 전 로그 줄은 `classifier/normalize.py`의 `normalize()` 하나를 거친다. 학습 스크립트도 이 함수를 가져다 쓴다(학습 · 추론 전처리가 어긋나지 않게). 아직 판정 경로에는 연결하지 않았다.
+**로그 줄 정규화 (ADR-45, GPU-191)**: 모델에 넣기 전 로그 줄은 `classifier/normalize.py`의 `normalize()` 하나를 거친다. 학습 스크립트도 이 함수를 가져다 쓴다(학습 · 추론 전처리가 어긋나지 않게). 모델에 보내는 줄(5.1절)이 이 함수를 거친다.
 
 | | 값 |
 |---|---|
@@ -184,6 +184,22 @@ Alertmanager 웹훅 ─▶ signals ─▶ enrich ─▶ intended ─▶ rules �
 | 남김 | 종료 코드 · 시그널 · Xid 번호 · 버전 · 오류 클래스 이름 · 소스 줄 번호 · 이름을 모르는 그 밖의 숫자 전부 |
 
 이름을 아는 패턴만 바꾼다. 패턴은 Loki 실제 줄(2026-11-21 ~ 11-26)로 잡았고, Xid 줄만 NVIDIA 문서 형식 기준이다(실제 줄 없음, GPU-218).
+
+### 5.1 모델의 답을 기록만 한다 (ADR-45, GPU-191, 2026-12-07)
+
+Pod 종료 · 작업 실패 사건을 발행한 뒤, 분류기는 모델 서버(`classifier-model/`, Deployment `classifier-model`)에 물어보고 답을 **기록만** 한다. 사건 · 조치는 판정 표 그대로다. 위의 `unmatched()` 자리가 아니라 종료 사건마다 묻는다: Pod 종료는 표에서 항상 `app` · 재시작으로 맞춰져서, 나란히 적어야 비교가 된다.
+
+| | 값 |
+|---|---|
+| 모델 | ModernBERT-base 미세조정. 로그 한 줄 → `app` · `infra` · `network` · `none`. 가중치는 릴리스 `classifier-model-<작업 ID>`에 첨부하고 이미지 빌드 때 받는다 |
+| 보내는 줄 | 그 작업 · 세대의 학습 Pod(컨테이너 전부) 로그에서 신호 시각 앞 10분 ~ 뒤 1분의 끝 60줄. `normalize()`를 거쳐 같은 줄은 한 번만 |
+| 작업 하나의 답 | `none`이 아닌 줄 중 확신이 가장 높은 것. 전부 `none`이면 `none` |
+| 남는 것 | 로그 `model.verdict`(`rule_category` · `rule_action` · `model_category` · `confidence` · `line` · `model`) · 지표 `classifier_model_verdicts_total{rule, model}` · 실패는 `classifier_model_failed_total`과 로그 `model.failed` |
+| 판정을 막지 않는다 | 발행이 끝난 뒤 큐(100건)에 넣고 별도 스레드가 Loki 조회(3초) · 모델 요청(5초)을 한다. 실패하면 버린다 |
+| 끄기 | `MODEL_URL` 또는 `LOKI_URL`이 없으면 아무것도 안 한다(kind에는 모델 서버가 없다) |
+| 모델 바꾸기 | `classifier-model/tools/export_model.py` → 새 릴리스에 첨부 → `classifier-model/Dockerfile`의 `MODEL_RELEASE` · 체크섬 → 새 이미지가 나온 뒤 `deploy/monitoring-cluster/classifier/model.yaml`의 태그를 손으로 올린다(배포 봇 없음) |
+
+**지금 모델을 조치에 쓰면 안 되는 이유(12/07, 실제 작업 6개 중 3개 틀림)**: 평가(253/262)는 원인 줄만 모은 것인데 실제로는 증상 줄이 같이 들어온다. 워커 강제 종료는 살아 있던 랭크의 `Connection closed by remote peer`를 보고 `network`로, 통신 손실 30%는 원인 줄이 없어 종료 요약 줄을 보고 `app`으로, S3 403 준비 단계 실패는 `app`으로 답했다. 다음 순서: ① 증상 줄 클래스를 추가해 재학습 ② 입력에 랭크별 종료 코드 · 먼저 죽은 랭크를 더함 ③ 기록으로 실제 장애의 일치율을 본 뒤 조치에 연결.
 
 ## 6. 발행
 
