@@ -651,3 +651,40 @@ def test_failed_execution_lookup_failure_is_raised_not_swallowed(failing):
                "kube_pod_labels": PLACED, failing: TimeoutError("timed out")}
     with pytest.raises(TimeoutError):
         Enricher(recheck_mimir(**answers)).failed_execution("eks-a", "3f9a1c2e", 3)
+
+
+# --- 사이트 신호의 근거 읽기 (GPU-220) ---
+
+def evidence_rows(up=0.0, at=TS.timestamp() - 20):
+    name = lambda n, **labels: {"__name__": f"site_evidence_{n}", "job": "site-evidence-exporter", **labels}
+    return [{**name("vpn_tunnels_up"), "__value__": up}, {**name("vpn_tunnels_total"), "__value__": 2.0},
+            {**name("instances_running", eks_cluster="eks-a"), "__value__": 5.0},
+            {**name("instances_impaired", eks_cluster="eks-a"), "__value__": 1.0},
+            {**name("instances_running", eks_cluster="eks-b"), "__value__": 9.0},
+            {**name("last_success_timestamp_seconds", api="vpn"), "__value__": at},
+            {**name("last_success_timestamp_seconds", api="instances"), "__value__": at + 5}]
+
+
+def test_site_readings_are_off_by_default():
+    mimir = FakeMimir(site_evidence_=evidence_rows())
+    assert Enricher(mimir)(site()).site is None
+    assert not any("site_evidence_" in expr for expr, _ in mimir.calls)
+
+
+def test_site_readings_of_that_cluster_now():
+    mimir = FakeMimir(site_evidence_=evidence_rows())
+    r = Enricher(mimir, clock=lambda: TS, site_evidence=True)(site()).site
+    assert r == {"observed_at": TS, "vpn_tunnels_up": 0, "vpn_tunnels_total": 2, "instances_running": 5,
+                 "instances_impaired": 1, "aws_observed_at": TS.timestamp() - 20}     # 두 조회 중 더 오래된 쪽
+    expr, at = next(c for c in mimir.calls if "site_evidence_" in c[0])
+    assert 'job="site-evidence-exporter"' in expr and at == TS      # 출처를 고정하고 지금 값을 읽는다
+
+
+def test_site_readings_missing_or_failed_are_none():
+    empty = {"observed_at": TS, "vpn_tunnels_up": None, "vpn_tunnels_total": None, "instances_running": None,
+             "instances_impaired": None, "aws_observed_at": None}
+    for mimir in (FakeMimir(), FakeMimir(site_evidence_=RuntimeError("down"))):
+        assert Enricher(mimir, clock=lambda: TS, site_evidence=True)(site()).site == empty
+    rows = [r for r in evidence_rows() if r.get("eks_cluster") != "eks-a" and r.get("api") != "vpn"]
+    r = Enricher(FakeMimir(site_evidence_=rows), clock=lambda: TS, site_evidence=True)(site()).site
+    assert (r["instances_running"], r["aws_observed_at"]) == (None, None)     # 다른 클러스터 값을 쓰지 않는다

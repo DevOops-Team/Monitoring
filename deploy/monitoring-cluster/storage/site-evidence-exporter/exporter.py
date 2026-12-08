@@ -5,11 +5,12 @@ AWS EC2 API(인터넷 경로)를 15초마다 읽어 :9106/metrics로 연다. Age
 이 조회도 pfSense · 회선은 VPN과 같이 쓴다 → 조회가 실패하면 값은 마지막 것으로 남고 성공 시각만 낡는다(분류기가 낡은 근거는 안 쓴다).
 
   site_evidence_vpn_tunnels_up / _total            AWS가 본 터널(vgwTelemetry) 중 UP인 수 / 전체. 연결 상태가 available인 것만
-  site_evidence_instances_running{cluster}         태그 eks:cluster-name이 붙은 인스턴스 중 running인 수
-  site_evidence_instances_impaired{cluster}        그중 상태 검사(system · instance)가 impaired인 수
+  site_evidence_instances_running{eks_cluster}     태그 eks:cluster-name이 붙은 인스턴스 중 running인 수
+  site_evidence_instances_impaired{eks_cluster}    그중 상태 검사(system · instance)가 impaired인 수
   site_evidence_last_success_timestamp_seconds{api}  api = vpn | instances. 마지막으로 조회에 성공한 시각
 
-cluster 라벨은 지표의 cluster와 같은 형식(eks-a)이다: EKS 이름 devoops-prod-eks-a에서 CLUSTER_PREFIX를 뗀다.
+eks_cluster 값은 다른 지표의 cluster와 같은 형식(eks-a)이다: EKS 이름 devoops-prod-eks-a에서 CLUSTER_PREFIX를 뗀다.
+라벨 이름이 cluster가 아닌 이유: Agent가 긁는 대상에 cluster="monitoring"을 붙여서 겹친다.
 종료된 인스턴스만 남은 클러스터도 running 0으로 낸다(EC2가 종료된 인스턴스를 약 1시간 보여 준다. 그 뒤에는 시계열이 없다).
 """
 import hashlib
@@ -143,9 +144,9 @@ def render():
                   "# TYPE site_evidence_vpn_tunnels_total gauge", f"site_evidence_vpn_tunnels_total {total}"]
     if state["instances"]:
         lines += ["# TYPE site_evidence_instances_running gauge",
-                  *(f'site_evidence_instances_running{{cluster="{c}"}} {r}' for c, (r, _) in sorted(state["instances"].items())),
+                  *(f'site_evidence_instances_running{{eks_cluster="{c}"}} {r}' for c, (r, _) in sorted(state["instances"].items())),
                   "# TYPE site_evidence_instances_impaired gauge",
-                  *(f'site_evidence_instances_impaired{{cluster="{c}"}} {i}' for c, (_, i) in sorted(state["instances"].items()))]
+                  *(f'site_evidence_instances_impaired{{eks_cluster="{c}"}} {i}' for c, (_, i) in sorted(state["instances"].items()))]
     if state["at"]:
         lines += ["# TYPE site_evidence_last_success_timestamp_seconds gauge",
                   *(f'site_evidence_last_success_timestamp_seconds{{api="{a}"}} {t:.3f}' for a, t in sorted(state["at"].items()))]

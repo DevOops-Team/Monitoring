@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -39,18 +40,20 @@ class Rules:
         return s.xid in ignore["xid"] or s.exit_code in ignore["exit_code"] or s.reason in ignore["reason"]
 
     def judge(self, s: Signal, collector_healthy: bool, oom: bool = False, worth: bool = True,
-              evicted: str | None = None, rebalanced: bool = False, code_error: bool = False) -> Verdict | None:
+              evicted: str | None = None, rebalanced: bool = False, code_error: bool = False,
+              site_cause: str | None = None) -> Verdict | None:
         """None = 이벤트를 만들지 않는다. oom = 신호 밖(trainer 로그)에서 메모리 부족을 확인했다.
         code_error = trainer 로그의 예외 줄로 학습 코드 문제를 확인했다. enrich.py가 찾는다.
         worth = 스트래글러를 옮길 만하다(straggler_evidence). 아니면 category는 두고 hold.
         evicted = 그 작업의 Pod가 쫓겨났다("pod" = 그 Pod의 한도 초과, "node" = 노드 압박). enrich.py가 찾는다.
-        rebalanced = 그 작업의 노드를 노드그룹이 재조정 권고로 비우는 중이었다. enrich.py가 찾는다."""
+        rebalanced = 그 작업의 노드를 노드그룹이 재조정 권고로 비우는 중이었다. enrich.py가 찾는다.
+        site_cause = 사이트 신호의 원인(site_evidence()가 정한 값). 없으면 지금까지의 사이트 판정."""
         if self.ignored(s):
             return None
-        v = self._match(s, oom, evicted, rebalanced, code_error) or self.unmatched(s)
+        v = self._match(s, oom, evicted, rebalanced, code_error, site_cause) or self.unmatched(s)
         if s.signal == "straggler" and not worth:
             v = replace(v, action="hold")
-        if not collector_healthy and v.category != "site":
+        if not collector_healthy and s.signal != "site":     # 사이트 신호는 수집 경로가 죽는 것이 당연하다
             v = self.hold(v)
         return v
 
@@ -60,7 +63,9 @@ class Rules:
         return replace(v, action=down["action"], confidence=float(down["confidence"]))
 
     def _match(self, s: Signal, oom: bool = False, evicted: str | None = None,
-               rebalanced: bool = False, code_error: bool = False) -> Verdict | None:
+               rebalanced: bool = False, code_error: bool = False, site_cause: str | None = None) -> Verdict | None:
+        if s.signal == "site" and site_cause in self.table["site_cause"]["verdicts"]:
+            return _verdict(self.table["site_cause"]["verdicts"][site_cause])
         if s.signal == "xid":
             for row in self.table["xid"]:
                 if s.xid in row["xids"]:
@@ -88,6 +93,28 @@ class Rules:
         cost = t["migration_cost_seconds"]
         evidence = {"duration_seconds": duration, "cause_node": node, "estimated_gain_seconds": round(loss - cost)}
         return evidence, duration >= t["min_duration_seconds"] and loss >= t["safety_factor"] * cost
+
+    def site_evidence(self, r: dict[str, Any]) -> dict[str, Any]:
+        """사이트 신호의 근거(enrich.py가 읽은 값) → 사건에 넣을 site_evidence. 원인(cause)을 여기서 정한다.
+        r = observed_at(읽은 시각) · vpn_tunnels_up · vpn_tunnels_total · instances_running · instances_impaired ·
+        aws_observed_at(AWS 조회에 마지막으로 성공한 epoch 초). 못 읽은 값은 None.
+        값이 하나라도 없거나 낡았으면 원인을 정하지 않는다(undetermined → 지금까지의 사이트 판정)."""
+        up, total, running, impaired, aws_at = (r[k] for k in (
+            "vpn_tunnels_up", "vpn_tunnels_total", "instances_running", "instances_impaired", "aws_observed_at"))
+        fresh = aws_at is not None and r["observed_at"].timestamp() - aws_at <= self.table["site_cause"]["max_evidence_age_seconds"]
+        cause = "undetermined"
+        if fresh and None not in (up, total, running, impaired):
+            healthy = running - impaired
+            if total >= 1 and up == 0 and healthy >= 1:
+                cause = "management_path"
+            elif up >= 1 and healthy == 0:
+                cause = "eks"
+
+        def iso(t: datetime) -> str:
+            return t.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        return {"state": "down", "cause": cause, "observed_at": iso(r["observed_at"]),
+                "vpn_tunnels_up": up, "vpn_tunnels_total": total, "instances_running": running, "instances_impaired": impaired,
+                "aws_observed_at": None if aws_at is None else iso(datetime.fromtimestamp(aws_at, timezone.utc))}
 
     def unmatched(self, s: Signal) -> Verdict:
         """표에 없는 신호가 모이는 자리. 모델을 붙일 때 이 함수만 바꾼다 (docs/classifier.md 5절)."""

@@ -533,6 +533,84 @@
           },
           "suggested_action": {
             "const": "hold"
+          },
+          "site_evidence": {
+            "required": [
+              "vpn_tunnels_up",
+              "vpn_tunnels_total",
+              "instances_running",
+              "instances_impaired",
+              "aws_observed_at"
+            ],
+            "properties": {
+              "vpn_tunnels_total": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "instances_impaired": {
+                "type": "integer"
+              },
+              "aws_observed_at": {
+                "type": "string"
+              },
+              "vpn_tunnels_up": {
+                "const": 0
+              },
+              "instances_running": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "site_evidence"
+        ],
+        "properties": {
+          "site_evidence": {
+            "properties": {
+              "cause": {
+                "const": "eks"
+              }
+            },
+            "required": [
+              "cause"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "site_evidence": {
+            "required": [
+              "vpn_tunnels_up",
+              "vpn_tunnels_total",
+              "instances_running",
+              "instances_impaired",
+              "aws_observed_at"
+            ],
+            "properties": {
+              "vpn_tunnels_total": {
+                "type": "integer"
+              },
+              "instances_impaired": {
+                "type": "integer"
+              },
+              "aws_observed_at": {
+                "type": "string"
+              },
+              "vpn_tunnels_up": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "instances_running": {
+                "type": "integer"
+              }
+            }
           }
         }
       }

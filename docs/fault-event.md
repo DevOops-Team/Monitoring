@@ -53,7 +53,7 @@
 - `category: straggler` + `suggested_action: evacuate_preemptive`면 `straggler_evidence` 필수, `duration_seconds` ≥ 180 · `estimated_gain_seconds` ≥ 1 (ADR-37, 컨트롤러 조건과 같은 값. 2026-12-02에 600 → 180, GPU-296)
 - `straggler_evidence`는 `category: straggler`에만 허용. `hold`에는 값 제한 없이 넣을 수 있다(HOLD 이유 확인용)
 - `recheck_request_id`와 `source_event_id`는 둘 다 있거나 둘 다 없어야 한다
-- `site_evidence`는 `source: site`에만 허용. `state: down`이면 `cause` 필수, `state: recovered`면 `recovers_event_id` 필수 · `suggested_action`은 `none`, `cause: management_path`면 `category: network` · `suggested_action: hold`
+- `site_evidence`는 `source: site`에만 허용. `state: down`이면 `cause` 필수, `state: recovered`면 `recovers_event_id` 필수 · `suggested_action`은 `none`, `cause: management_path`면 `category: network` · `suggested_action: hold`. `management_path` · `eks`는 그 판정을 받치는 값이 있어야 한다(터널 · 인스턴스 값과 `aws_observed_at`이 null이 아니고, `management_path`는 `vpn_tunnels_up` 0 · `instances_running` ≥ 1, `eks`는 `vpn_tunnels_up` ≥ 1)
 - `dedup_key`는 `대상|코드|10자리 epoch 초` 형식만 허용 (ISO 시각 문자열 금지: `…11Z`와 `…11.000Z`가 다른 키가 되는 것 방지)
 
 ### 2.1 중복 처리 규칙
@@ -103,7 +103,7 @@ EKS 지표가 2분 끊기면 분류기는 VPN이 끊긴 것인지 EKS가 죽은 
 | 근거가 60초 넘게 낡았거나 못 읽음 | | `undetermined` | `site` · `fence_evacuate` (지금과 같음) |
 
 - `site_evidence` 필드: `state`(`down`) · `cause` · `observed_at`(분류기가 근거를 읽은 시각) · `vpn_tunnels_up` · `vpn_tunnels_total` · `instances_running` · `instances_impaired` · `aws_observed_at`(AWS 조회에 마지막으로 성공한 시각). 못 읽은 값은 null. 마지막 지표 시각은 지금처럼 `ts`
-- **판정은 사건을 낼 때 1회다.** 그 뒤 상태가 바뀌어도(VPN이 끊긴 채 EKS까지 죽는 경우 등) 다시 내지 않는다
+- **판정은 알람이 울리는 동안만 한다**(끊긴 뒤 약 2분 ~ 10분, 펜싱되면 그때까지). 그동안 1분마다 근거를 다시 읽어, 조치가 달라지면 같은 `dedup_key`의 재판정 사건으로 낸다: `hold`(VPN 단절)로 낸 뒤 인스턴스가 죽으면 `fence_evacuate`가 나간다. 반대로 `fence_evacuate`를 낸 뒤의 `hold`와, 원인을 냈던 사건 뒤의 `undetermined`는 내지 않는다(아는 것이 적은 판정이 먼저 낸 판정을 뒤집지 않는다). 알람이 꺼진 뒤의 변화는 사건으로 나가지 않는다
 - **온프레 인터넷이 끊긴 경우는 지금처럼 사건을 내지 않는다**(알람 룰이 1.1.1.1 프로브 실패로 억제)
 - AWS 조회도 pfSense · 회선은 VPN과 같이 쓴다. 조회가 안 되면 `undetermined`다
 - **인스턴스가 살아 있다는 것은 학습이 돈다는 근거가 아니다.** `management_path`는 「대피하지 말 것」까지만 말한다. 학습 생존(하트비트 · 진행)과 옛 실행 종료 증거는 컨트롤러가 계속 검증한다

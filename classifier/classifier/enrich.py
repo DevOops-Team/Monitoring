@@ -60,6 +60,7 @@ STEP_NORMAL_BEFORE = timedelta(minutes=1)
 # 그보다 오래된 실행은 중단 · 펜싱됐는지도 알 수 없다
 RECHECK_LOOKBACK = "24h"
 RECHECK_ALERT = "HoldRecheck"       # 재조회로 만든 신호의 알람 이름 자리. 실제 알람 룰은 아니다
+SITE_EVIDENCE_JOB = "site-evidence-exporter"    # 근거 지표의 출처를 고정한다(Agent scrape 잡 이름). 바꾸면 같이
 MANAGER_CLUSTER = "onprem-manager"  # JobSet이 있는 곳. 룰 FailoverJobFailed와 같은 값
 # 「느린 step 시간」을 재는 창 = 느려진 시각부터 지금까지(이 범위 안에서). 고정 5분으로 재면 알람이 3분 만에 올 때
 # 창에 정상 구간이 섞이고, step 수는 정상 쪽이 훨씬 많아 평균이 정상 값 쪽으로 끌려간다(이득이 작게 계산된다, GPU-296)
@@ -118,14 +119,16 @@ def loki_first_line(base_url: str, timeout: float = 3.0) -> Logs:
 
 class Enricher:
     def __init__(self, query: Query, logs: Logs | None = None,
-                 clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)):
+                 clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc), site_evidence: bool = False):
         self.query = query
+        self.site_evidence = site_evidence      # 사이트 신호에 터널 · 인스턴스 근거를 읽어 붙인다(GPU-220). 기본 꺼짐
         self.clock = clock
         self.logs = logs        # 없으면 작업 실패 사건은 노드 없이 나간다
 
     def __call__(self, s: Signal) -> Context:
         if s.signal == "site":      # 클러스터가 통째로 안 보인다. 끊기기 전 마지막 지표로 그때 돌던 작업만 찾는다
-            return Context(az=UNKNOWN_AZ, collector_healthy=False, jobs=self._cluster_jobs(s))
+            return Context(az=UNKNOWN_AZ, collector_healthy=False, jobs=self._cluster_jobs(s),
+                           site=self._site_readings(s) if self.site_evidence else None)
         if s.signal == "node_lost":     # 노드가 사라졌다. 그 노드의 Fluent Bit이 꺼진 건 당연하니 클러스터 수집 경로만 본다
             return Context(az=self._az(s, at=s.ts), collector_healthy=self._collector_healthy(s, node_path=False),
                            jobs=self._cluster_jobs(s, node=s.node))
@@ -386,6 +389,30 @@ class Enricher:
             g = r.get("label_devoops_generation", "")
             generations.setdefault(r["label_devoops_job_id"], []).extend([int(g)] if g.isdigit() else [])
         return tuple((job, max(gens) if gens else None) for job, gens in sorted(generations.items()))
+
+    def _site_readings(self, s: Signal) -> dict[str, Any]:
+        """지금 AWS API로 본 터널 · 그 클러스터의 인스턴스 값(site-evidence-exporter). 못 읽은 값은 None.
+        aws_observed_at = 두 조회(vpn · instances) 중 더 오래 전에 성공한 쪽의 시각. 하나라도 없으면 None.
+        원인은 여기서 정하지 않는다(rules.py site_evidence)."""
+        now = self.clock()
+        rows = self._try("site_evidence", s, f'{{__name__=~"site_evidence_.+", job="{SITE_EVIDENCE_JOB}"}}', now) or []
+
+        def value(name: str, **labels: str) -> float | None:
+            found = [r["__value__"] for r in rows
+                     if r.get("__name__") == name and all(r.get(k) == v for k, v in labels.items())]
+            return found[0] if len(found) == 1 else None
+
+        def count(name: str, **labels: str) -> int | None:
+            v = value(name, **labels)
+            return None if v is None else int(v)
+
+        at = [value("site_evidence_last_success_timestamp_seconds", api=api) for api in ("vpn", "instances")]
+        return {"observed_at": now,
+                "vpn_tunnels_up": count("site_evidence_vpn_tunnels_up"),
+                "vpn_tunnels_total": count("site_evidence_vpn_tunnels_total"),
+                "instances_running": count("site_evidence_instances_running", eks_cluster=s.cluster),
+                "instances_impaired": count("site_evidence_instances_impaired", eks_cluster=s.cluster),
+                "aws_observed_at": None if None in at else min(at)}
 
     def _ksm_was_up(self, s: Signal) -> bool:
         """신호 시각(직전 5분)에 그 클러스터 KSM이 긁히고 있었나. 조회 실패 · 지표 없음 · 0이면 False."""

@@ -36,6 +36,9 @@ class Context:
     step_seconds: tuple[float, float] | None = None
     evidence: dict[str, Any] | None = None      # straggler 전용: 사건에 넣을 straggler_evidence (pipeline.py가 채운다)
     worth: bool = True              # straggler 전용: 옮길 만하다. False면 hold (rules.py)
+    # site 전용(SITE_EVIDENCE를 켰을 때만): AWS API로 본 터널 · 인스턴스 값(enrich.py). 꺼져 있으면 None
+    site: dict[str, Any] | None = None
+    site_evidence: dict[str, Any] | None = None     # site 전용: 사건에 넣을 site_evidence (pipeline.py가 채운다)
 
 
 def iso_z(ts: datetime) -> str:
@@ -90,5 +93,6 @@ def build(s: Signal, v: Verdict, ctx: Context, dedup_key: str,
         "confidence": v.confidence,
         "suggested_action": v.action,
         **({"straggler_evidence": ctx.evidence} if ctx.evidence else {}),
+        **({"site_evidence": ctx.site_evidence} if ctx.site_evidence else {}),
         **({"recheck_request_id": recheck[0], "source_event_id": recheck[1]} if recheck else {}),
     }

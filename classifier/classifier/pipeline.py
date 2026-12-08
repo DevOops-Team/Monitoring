@@ -90,6 +90,8 @@ class Pipeline:
         # (job_id, generation, node) → 이미 낸 스트래글러 사건의 (마지막으로 낸 시각, 다시 낸 횟수).
         # 느린 동안 알람이 1분마다 다시 온다. hold로 낸 사건은 횟수를 상한으로 적어 다시 내지 않는다
         self.stragglers: dict[tuple[str, int, str], tuple[datetime, int]] = {}
+        # (cluster, job_id, generation) → 원인 근거(site_evidence)를 실어 낸 사이트 사건의 (event_id, 신호 시각, cause)
+        self.sites: dict[tuple[str, str | None, int | None], tuple[str, datetime, str]] = {}
         self._lock = threading.Lock()       # 웹훅은 스레드 풀, 대기 처리는 타이머 스레드에서 돈다
 
         self.registry = CollectorRegistry()
@@ -140,6 +142,8 @@ class Pipeline:
                 del self.exits[key]
             for key in [k for k, (ts, _) in self.stragglers.items() if ts < now - intended.KEEP]:
                 del self.stragglers[key]
+            for key in [k for k, (_, ts, _) in self.sites.items() if ts < now - intended.KEEP]:
+                del self.sites[key]
 
     def restore(self, envelope: dict[str, Any]) -> None:
         """시작할 때 Kafka gpu.fault에서 읽은, 전에 낸 이벤트 1건을 기억에 되돌린다 (7절)."""
@@ -205,9 +209,13 @@ class Pipeline:
         return outcome
 
     def _site(self, s: Signal, ctx: Context, now: datetime) -> str:
-        """작업마다 사건 1건. 조회가 실패하면 job_id 없는 1건(컨트롤러가 HOLD → 사람이 본다)."""
+        """작업마다 사건 1건. 조회가 실패하면 job_id 없는 1건(컨트롤러가 HOLD → 사람이 본다).
+        근거를 읽었으면(SITE_EVIDENCE) 원인을 정해 싣는다. 알람이 울리는 동안 재전송마다 다시 읽으므로 원인이 달라질 수 있다:
+        조치가 달라지면 재판정으로 나가되(중복 제거), 「모르겠다」가 먼저 낸 판정을 뒤집지는 않는다(_site_known)."""
+        if ctx.site is not None:
+            ctx = replace(ctx, site_evidence=self.rules.site_evidence(ctx.site))
         if ctx.jobs is None:
-            return self._emit(s, ctx, now)
+            return DUPLICATE if self._site_known(s, ctx, None, None) else self._emit(s, ctx, now)
         jobs = [(job, gen) for job, gen in ctx.jobs
                 if gen is None or not (self.lifecycle.intended(job, gen) or (self.lifecycle.latest(job) or 0) > gen)]
         if not jobs:
@@ -215,13 +223,21 @@ class Pipeline:
             return NO_JOBS
         # job.lifecycle을 못 읽으면 위 거르기가 비어 있다 → 취소된 작업을 되살리지 않게 hold (Pod 종료와 같은 기준)
         hold = not self.lifecycle.healthy
-        outcomes = [self._emit(s, replace(ctx, job_id=job, generation=gen, jobs=None), now, hold=hold)
+        outcomes = [DUPLICATE if self._site_known(s, ctx, job, gen) else
+                    self._emit(s, replace(ctx, job_id=job, generation=gen, jobs=None), now, hold=hold)
                     for job, gen in jobs]
         # 하나라도 못 냈으면 Alertmanager가 다시 보내게 한다. 이미 낸 작업은 그때 duplicate로 걸러진다
         for outcome in (PUBLISH_FAILED, PUBLISHED):
             if outcome in outcomes:
                 return outcome
         return outcomes[0]
+
+    def _site_known(self, s: Signal, ctx: Context, job: str | None, gen: int | None) -> bool:
+        """같은 끊김으로 이미 원인을 실어 낸 작업인데 이번에는 원인을 못 정했다. 근거가 낡았다는 이유로
+        먼저 낸 hold(VPN 단절)가 fence_evacuate로 뒤집히면 안 된다 → 내지 않는다."""
+        last = self.sites.get((s.cluster, job, gen))
+        return (last is not None and ctx.site_evidence is not None and ctx.site_evidence["cause"] == "undetermined"
+                and abs((s.ts - last[1]).total_seconds()) <= dedup.WINDOW_SECONDS)
 
     def _node_lost(self, s: Signal, ctx: Context, now: datetime) -> str:
         """노드 소실 · 스팟 회수 예고. 그 노드에서 돌던 작업의 사건 1건. 작업이 없던 노드면 내지 않는다.
@@ -303,7 +319,8 @@ class Pipeline:
     def _emit(self, s: Signal, ctx: Context, now: datetime, hold: bool = False,
               received: datetime | None = None) -> str:
         v = self.rules.judge(s, ctx.collector_healthy, oom=ctx.oom, worth=ctx.worth, evicted=ctx.evicted,
-                             rebalanced=ctx.rebalanced, code_error=ctx.code_error)
+                             rebalanced=ctx.rebalanced, code_error=ctx.code_error,
+                             site_cause=ctx.site_evidence["cause"] if ctx.site_evidence else None)
         if hold:
             v = self.rules.hold(v)
         if not v.matched:
@@ -353,6 +370,8 @@ class Pipeline:
             return PUBLISH_FAILED, None
 
         self.dedup.record(key, v.action)
+        if ctx.site_evidence:
+            self.sites[(s.cluster, ctx.job_id, ctx.generation)] = (event["event_id"], s.ts, ctx.site_evidence["cause"])
         if s.signal in EXIT_SIGNALS:
             self._remember_exit(s.signal, ctx.job_id, ctx.generation, v.action, s.ts)
         else:
