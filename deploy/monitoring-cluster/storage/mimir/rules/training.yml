@@ -46,7 +46,21 @@ groups:
           summary: '학습이 아주 느리다: job {{ $labels.job_id }} · 세대 {{ $labels.generation }} ({{ $labels.cluster }}) — 최근 10분 진행 속도가 이 작업 최고 속도의 1/10 미만이다'
           standard: MON-STD-35
 
-  # 기록만 한다(알람 아님, GPU-191). 「조용히 멈춘 학습」 = 죽지는 않았는데 랭크들이 서로를 기다리며 멈춘 상태.
+      # 통신 의심 (MON-STD-36, GPU-191). 사람용(Slack)이고 분류기 입력이 아니다 — 조치는 바꾸지 않는다.
+      # 아래 training-records의 training:silent_stall(멈춤 + 노드 2대 이상 + GPU는 돌고 + 노드 송신 거의 없음)이 1분 이어지면 울린다.
+      # 통신이 조용히 막히면 약 10분 40초 뒤 프로세스가 스스로 죽어야 사건이 나간다(12/07 주입 4건). TrainingStalled(10분)는 그 직전이라 늦다.
+      # 기록은 멈춘 뒤 약 2분에 켜지므로 이 알람은 약 3분에 운다. 통신 끊기(REJECT)는 바로 죽어서 대상이 아니다.
+      # 10분 뒤에는 TrainingStalled도 같이 올 수 있다. 1분은 가설(근거 = 과거 이력의 통신 주입 5건)
+      - alert: TrainingNetworkSuspect
+        expr: training:silent_stall == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: '랭크 사이 통신 의심: job {{ $labels.job_id }} · 세대 {{ $labels.generation }} ({{ $labels.cluster }}) — step이 멈췄는데 GPU는 돌고 노드 송신이 거의 없다'
+          standard: MON-STD-36
+
+  # 기록한다(GPU-191). 알람은 위 TrainingNetworkSuspect가 이 기록을 본다. 「조용히 멈춘 학습」 = 죽지는 않았는데 랭크들이 서로를 기다리며 멈춘 상태.
   # 통신이 막히면 학습 로그에 아무 줄도 안 찍히고, 약 10분 뒤 NCCL이 시간 초과로 스스로 죽어야 복구가 시작된다.
   # 그 10분을 줄이는 신호로 쓰려고, 먼저 이 조건이 실제로 언제 걸리는지 시계열로 남긴다(값 1 = 걸림).
   #  조건(작업 · 세대마다, 전부):
