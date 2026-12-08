@@ -1126,3 +1126,102 @@ def test_site_evacuate_is_not_overturned_by_later_hold():
     box["site"] = site_readings(up=0, now=210)
     assert pipe.handle(site(), at(210)) == p.DUPLICATE
     assert [m["payload"]["suggested_action"] for m in fake.sent] == ["fence_evacuate"]
+
+
+# --- 사이트 정상화 (GPU-220) ---
+
+def recovered(ts):
+    return {"status": "firing",
+            "labels": {"alertname": "FailoverSiteRecovered", "pipeline": "failover", "signal": "site_recovered", "cluster": "eks-a"},
+            "annotations": {"event_ts": ts.strftime("%Y-%m-%dT%H:%M:%SZ")}}
+
+
+def down_then_back(jobs=((JOB, GEN), (OTHER, 1)), running=((JOB, GEN),)):
+    """VPN 단절로 hold를 낸 뒤 지표가 돌아온 상태의 파이프라인. running = 돌아온 뒤 그 클러스터에서 도는 작업."""
+    fake, life, box = FakeProducer(), Lifecycle(), {"site": site_readings(up=0), "jobs": jobs}
+    life.healthy = True
+    pipe = p.Pipeline(Rules.load(), Publisher(fake, "abc1234"),
+                      lambda s: Context(az="unknown", collector_healthy=s.signal != "site", jobs=box["jobs"], site=box["site"]), life)
+    assert pipe.handle(site(), at(150)) == (p.PUBLISHED if jobs else p.NO_JOBS)
+    box.update(site=site_readings(up=2, now=600), jobs=running)
+    return pipe, fake, life, box
+
+
+def test_site_recovered_is_one_event_per_down_event():
+    pipe, fake, _, _ = down_then_back()
+    downs = [m["payload"] for m in fake.sent]
+    assert pipe.handle(recovered(at(570)), at(600)) == p.PUBLISHED
+    backs = [m["payload"] for m in fake.sent[2:]]
+    assert [(e["job_id"], e["generation"], e["category"], e["suggested_action"], e["collector_healthy"]) for e in backs] == [
+        (JOB, GEN, "site", "none", True), (OTHER, 1, "site", "none", True)]
+    assert [e["site_evidence"]["recovers_event_id"] for e in backs] == [e["event_id"] for e in downs]
+    assert backs[0]["site_evidence"] == {
+        "state": "recovered", "observed_at": "2026-11-18T14:12:11Z", "vpn_tunnels_up": 2, "vpn_tunnels_total": 2,
+        "instances_running": 5, "instances_impaired": 0, "aws_observed_at": "2026-11-18T14:11:51Z",
+        "recovers_event_id": downs[0]["event_id"], "job_running": True}
+    assert backs[1]["site_evidence"]["job_running"] is False        # 돌아와 보니 그 작업의 Pod가 없다
+    assert backs[0]["dedup_key"] == f"eks-a/{JOB}|site|{int(at(570).timestamp())}" != downs[0]["dedup_key"]
+    assert pipe.sites == {}
+    assert pipe.handle(recovered(at(630)), at(660)) == p.NO_JOBS    # 알람은 10분 울리지만 한 번만 낸다
+    assert len(fake.sent) == 4
+
+
+def test_site_recovered_without_down_event_publishes_nothing():
+    pipe, fake, _ = evidence_pipe()
+    pipe_box = site_readings()
+    pipe.enrich = lambda s: Context(az="unknown", collector_healthy=True, jobs=(), site=pipe_box)
+    assert pipe.handle(recovered(at(570)), at(600)) == p.NO_JOBS    # 일부러 끈 EKS를 다시 켠 경우 등
+    pipe.enrich = lambda s: Context(az="unknown", collector_healthy=True, jobs=(), site=None)
+    assert pipe.handle(recovered(at(570)), at(600)) == p.NO_JOBS    # SITE_EVIDENCE 꺼짐
+    assert fake.sent == []
+
+
+def test_site_recovered_skips_moved_and_cancelled_jobs():
+    pipe, fake, life, _ = down_then_back()
+    life.apply(lifecycle_event("job.resumed", GEN + 1), at(300))                    # JOB은 새 세대로 옮겨졌다
+    life.apply({**lifecycle_event("job.cancelled", 1), "job_id": OTHER}, at(300))   # OTHER는 사용자가 중단했다
+    assert pipe.handle(recovered(at(570)), at(600)) == p.NO_JOBS
+    assert (len(fake.sent), pipe.sites) == (2, {})
+
+
+def test_site_recovered_other_cluster_is_untouched():
+    pipe, fake, _, _ = down_then_back()
+    other = recovered(at(570))
+    other["labels"]["cluster"] = "eks-b"
+    assert pipe.handle(other, at(600)) == p.NO_JOBS
+    assert len(fake.sent) == 2 and len(pipe.sites) == 2
+
+
+def test_site_recovered_job_running_unknown_when_lookup_fails():
+    pipe, fake, _, box = down_then_back(jobs=((JOB, GEN),))
+    box["jobs"] = None
+    assert pipe.handle(recovered(at(570)), at(600)) == p.PUBLISHED
+    assert fake.sent[-1]["payload"]["site_evidence"]["job_running"] is None
+
+
+def test_site_recovered_retries_what_failed_to_publish():
+    pipe, fake, _, _ = down_then_back(jobs=((JOB, GEN),))
+    fake.fail = True
+    assert pipe.handle(recovered(at(570)), at(600)) == p.PUBLISH_FAILED
+    fake.fail = False
+    assert pipe.handle(recovered(at(585)), at(660)) == p.PUBLISHED          # 재전송 때 다시 낸다
+    assert len(fake.sent) == 2 and pipe.sites == {}
+
+
+def test_site_memory_survives_restart():
+    """재시작한 분류기가 gpu.fault에서 끊김 사건을 되살려 정상화를 낸다. 이미 정상화까지 나간 사건은 되살리지 않는다."""
+    pipe, fake, _, box = down_then_back()
+    envelopes = list(fake.sent)
+    fresh, fake2, _, box2 = down_then_back(jobs=())                         # 끊김 사건을 낸 적 없는 새 파이프라인
+    assert fresh.sites == {}
+    for env in envelopes:
+        fresh.restore(env)
+    assert set(fresh.sites) == {("eks-a", JOB, GEN), ("eks-a", OTHER, 1)}
+    assert fresh.handle(recovered(at(570)), at(600)) == p.PUBLISHED
+    assert [m["payload"]["site_evidence"]["recovers_event_id"] for m in fake2.sent] == [e["payload"]["event_id"] for e in envelopes]
+
+    assert pipe.handle(recovered(at(570)), at(600)) == p.PUBLISHED          # 원래 파이프라인이 정상화까지 냈다
+    third, _, _, _ = down_then_back(jobs=())
+    for env in fake.sent:
+        third.restore(env)
+    assert third.sites == {}

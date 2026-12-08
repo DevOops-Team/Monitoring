@@ -51,7 +51,7 @@ DEFERRED = "deferred"               # Pod 종료. 30초 뒤 판정(그 작업의
 INTENDED = "intended"               # Pod 종료. 펜싱 · 사용자 중단
 STALE = "stale_generation"          # Pod 종료. 옛 세대의 뒤늦은 종료
 ABSORBED = "absorbed"               # Pod 종료. 같은 작업 · 세대의 원인 사건에 묶임
-NO_JOBS = "no_jobs"                 # 사이트 · 노드 소실 · 스팟 예고. 그 클러스터(노드)에 돌던 작업이 없다(또는 전부 펜싱 · 중단 · 옛 세대)
+NO_JOBS = "no_jobs"                 # 사이트 · 사이트 정상화 · 노드 소실 · 스팟 예고. 그 클러스터(노드)에 돌던 작업이 없다(또는 전부 펜싱 · 중단 · 옛 세대)
 
 
 def log(msg: str, **fields: Any) -> None:
@@ -91,6 +91,7 @@ class Pipeline:
         # 느린 동안 알람이 1분마다 다시 온다. hold로 낸 사건은 횟수를 상한으로 적어 다시 내지 않는다
         self.stragglers: dict[tuple[str, int, str], tuple[datetime, int]] = {}
         # (cluster, job_id, generation) → 원인 근거(site_evidence)를 실어 낸 사이트 사건의 (event_id, 신호 시각, cause)
+        # 정상화(_site_recovered)를 내면 지운다 → 남아 있는 것 = 아직 정상화를 안 보낸 사건
         self.sites: dict[tuple[str, str | None, int | None], tuple[str, datetime, str]] = {}
         self._lock = threading.Lock()       # 웹훅은 스레드 풀, 대기 처리는 타이머 스레드에서 돈다
 
@@ -155,6 +156,8 @@ class Pipeline:
             ts = datetime.fromisoformat(e["ts"].replace("Z", "+00:00"))
             with self._lock:
                 self.dedup.record(e["dedup_key"], e["suggested_action"])
+                if e.get("site_evidence"):      # 토픽은 낸 순서대로라 끊김 → 정상화 순으로 온다
+                    self._remember_site(e, ts)
                 # 이득을 계산해 낸 사건만 고정한다(_straggler). 계산 못 한 hold는 중복 제거 기억(위)으로 충분하다
                 if (e["source"] == "straggler" and e.get("straggler_evidence") and e["collector_healthy"]
                         and e["job_id"] and e["generation"] is not None and e["node"]):
@@ -190,6 +193,8 @@ class Pipeline:
         ctx = self.enrich(s)
         if s.signal == "site":
             return self._site(s, ctx, now)
+        if s.signal == "site_recovered":
+            return self._site_recovered(s, ctx, now)
         if s.signal in ("node_lost", "spot"):
             return self._node_lost(s, ctx, now)
         if s.signal == "straggler":
@@ -238,6 +243,31 @@ class Pipeline:
         last = self.sites.get((s.cluster, job, gen))
         return (last is not None and ctx.site_evidence is not None and ctx.site_evidence["cause"] == "undetermined"
                 and abs((s.ts - last[1]).total_seconds()) <= dedup.WINDOW_SECONDS)
+
+    def _site_recovered(self, s: Signal, ctx: Context, now: datetime) -> str:
+        """끊겼던 클러스터의 지표가 다시 온다. 그 클러스터로 낸 사이트 사건(self.sites)마다 정상화 사건 1건.
+        이미 새 세대로 옮겨졌거나 의도된 종료가 온 작업은 내지 않고 잊는다(정상화할 것이 없다).
+        알람은 10분 동안 다시 오지만, 낸 것은 기억에서 지워 한 번만 나간다. 못 낸 것은 남아 다음 재전송 때 다시 해 본다."""
+        if ctx.site is None:        # 근거를 읽지 않는 설정(SITE_EVIDENCE 꺼짐)이면 정상화할 사건도 낸 적이 없다
+            return NO_JOBS
+        evidence = self.rules.site_evidence(ctx.site)
+        del evidence["cause"]       # 원인은 끊김 사건의 것이다. 정상화에는 그때의 값만 싣는다
+        outcomes = []
+        for (cluster, job, gen), (event_id, _, _) in list(self.sites.items()):
+            if cluster != s.cluster:
+                continue
+            if job and gen is not None and (self.lifecycle.intended(job, gen) or (self.lifecycle.latest(job) or 0) > gen):
+                del self.sites[(cluster, job, gen)]
+                continue
+            running = None if job is None or ctx.jobs is None else (job, gen) in ctx.jobs
+            recovered = {**evidence, "state": "recovered", "recovers_event_id": event_id, "job_running": running}
+            outcomes.append(self._emit(s, replace(ctx, job_id=job, generation=gen, jobs=None, site_evidence=recovered), now))
+        if not outcomes:
+            return NO_JOBS
+        for outcome in (PUBLISH_FAILED, PUBLISHED):
+            if outcome in outcomes:
+                return outcome
+        return outcomes[0]
 
     def _node_lost(self, s: Signal, ctx: Context, now: datetime) -> str:
         """노드 소실 · 스팟 회수 예고. 그 노드에서 돌던 작업의 사건 1건. 작업이 없던 노드면 내지 않는다.
@@ -320,7 +350,7 @@ class Pipeline:
               received: datetime | None = None) -> str:
         v = self.rules.judge(s, ctx.collector_healthy, oom=ctx.oom, worth=ctx.worth, evicted=ctx.evicted,
                              rebalanced=ctx.rebalanced, code_error=ctx.code_error,
-                             site_cause=ctx.site_evidence["cause"] if ctx.site_evidence else None)
+                             site_cause=(ctx.site_evidence or {}).get("cause"))
         if hold:
             v = self.rules.hold(v)
         if not v.matched:
@@ -371,7 +401,7 @@ class Pipeline:
 
         self.dedup.record(key, v.action)
         if ctx.site_evidence:
-            self.sites[(s.cluster, ctx.job_id, ctx.generation)] = (event["event_id"], s.ts, ctx.site_evidence["cause"])
+            self._remember_site(event, s.ts)
         if s.signal in EXIT_SIGNALS:
             self._remember_exit(s.signal, ctx.job_id, ctx.generation, v.action, s.ts)
         else:
@@ -401,6 +431,14 @@ class Pipeline:
         if s.signal in EXIT_SIGNALS or v.action in NO_RECOVERY or ctx.job_id is None:
             return []
         return [p for p in self.pending if (p.ctx.job_id, p.ctx.generation) == (ctx.job_id, ctx.generation)]
+
+    def _remember_site(self, event: dict[str, Any], ts: datetime) -> None:
+        """근거를 실어 낸 사이트 사건을 기억하고, 정상화 사건이면 그 원본을 지운다. 재시작 복원(restore)도 이것으로 넣는다."""
+        key, evidence = (event["cluster"], event["job_id"], event["generation"]), event["site_evidence"]
+        if evidence["state"] == "down":
+            self.sites[key] = (event["event_id"], ts, evidence["cause"])
+        elif self.sites.get(key, ("",))[0] == evidence["recovers_event_id"]:
+            del self.sites[key]
 
     def _remember_cause(self, job_id: str | None, generation: int | None, action: str, ts: datetime) -> None:
         if job_id is not None and generation is not None and action not in NO_RECOVERY:

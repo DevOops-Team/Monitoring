@@ -184,6 +184,30 @@ groups:
             {{ with printf "max_over_time(timestamp(up{job=\"prometheus-agent\", cluster=%q})[15m:15s])" $labels.cluster | query }}{{ (. | first | value | toTime).UTC.Format "2006-01-02T15:04:05Z" }}{{ end }}
           summary: '클러스터 수집 끊김: {{ $labels.cluster }}'
 
+      # 사이트 정상화(GPU-220, fault-event.md 2.2절). 끊겼던 EKS의 지표가 다시 오면 분류기가 그 클러스터로 냈던 사이트 사건마다 정상화 사건을 낸다.
+      # ① 기록: 지금 2분째 안 보이는 EKS(최근 6시간 안에는 보였던 것). 펜싱 · 인터넷은 보지 않는다 — 「끊겼다」는 사실만 남긴다.
+      #    그때그때 평가해 남겨야 한다: 회선이 돌아오면 Agent가 밀린 샘플을 채워 넣어, 나중에 up을 조회하면 빈칸이 없다(위 FailoverSiteDown 주석)
+      # ② 알람: 최근 10분 안에 ①이 있었고, 지금 그 클러스터 Agent 샘플이 1분에 3개 이상 온다(수집 주기 15초 → 연속 도착).
+      #    10분 동안 울리고 1분마다 다시 간다. 분류기는 원본 사건마다 한 번만 내고, 낸 사건이 없으면 버린다(일부러 끈 EKS를 다시 켠 경우 등)
+      # event_ts = 가장 최근 샘플의 시각. 울리는 동안 움직이지만 분류기가 이 신호는 시각으로 묶지 않는다
+      - record: failover:site_unreachable
+        expr: >
+          count by (cluster) (last_over_time(up{job="prometheus-agent", cluster=~"eks-(a|b|c)"}[6h]))
+          unless
+          count by (cluster) (last_over_time(up{job="prometheus-agent", cluster=~"eks-(a|b|c)"}[2m]))
+      - alert: FailoverSiteRecovered
+        expr: >
+          max by (cluster) (max_over_time(failover:site_unreachable[10m]))
+          and on (cluster)
+          (min by (cluster) (count_over_time(up{job="prometheus-agent", cluster=~"eks-(a|b|c)"}[1m])) >= 3)
+        labels:
+          pipeline: failover
+          signal: site_recovered
+        annotations:
+          event_ts: >-
+            {{ with printf "max(timestamp(up{job=\"prometheus-agent\", cluster=%q}))" $labels.cluster | query }}{{ (. | first | value | toTime).UTC.Format "2006-01-02T15:04:05Z" }}{{ end }}
+          summary: '클러스터 수집 복귀: {{ $labels.cluster }}'
+
       # 스트래글러: 한 랭크의 GPU 계산 시간이 그 작업 · 세대 랭크 중앙값의 1.5배를 3분째 넘는다(MON-STD-08, ADR-37 조건 「180초 지속」 — 12/02에 10분에서 줄임, GPU-296).
       #   for를 바꾸면 분류기 rules.yaml min_duration_seconds · 스키마 최솟값 · 복구 컨트롤러 검사를 같이 맞춘다
       # 위 룰들과 달리 「사건」이 아니라 「상태」다: 느린 동안 계속 울린다. 분류기가 작업 · 세대 · 노드마다 사건 1건만 낸다(docs/classifier.md 3.3절).

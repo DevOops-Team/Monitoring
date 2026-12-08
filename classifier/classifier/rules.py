@@ -13,6 +13,7 @@ from .signals import Signal
 RULES_PATH = Path(__file__).with_name("rules.yaml")
 # 「학습이 끝났다」는 결과 신호. 원인 사건(Xid · 노드 소실 · 사이트)에 묶이고(pipeline.py), 메모리 부족 판정은 이 둘에만 있다
 EXIT_SIGNALS = ("pod_exit", "job_failed")
+SITE_SIGNALS = ("site", "site_recovered")       # 클러스터 단위 신호. 노드가 없고 dedup_key 대상이 cluster/작업이다
 
 
 @dataclass(frozen=True)
@@ -53,7 +54,7 @@ class Rules:
         v = self._match(s, oom, evicted, rebalanced, code_error, site_cause) or self.unmatched(s)
         if s.signal == "straggler" and not worth:
             v = replace(v, action="hold")
-        if not collector_healthy and s.signal != "site":     # 사이트 신호는 수집 경로가 죽는 것이 당연하다
+        if not collector_healthy and s.signal not in SITE_SIGNALS:    # 사이트 신호는 수집 경로가 죽는 것이 당연하다
             v = self.hold(v)
         return v
 

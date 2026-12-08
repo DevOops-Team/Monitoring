@@ -129,6 +129,9 @@ class Enricher:
         if s.signal == "site":      # 클러스터가 통째로 안 보인다. 끊기기 전 마지막 지표로 그때 돌던 작업만 찾는다
             return Context(az=UNKNOWN_AZ, collector_healthy=False, jobs=self._cluster_jobs(s),
                            site=self._site_readings(s) if self.site_evidence else None)
+        if s.signal == "site_recovered":    # 지표가 다시 온다. 지금 그 클러스터에서 도는 작업과 지금의 터널 · 인스턴스 값
+            return Context(az=UNKNOWN_AZ, collector_healthy=True, jobs=self._cluster_jobs(s, alive=True),
+                           site=self._site_readings(s) if self.site_evidence else None)
         if s.signal == "node_lost":     # 노드가 사라졌다. 그 노드의 Fluent Bit이 꺼진 건 당연하니 클러스터 수집 경로만 본다
             return Context(az=self._az(s, at=s.ts), collector_healthy=self._collector_healthy(s, node_path=False),
                            jobs=self._cluster_jobs(s, node=s.node))
