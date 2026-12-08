@@ -106,6 +106,24 @@ def test_job_failed_needs_job_and_generation(labels):
         parse(job_failed(**labels))
 
 
+def stall(**labels):
+    return alert({"alertname": "FailoverTrainingStalled", "signal": "stall", "node": "", "job_id": "3f9a1c2e",
+                  "generation": "3", **labels}, {"log_line": "train_current_step: no progress for 90s while trainer is running"})
+
+
+def test_stall_carries_job_and_generation_without_node():
+    """학습 멈춤(GPU-284). 작업 실패와 같은 모양이다: source는 pod, 작업 · 세대는 알람이 주고 노드는 없다."""
+    s = parse(stall())
+    assert (s.signal, s.source, s.node, s.pod, s.job_id, s.generation) == ("stall", "pod", None, None, "3f9a1c2e", 3)
+    assert s.log_line.startswith("train_current_step")
+
+
+@pytest.mark.parametrize("labels", [{"job_id": ""}, {"generation": ""}, {"generation": "x"}])
+def test_stall_needs_job_and_generation(labels):
+    with pytest.raises(RejectError):
+        parse(stall(**labels))
+
+
 def straggler(labels=None, annotations=None):
     return alert({"alertname": "FailoverStraggler", "signal": "straggler", "job_id": "3f9a1c2e", "generation": "3",
                   "rank": "3", **(labels or {})}, {"ratio": "1.60", **(annotations or {})})

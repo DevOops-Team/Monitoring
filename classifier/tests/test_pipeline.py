@@ -510,6 +510,106 @@ def test_restore_tells_job_failed_by_dedup_key_not_by_missing_node(env):
     assert fresh.handle(pod_exit(rank=1), at(60)) == p.ABSORBED
 
 
+# ---------- 학습 멈춤(stall): trainer는 살아 있는데 step이 90초째 안 오른다 (GPU-284) ----------
+def stall(ts=T0, generation=GEN):
+    return {"status": "firing",
+            "labels": {"alertname": "FailoverTrainingStalled", "pipeline": "failover", "signal": "stall", "cluster": "eks-a",
+                       "job_id": JOB, "generation": str(generation)},
+            "annotations": {"event_ts": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "log_line": "train_current_step: no progress for 90s while trainer is running"}}
+
+
+def test_stall_publishes_at_once_one_restart_event_per_job_generation(env):
+    """기다리지 않고 바로 낸다. 멈춘 동안 알람이 다시 와도 한 건이다."""
+    pipe, fake, _ = env
+    assert pipe.handle(stall(), at(105)) == p.PUBLISHED
+    e = fake.sent[0]["payload"]
+    assert (e["source"], e["category"], e["suggested_action"], e["node"], e["job_id"], e["generation"]) == (
+        "pod", "app", "restart_in_place", None, JOB, GEN)
+    assert e["dedup_key"].startswith(f"eks-a/{JOB}/g{GEN}|stall|")
+    assert (e["raw"]["metric"], e["raw"]["value"]) == ("train_current_step", None)
+    assert e["raw"]["log_line"].startswith("train_current_step")
+    assert pipe.handle(stall(), at(165)) == p.DUPLICATE
+    assert pipe.handle(stall(), at(225)) == p.DUPLICATE
+    assert len(fake.sent) == 1
+
+
+def test_exits_of_a_stalled_generation_are_results_not_new_events(env):
+    """멈춤 사건으로 컨트롤러가 작업을 내리면 Pod 종료 · 작업 실패가 뒤따른다. 새 사건이 아니다."""
+    pipe, fake, _ = env
+    assert pipe.handle(stall(), at(105)) == p.PUBLISHED
+    assert pipe.handle(pod_exit(ts=at(150)), at(190)) == p.ABSORBED
+    assert pipe.handle(job_failed(ts=at(150)), at(190)) == p.ABSORBED
+    assert len(fake.sent) == 1
+
+
+def test_stall_after_another_event_of_the_generation_is_absorbed(env):
+    """그 세대에 이미 사건을 냈으면(종료 · Xid) 멈춤은 그 장애의 한 모습이다."""
+    pipe, fake, _ = env
+    assert pipe.handle(pod_exit(), at(45)) == p.PUBLISHED
+    assert pipe.handle(stall(ts=at(10)), at(115)) == p.ABSORBED
+    assert pipe.handle(xid(), at(46)) == p.PUBLISHED
+    assert pipe.handle(stall(ts=at(10)), at(175)) == p.ABSORBED
+    assert len(fake.sent) == 2
+
+
+def test_stall_while_an_exit_is_waiting_leaves_it_to_the_exit(env):
+    """종료 신호가 판정을 기다리는 중이면 그쪽이 낸다(메모리 부족 · 코드 오류는 종료 신호만 안다)."""
+    pipe, fake, _ = env
+    assert pipe.handle(pod_exit(), at(5)) == p.DEFERRED
+    assert pipe.handle(stall(ts=at(-90)), at(10)) == p.ABSORBED
+    pipe.flush(at(30))
+    assert [e["payload"]["dedup_key"].split("|")[1] for e in fake.sent] == ["pod"]
+
+
+@pytest.mark.parametrize("type_", ["job.fenced", "job.cancelled"])
+def test_stall_of_intended_termination_is_dropped(env, type_):
+    pipe, fake, life = env
+    life.apply(lifecycle_event(type_), at(5))
+    assert pipe.handle(stall(), at(105)) == p.INTENDED
+    assert fake.sent == []
+
+
+def test_stall_of_older_generation_is_stale(env):
+    pipe, fake, life = env
+    life.apply(lifecycle_event("job.submitted", generation=GEN + 1), at(5))
+    assert pipe.handle(stall(), at(105)) == p.STALE
+
+
+def test_stall_holds_when_lifecycle_is_unreadable(env):
+    pipe, fake, life = env
+    life.healthy = False
+    assert pipe.handle(stall(), at(105)) == p.PUBLISHED
+    assert fake.sent[0]["payload"]["suggested_action"] == "hold"
+
+
+def test_next_generation_stall_is_a_new_event(env):
+    """다시 띄운 세대가 또 멈추면 새 사건이다(횟수는 컨트롤러가 센다)."""
+    pipe, fake, _ = env
+    assert pipe.handle(stall(), at(105)) == p.PUBLISHED
+    assert pipe.handle(stall(ts=at(600), generation=GEN + 1), at(705)) == p.PUBLISHED
+    assert len(fake.sent) == 2
+
+
+def test_restore_remembers_a_stall_event_as_a_cause(env):
+    """대장이 바뀐 뒤에도 멈춤 사건은 한 건이고, 그 세대의 뒤늦은 종료는 결과다. source가 pod라도 종료 사건으로 되돌리지 않는다."""
+    pipe, fake, life = env
+    pipe.handle(stall(), at(105))
+    fresh = p.Pipeline(pipe.rules, pipe.publisher, pipe.enrich, life)
+    fresh.restore(fake.sent[0])
+    assert (JOB, GEN) in fresh.causes and (JOB, GEN) not in fresh.exits
+    assert fresh.handle(stall(), at(165)) == p.DUPLICATE
+    assert fresh.handle(pod_exit(ts=at(150)), at(190)) == p.ABSORBED
+    assert len(fake.sent) == 1
+
+
+def test_stall_is_dropped_unless_enabled(env):
+    pipe, fake, life = env
+    off = p.Pipeline(pipe.rules, pipe.publisher, pipe.enrich, life, signals=frozenset({"xid", "pod_exit"}))
+    assert off.handle(stall(), at(105)) == p.DISABLED
+    assert fake.sent == []
+
+
 def test_job_failed_event_carries_the_node_and_log_line_found_in_logs(env):
     """보강이 찾은 죽은 노드 · 로그 줄이 사건에 실린다(GPU-288). 중복 제거 키는 그대로 작업 · 세대다."""
     pipe, fake, _ = env
