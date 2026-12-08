@@ -1,0 +1,37 @@
+{
+  "schema_version": "1",
+  "event_id": "c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9",
+  "traceparent": "00-c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9-9f8e7d6c5b4a3210-01",
+  "ts": "2026-12-08T05:19:30Z",
+  "cluster": "eks-a",
+  "az": "unknown",
+  "node": null,
+  "gpu_uuid": null,
+  "job_id": "3f9a1c2e",
+  "generation": 2,
+  "source": "site",
+  "raw": {
+    "xid": null,
+    "exit_code": null,
+    "metric": null,
+    "value": null,
+    "log_line": null
+  },
+  "correlated": [],
+  "collector_healthy": true,
+  "dedup_key": "eks-a/3f9a1c2e|site|1796707170",
+  "category": "site",
+  "confidence": 1.0,
+  "suggested_action": "none",
+  "site_evidence": {
+    "state": "recovered",
+    "observed_at": "2026-12-08T05:20:35Z",
+    "vpn_tunnels_up": 2,
+    "vpn_tunnels_total": 2,
+    "instances_running": 5,
+    "instances_impaired": 0,
+    "aws_observed_at": "2026-12-08T05:20:25Z",
+    "recovers_event_id": "7a1f0c9e2b4d4e6f8a0b1c2d3e4f5a6b",
+    "job_running": true
+  }
+}

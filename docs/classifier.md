@@ -55,7 +55,7 @@ Alertmanager 웹훅 ─▶ signals ─▶ enrich ─▶ intended ─▶ rules �
 | 종류 | 이름 | 필수 | 뜻 |
 |---|---|---|---|
 | 라벨 | `pipeline` | 모든 알람 | 값 `failover` |
-| 라벨 | `signal` | 모든 알람 | `xid` · `pod_exit` · `job_failed`(이벤트 `source: pod`) · `spot` · `site` · `node_lost`(이벤트 `source: node`) · `straggler` |
+| 라벨 | `signal` | 모든 알람 | `xid` · `pod_exit` · `job_failed`(이벤트 `source: pod`) · `spot` · `site` · `site_recovered`(이벤트 `source: site`, 10절) · `node_lost`(이벤트 `source: node`) · `straggler` |
 | 라벨 | `source` | `xid`만 | `dmesg`(커널 로그 경로) 또는 `dcgm`(dcgm-exporter 지표 경로: 필드 230 마지막 번호 + Xid 번호별 횟수). 나머지 신호는 `signal`에서 정해진다 |
 | 라벨 | `cluster` | 모든 알람 | 예 `eks-a` |
 | 라벨 | `node` | `site` · `job_failed` 제외 | 노드 이름 |
@@ -117,7 +117,7 @@ Alertmanager 웹훅 ─▶ signals ─▶ enrich ─▶ intended ─▶ rules �
 | signal | 조건 | category | suggested_action | confidence | 근거 |
 |---|---|---|---|---|---|
 | `spot` | 회수 예고 | `infra` | `evacuate_preemptive` | 1.0 | ADR-36. 예시 05. 작업은 **예고 시각에 그 노드에서 Running인 Pod**로 찾는다. 노드 소실처럼 직전 5분을 보면 방금 끝난 작업의 Pod까지 잡혀 작업이 둘로 보이고 `job_id` 없는 사건이 나간다(12/07 실제 회수: 4분 전 정지된 작업이 같이 잡혀 컨트롤러가 `job_identity_unresolved`로 HOLD, 예고 2분을 못 씀 — GPU-219) |
-| `site` | 클러스터 수집 끊김 | `site` | `fence_evacuate` | 0.7 | **그때 돌던 작업마다 1건**(컨트롤러가 사건 1건 = 작업 1개로 대피). `job.lifecycle`로 펜싱 · 중단 · 옛 세대인 작업은 뺀다(못 읽으면 작업마다 `hold`). VPN 단절과 구분은 컨트롤러가 한다(fault-event.md 4절). 예시 06. `node` · `gpu_uuid`는 null |
+| `site` | 클러스터 수집 끊김 | `site` | `fence_evacuate` | 0.7 | **그때 돌던 작업마다 1건**(컨트롤러가 사건 1건 = 작업 1개로 대피). `job.lifecycle`로 펜싱 · 중단 · 옛 세대인 작업은 뺀다(못 읽으면 작업마다 `hold`). VPN 단절과 구분은 10절(GPU-220, 기본 꺼짐)을 켜면 분류기가 하고, 꺼져 있으면 컨트롤러가 한다(fault-event.md 4절). 예시 06. `node` · `gpu_uuid`는 null |
 | `node_lost` | GPU 노드가 NotReady · 삭제(클러스터 지표는 계속 옴) | `infra` | `isolate_migrate` | 0.8 | **노드마다 1건, 그 노드에서 돌던 작업만**. 같은 작업의 다른 노드도 사라지면 노드마다 나가고 둘째 건부터는 컨트롤러가 이미 복구 중이라 닫는다. 자리가 없으면 디스패처가 다른 클러스터로(ADR-38). `job.lifecycle`로 펜싱 · 중단 · 옛 세대인 작업은 뺀다(못 읽으면 `hold`). 예시 10 |
 | `straggler` | 한 랭크가 3분째 느리고, 옮기는 편이 이득 | `straggler` | `evacuate_preemptive` | 0.75 | ADR-37 · GPU-296. **작업 · 세대 · 노드마다 1건**(알람은 느린 동안 1분마다 다시 오지만 이득을 계산해 낸 뒤에는 남은 스텝이 줄어 판정이 달라져도 다시 내지 않는다 — 옮기는 중에 `hold`로 뒤집히면 안 되고, 이득은 처음 판정할 때가 가장 크다). **다시 내기(2026-12-03)**: 이 사건을 낸 뒤 10분이 지나도 같은 세대 · 노드의 알람이 오고 다시 계산해도 옮길 만하면 새 사건으로 다시 낸다(10분 간격, 2번까지 = 최대 3건. `pipeline.py` `STRAGGLER_AGAIN_AFTER` · `STRAGGLER_AGAIN_MAX`). 복구가 HOLD로 끝나 이전이 없었던 노드를 다시 알리기 위한 것이다(12/03 주입 3회). 다시 낸 사건은 `ts` = 다시 낸 시각이라 `dedup_key` · `event_id`가 새로 생기고(`fault.detected`), `duration_seconds`는 느려지기 시작한 때부터 그대로 센다. 그때 옮길 만하지 않으면 안 내고, 아래 `hold` 사건은 다시 내지 않는다. 분류기는 복구 결과를 읽지 않고 시간만 본다. 조건(`rules.yaml` `straggler`): 지속 = 지금 − `event_ts` ≥ 180초(2026-12-02에 600초에서 줄임) **이고** 손해 = 남은 스텝 × (느린 step 시간 − 정상 step 시간) ≥ 2 × C. 느린 step 시간은 느려진 뒤 구간만(1 ~ 5분), 정상 step 시간은 느려지기 1분 전의 5분 평균으로 잰다 — 정상 구간 기록이 없으면(학습 시작부터 느림 · 워밍업 직후) 이득을 못 구해 `hold`다. C(이전 비용 300초, 2026-12-01 실측 뒤 900초에서 낮춤). `straggler_evidence` = `duration_seconds` · `cause_node`(= 사건 `node`) · `estimated_gain_seconds`(손해 − C). 남은 스텝 = `job.progress`의 `total_steps − step`, step 시간은 1절 표. 펜싱 · 중단 · 옛 세대는 버린다. 옮길 자리 · 작업당 1회 · 정책 스위치는 컨트롤러가 본다(지금 스위치는 꺼져 있어 전부 HOLD). 예시 07 |
 | `straggler` | 느리지만 위 조건 미달 | `straggler` | `hold` | 0.75 | 증거는 그대로 싣는다(HOLD 이유 확인용). 예시 09 |
@@ -395,3 +395,59 @@ payload 공통 필드: `request_id` · `source_event_id` · `action`(`recheck_fa
 - 읽기 시작에 실패하면(토픽 없음 · 브로커 접속 불가) 로그 `recheck.reader_failed`만 남기고 재조회 없이 돈다. 알람 처리에는 영향이 없다. 다시 읽으려면 Pod를 다시 띄운다
 - 시작할 때 요청 토픽의 최근 15분(요청 유효 시간)을 되읽는다. 대장이 바뀌는 사이에 온 요청을 놓치지 않으려는 것이다. 그 사이 이미 사건을 낸 요청은 `gpu.fault` 복원 때 사건의 `recheck_request_id`로 알아보고 다시 받지 않는다. 사건 없이 끝난 요청(근거 없음 등)은 한 번 더 조사하지만 사건은 나가지 않고, 결과만 같은 `event_id`로 한 번 더 나간다
 - 지표 `classifier_recheck_requests_total{outcome}`: `published` · `no_evidence` · `lookup_failed` · `execution_inactive` · `expired` · `duplicate` · `not_ours` · `invalid` · `result_failed`(결과를 못 보냄). 로그 `recheck`(요청마다) · `recheck.enabled` · `recheck.reader`
+
+## 10. 사이트 신호의 원인 구분과 정상화 (2026-12-08, GPU-220)
+
+**상태: 코드는 들어 있고 꺼져 있다.** 한송이 요청(12/08)으로 만들었고, 사건 계약(`docs/fault-event.md` 2.2절)은 한송이 · 김현수 확인 전이다. 꺼져 있으면 사이트 사건은 3.3절 표 그대로다.
+
+**왜.** `FailoverSiteDown`은 「그 EKS의 Agent 지표가 2분 끊김」 하나만 본다. VPN이 끊겨도 EKS가 죽어도 같은 신호라, 지금까지는 둘 다 `site` · `fence_evacuate`로 내고 컨트롤러가 하트비트로 대신 갈랐다. 하트비트는 사이드카 생존 근거일 뿐이라 그것만으로는 어느 쪽인지 확정할 수 없고, 연결이 돌아와도 HOLD를 닫을 근거가 없다.
+
+**근거를 모으는 길.** 모니터링 클러스터의 `site-evidence-exporter`(`deploy/monitoring-cluster/storage/site-evidence-exporter/`)가 15초마다 AWS EC2 API를 읽는다. 인터넷 경로라 VPN 터널을 타지 않는다.
+
+| 지표 | 뜻 |
+|---|---|
+| `site_evidence_vpn_tunnels_up` · `_total` | AWS가 본 터널 중 UP인 수 · 전체 |
+| `site_evidence_instances_running{eks_cluster}` | 그 EKS 이름표가 붙은 인스턴스 중 running인 수 |
+| `site_evidence_instances_impaired{eks_cluster}` | 그중 EC2 상태 검사가 impaired인 수 |
+| `site_evidence_last_success_timestamp_seconds{api}` | 조회에 마지막으로 성공한 시각(`vpn` · `instances`) |
+
+분류기는 「웹훅만 받는다」의 예외인 조회(enrich)로 이 값을 읽는다: 사이트 신호를 받을 때 Mimir에서 지금 값을 읽고(`enrich.py` `_site_readings`), 원인은 `rules.py` `site_evidence()`가 `rules.yaml` `site_cause` 절의 기준으로 정한다.
+
+| AWS가 본 터널 | 정상 인스턴스(running − impaired) | `cause` | category · action · confidence |
+|---|---|---|---|
+| 전부 DOWN | 1대 이상 | `management_path` | `network` · `hold` · 0.8 |
+| 1개 이상 UP | 0대 | `eks` | `site` · `fence_evacuate` · 0.9 |
+| 그 밖 | | `undetermined` | `site` · `fence_evacuate` · 0.7 (3.3절 그대로) |
+| 값이 하나라도 없거나, 조회 성공 시각이 60초 넘게 낡음 | | `undetermined` | 위와 같음 |
+
+- 작업마다 1건, `job.lifecycle` 거르기, 못 읽으면 `hold`는 3.3절과 같다. 사건에 `site_evidence`(원인과 그때의 값)가 실린다.
+- **알람이 울리는 동안 재전송(1분)마다 근거를 다시 읽는다.** 조치가 달라지면 중복 제거의 재판정 규칙대로 같은 `dedup_key` · 새 `event_id`로 나간다: `hold`(VPN 단절) 뒤 인스턴스가 죽으면 `fence_evacuate`. 반대 방향은 안 나간다 — `hold`는 먼저 낸 조치를 뒤집지 않고(기존 규칙), 원인을 냈던 작업에 뒤늦게 온 `undetermined`도 내지 않는다(`pipeline.py` `_site_known`: 근거가 낡았다는 이유로 `hold`가 `fence_evacuate`로 뒤집히면 안 된다).
+- 온프레 인터넷이 끊긴 경우는 알람 룰이 억제해 사건이 없다(지금과 같음). AWS 조회도 같은 회선을 쓰므로 그때는 근거도 못 읽는다.
+
+**정상화.** 룰 두 개(`failover.yml`): 기록 룰 `failover:site_unreachable`이 「지금 2분째 안 보이는 EKS」를 그때그때 남기고(회선이 돌아오면 Agent가 밀린 샘플을 채워 넣어, 나중에 `up`을 조회하면 빈칸이 없다), `FailoverSiteRecovered`(`signal: site_recovered`)가 「최근 10분 안에 끊겼고 지금 1분에 샘플 3개 이상」일 때 울린다. 분류기는 그 클러스터로 낸 사이트 사건(`site_evidence`를 실은 것)마다 정상화 사건 1건을 낸다: `site` · `none`, `site_evidence.state: recovered` · `recovers_event_id` · `job_running`.
+
+- 새 세대로 옮겨졌거나 의도된 종료(`job.fenced` · `job.cancelled`)가 온 작업은 내지 않고 잊는다.
+- 알람은 10분 울리지만 원본마다 한 번만 낸다(낸 것은 기억에서 지운다). 발행에 실패한 것은 남아 다음 재전송 때 다시 낸다.
+- 낸 사이트 사건의 기억은 재시작 때 `gpu.fault`에서 되살린다(7절, 최근 1시간). **1시간 넘게 끊긴 사이에 대장이 바뀌면 그 사건의 정상화는 나가지 않는다.**
+- 일부러 끈 EKS를 다시 켠 경우처럼 낸 사건이 없으면 버린다(`outcome="no_jobs"`).
+
+**켜는 법.** 둘을 같이 켠다(Gitops `monitoring/onprem/classifier`). 하나만 켜면: `SITE_EVIDENCE`만 = 원인은 나가고 정상화는 안 나감, `site_recovered`만 = 아무것도 안 나감.
+
+- env `SITE_EVIDENCE=true` — 사이트 신호에 근거를 읽어 원인을 나눠 낸다
+- `ENABLED_SIGNALS`에 `site_recovered` — Alertmanager 라우트에는 이미 있다(`values/alertmanager.yaml`)
+
+켜기 전에: exporter 지표가 Mimir에 있어야 하고(없으면 전부 `undetermined` = 꺼진 것과 같은 조치), 받는 쪽 확인이 끝나야 한다(절차는 `deploy/README.md` 「분류기」).
+
+**한계.**
+
+- AWS가 터널 DOWN을 반영하는 지연을 모른다. 감지(약 135초)보다 늦으면 VPN 단절도 첫 사건이 `undetermined` · `fence_evacuate`로 나가고, 뒤늦은 `hold`는 나가지 않는다. 실제 VPN 단절 주입(`deploy/README.md` ⑬)으로 재고, 늦으면 첫 판정을 한 주기 기다리게 한다.
+- 인스턴스가 살아 있다는 것은 학습이 돈다는 근거가 아니다. `management_path`는 「대피하지 말 것」까지만 말한다.
+- 알람이 꺼진 뒤(끊긴 지 약 10분, 또는 펜싱)의 변화는 사건으로 나가지 않는다.
+- exporter는 1개이고 고장 알람이 없다. 죽으면 근거가 낡아 전부 `undetermined`로 나간다(조치는 꺼진 것과 같다).
+
+**확인 필요**
+
+- [ ] (한송이) 계약 확인: `undetermined`를 `fence_evacuate`로 받을지 `hold`로 받을지 · 정상화를 `gpu.fault`의 `none` 사건으로 받을지 · 칸 이름
+- [ ] (김현수) 수집기가 `site_evidence`를 저장하는지 · 정상화 사건이 장애 집계에 새 건으로 안 잡히는지
+- [ ] (박기현) IaC 역할 `devoops-prod-onprem-site-evidence` apply · 인증서 발급 → exporter 등록(`storage/kustomization.yaml` · Agent scrape 잡)
+- [ ] (나) 실제 확인 2건: 인스턴스 종료 방식 사이트 장애 → `eks` / VPN 단절 → `management_path` · `hold` → 복구 뒤 정상화. 터널 DOWN 반영 지연 측정

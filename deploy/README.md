@@ -263,6 +263,7 @@ Alertmanager가 보낸 원인 알람을 판정해 Kafka `gpu.fault`로 낸다. �
   ```
 - **알람이 들어오는 길**: Alertmanager 라우트 `pipeline=failover` + `signal=~"xid|pod_exit|node_lost|site|job_failed|straggler|spot"` → 웹훅 `http://classifier.monitoring.svc:8080/alerts`. 분류기 `ENABLED_SIGNALS`(Gitops)에 없는 신호는 받아서 버린다
 - **받는 신호**: Gitops overlay의 `ENABLED_SIGNALS=xid,pod_exit,node_lost,site,job_failed,straggler,spot`(12/01부터 7개). Alertmanager 라우트와 이 값이 둘 다 있어야 그 신호로 사건이 나간다. 복구 컨트롤러가 실행 모드라 사건이 나가면 실제로 복구(재시작 · 이전 · 격리)가 일어난다
+- **사이트 원인 구분 · 정상화**(12/08, GPU-220, **꺼져 있음**): 켜면 사이트 신호를 VPN 단절(`network` · `hold`) / EKS 장애(`site` · `fence_evacuate`) / 원인 미확정으로 나눠 내고, 끊겼던 EKS의 지표가 돌아오면 정상화 사건(`site` · `none`)을 낸다. 근거는 `site-evidence-exporter`가 AWS API로 읽는 터널 · 인스턴스 상태다(`docs/classifier.md` 10절). **켜는 순서**: ① IaC 역할 apply · 인증서 Secret `site-evidence-cert`(박기현) ② exporter 등록(`storage/kustomization.yaml` · Agent scrape 잡 `site-evidence-exporter`) → Mimir에 `site_evidence_*` 4종이 보이는지 ③ 한송이 · 김현수가 새 칸과 `none` 사건을 받는지 확인 ④ Gitops 분류기에 `SITE_EVIDENCE=true` + `ENABLED_SIGNALS`에 `site_recovered` ⑤ 아래 ⑬으로 실제 확인. 실제로 켜 본 뒤 이 줄을 절차로 고친다
 - **스트래글러**(11/26, GPU-296, **11/26 켬**): `FailoverStraggler`가 오면 분류기가 「남은 스텝 × (지금 step 시간 − 느려지기 직전 step 시간)」으로 손해를 계산해, 10분 이상 이어졌고 손해가 이전 비용(300초, 12/01 실측 뒤 900초에서 낮춤)의 2배 이상이면 `evacuate_preemptive`, 아니면 `hold`로 낸다(작업 · 세대 · 노드마다 1건, 근거는 사건의 `straggler_evidence`). Alertmanager 라우트의 `signal` 목록과 Gitops `ENABLED_SIGNALS`에 `straggler`가 둘 다 있어야 사건이 나간다(끄려면 둘 중 하나에서 뺀다). 복구 컨트롤러의 `straggler_auto_migration_enabled`가 꺼져 있는 동안은 어떤 사건이 가도 HOLD(#alerts-gpu `RecoveryHold`)다. 사건에 증거가 없으면 대장 Pod 로그의 `straggler.gain_unknown`을 본다
 - **작업 실패 사건의 죽은 노드**(11/26, GPU-288): `job_failed` 알람이 오면 분류기가 Loki(`LOKI_URL`)에 한 번 물어 그 작업 · 세대 trainer 로그에서 가장 먼저 찍힌 `failed (exitcode` 줄을 찾고, 그 줄의 노드를 사건 `node`에 넣는다. 못 찾거나 Loki가 3초 안에 답하지 않으면 노드 없이 낸다(사건은 그대로 나간다). 사건에 노드가 비어 있으면 대장 Pod 로그의 `enrich.failed`(`what=failed_pod`)와 Grafana Explore에서 `{k8s_namespace_name="training", k8s_container_name="trainer", k8s_pod_name=~"job-<작업>-g<세대 4자리>-.+"} |= "failed (exitcode"`를 본다. 알람은 여전히 Alertmanager 웹훅으로만 들어온다
 - **확인**: `kubectl -n monitoring get deploy classifier`(2/2) · `kubectl -n monitoring get lease classifier`(`HOLDER` = 지금 대장) · `kubectl -n monitoring logs <대장 Pod>` · 아래 지표
@@ -958,6 +959,29 @@ kubectl -n training exec $POD -c trainer -- rm -f /ckpt/gpu191.fill
 **11/30 결과**(한도 40Gi에 42G): 약 91초 뒤 `Evicted`(`Usage of EmptyDir volume "ckpt" exceeds the limit "40Gi"`), trainer는 종료 코드 137 · `ContainerStatusUnknown`. **`No space left` 줄은 없다**(남는 것은 `Process 1 got signal: 15`뿐).
 `FailoverPodExit`는 안 울린다(쫓겨난 Pod에는 `kube_pod_completion_time`이 없다) → `FailoverJobFailed`가 잡아 주입 171초 뒤 `gpu.fault`(`app` · `restart_in_place`, `node` 없음). 컨트롤러는 옛 노드에 다시 띄웠고 마지막 승인 step부터 이어 갔다. 쫓겨난 Pod는 `kubectl get pods`에 `Init:Error`로 보인다.
 **11/30 오후 재시험**(분류기 1.56.0): 약 40초 뒤 `Evicted`, 주입 68.6초 뒤 `gpu.fault`가 **`infra` · `restart_in_place` · 쫓겨난 Pod의 노드**로 나갔다(알람은 그대로 `FailoverJobFailed`).
+
+
+### ⑬ VPN 단절 (아직 실행 전 — 절차 초안, 12/08, GPU-220)
+
+사이트 원인 구분(`docs/classifier.md` 10절)의 첫 실전 검증이다. EKS는 그대로 두고 온프레 ↔ AWS 터널 2개만 끊는다. **켜져 있어야 한다**(`SITE_EVIDENCE=true` · `site_recovered`). 꺼진 채로 하면 지금까지처럼 `site` · `fence_evacuate`가 나가 실제 대피가 시작된다.
+
+- 끊는 것은 pfSense 쪽이다(IPsec 터널 2개 비활성). **박기현과 시각을 맞추고 박기현이 한다** — pfSense 22 · 443을 내가 반복해 두드리지 않는다(sshguard). 주 · 대기 둘 다 해당하는지도 박기현에게 확인
+- 끊긴 동안 관리 클러스터 → EKS API · EKS → Mimir · Loki · Kafka가 전부 끊긴다. EKS의 Kafka 재시도는 메모리 30분(ADR-46)이라 **5분만** 끊는다
+- 학습 작업은 대상 EKS에 1개 이상 돌고 있어야 사건이 나간다. 펜싱하지 않는다
+
+```bash
+# 끊기 전: 근거 지표가 신선한지 (둘 다 60 미만)
+curl -sG http://172.30.0.35:9009/prometheus/api/v1/query --data-urlencode \
+  'query=time() - site_evidence_last_success_timestamp_seconds' | jq -r '.data.result[]|[.metric.api,.value[1]]|@tsv'
+# T0 = 박기현이 터널을 끊은 시각(date '+%T'). 끊긴 뒤 AWS가 DOWN으로 바꾸는 데 걸린 시간을 잰다 (범위 조회)
+curl -sG http://172.30.0.35:9009/prometheus/api/v1/query_range --data-urlencode 'query=site_evidence_vpn_tunnels_up' \
+  --data-urlencode "start=$(date -v-15M +%s)" --data-urlencode "end=$(date +%s)" --data-urlencode step=15 \
+  | jq -r '.data.result[0].values[]|[(.[0]|todate),.[1]]|@tsv'
+```
+
+기대: T0 + 약 2분 15초에 `FailoverSiteDown` → 작업마다 `network` · `hold`, `site_evidence.cause: management_path`(터널 0 · 인스턴스 정상). 컨트롤러는 대피하지 않는다. 터널을 되살리면 지표가 돌아온 뒤 약 1분에 `FailoverSiteRecovered` → 작업마다 `site` · `none`, `site_evidence.state: recovered` · `job_running: true`.
+
+볼 것: ① 터널 DOWN 반영 지연이 135초보다 짧은가(길면 첫 사건이 `undetermined` · `fence_evacuate`로 나간다 → 그 자리에서 멈추고 터널을 되살린다) ② 컨트롤러가 `hold`를 어떻게 처리하는가(DynamoDB 복구 기록) ③ 정상화 사건 뒤 HOLD가 닫히는가 ④ 끊긴 동안 학습이 계속 돌았는가(되살린 뒤 step). 확인 명령: `kubectl -n monitoring logs deploy/classifier --since=15m | grep -E 'site|published'`.
 
 ### HOLD가 나면
 

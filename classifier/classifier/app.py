@@ -10,6 +10,8 @@
   MODEL_URL        예 http://classifier-model:8080. LOKI_URL과 같이 있으면 종료 사건마다 모델에 물어 답을 기록한다(model.py).
                    조치는 바꾸지 않는다. 없으면 안 묻는다
   RULE_VERSION     rules.yaml의 git SHA 앞 7자 (이미지 빌드 때 넣음). Kafka 헤더로 나간다
+  SITE_EVIDENCE    true면 사이트 신호에 AWS API로 본 터널 · 인스턴스 근거를 읽어 원인을 나눠 낸다(site_evidence,
+                   docs/fault-event.md 2.2절). MIMIR_URL이 필요하다. 없으면 꺼짐(기본) = 사이트 사건이 지금까지와 같다
   RECHECK_REQUEST_TOPIC · RECHECK_RESULT_TOPIC
                    HOLD 증거 재조회 요청을 읽을 토픽과 결과를 낼 토픽(recheck.py, docs/classifier.md 9절). 둘 다 있어야 켜지고
                    KAFKA_BOOTSTRAP · MIMIR_URL이 필요하다. 둘 다 없으면 꺼짐(기본). 하나만 있으면 시작하지 않는다
@@ -63,10 +65,13 @@ def pipeline_from_env() -> tuple[p.Pipeline, Callable[[], None]]:
     producer = kafka_producer(bootstrap) if bootstrap else StdoutProducer()
     mimir = os.environ.get("MIMIR_URL")
     loki = os.environ.get("LOKI_URL")
-    enrich = Enricher(mimir_query(mimir), loki_first_line(loki) if loki else None) if mimir else _unknown_context
+    site_evidence = os.environ.get("SITE_EVIDENCE", "").lower() == "true"
+    enrich = (Enricher(mimir_query(mimir), loki_first_line(loki) if loki else None, site_evidence=site_evidence)
+              if mimir else _unknown_context)
     signals = enabled_signals()
     p.log("startup", kafka=bootstrap or "stdout", mimir=mimir or "none", loki=loki or "none", signals=sorted(signals),
-          otlp=os.environ.get("OTLP_ENDPOINT") or "none", model=os.environ.get("MODEL_URL") or "none")
+          otlp=os.environ.get("OTLP_ENDPOINT") or "none", model=os.environ.get("MODEL_URL") or "none",
+          site_evidence=site_evidence)
     lifecycle = intended.Lifecycle()
     pipeline = p.Pipeline(Rules.load(), Publisher(producer, os.environ.get("RULE_VERSION", "dev")), enrich, lifecycle,
                           signals, enrich.nodes_not_ready if mimir else None)

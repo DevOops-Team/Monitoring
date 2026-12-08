@@ -10,9 +10,10 @@ from typing import Any
 # signal 라벨 → 이벤트 source. xid만 경로가 둘이라 source 라벨로 받는다
 # job_failed = 학습 작업(JobSet)이 실패로 끝남. Pod 종료와 같은 종류의 사건이라 source는 pod, 어느 Pod · 노드인지는 모른다
 # straggler = 한 랭크가 10분째 느림. 알람이 작업 · 세대 · 노드를 직접 준다(trainer 지표 라벨)
-_SOURCE = {"pod_exit": "pod", "job_failed": "pod", "spot": "spot", "site": "site", "node_lost": "node",
-           "straggler": "straggler"}
-_NO_NODE = ("site", "job_failed")
+# site_recovered = 끊겼던 클러스터의 지표가 다시 온다. 장애가 아니라 앞서 낸 사이트 사건의 정상화다(GPU-220)
+_SOURCE = {"pod_exit": "pod", "job_failed": "pod", "spot": "spot", "site": "site", "site_recovered": "site",
+           "node_lost": "node", "straggler": "straggler"}
+_NO_NODE = ("site", "site_recovered", "job_failed")
 _WITH_JOB = ("job_failed", "straggler")     # 알람 라벨에 job_id · generation이 있는 신호
 _XID_SOURCES = ("dmesg", "dcgm")
 _GPU_UUID = re.compile(r"^GPU-[0-9a-f-]+$")     # v1 스키마와 같은 형식
@@ -26,7 +27,7 @@ class RejectError(ValueError):
 
 @dataclass(frozen=True)
 class Signal:
-    signal: str                 # xid | pod_exit | job_failed | spot | site | node_lost | straggler
+    signal: str                 # xid | pod_exit | job_failed | spot | site | site_recovered | node_lost | straggler
     source: str                 # dcgm | dmesg | pod | spot | site | node | straggler
     alert: str                  # alertname
     cluster: str
