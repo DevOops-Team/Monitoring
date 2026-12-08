@@ -1,0 +1,36 @@
+{
+  "schema_version": "1",
+  "event_id": "7a1f0c9e2b4d4e6f8a0b1c2d3e4f5a6b",
+  "traceparent": "00-7a1f0c9e2b4d4e6f8a0b1c2d3e4f5a6b-1a2b3c4d5e6f7a8b-01",
+  "ts": "2026-12-08T05:10:00Z",
+  "cluster": "eks-a",
+  "az": "unknown",
+  "node": null,
+  "gpu_uuid": null,
+  "job_id": "3f9a1c2e",
+  "generation": 2,
+  "source": "site",
+  "raw": {
+    "xid": null,
+    "exit_code": null,
+    "metric": null,
+    "value": null,
+    "log_line": null
+  },
+  "correlated": [],
+  "collector_healthy": false,
+  "dedup_key": "eks-a/3f9a1c2e|site|1796706600",
+  "category": "network",
+  "confidence": 0.8,
+  "suggested_action": "hold",
+  "site_evidence": {
+    "state": "down",
+    "cause": "management_path",
+    "observed_at": "2026-12-08T05:12:20Z",
+    "vpn_tunnels_up": 0,
+    "vpn_tunnels_total": 2,
+    "instances_running": 5,
+    "instances_impaired": 0,
+    "aws_observed_at": "2026-12-08T05:12:10Z"
+  }
+}

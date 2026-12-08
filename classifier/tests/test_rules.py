@@ -212,3 +212,48 @@ def test_failure_on_a_rebalanced_node_is_infra_and_restarts():
     # 메모리 부족 · 쫓겨남이 먼저다
     assert rules.judge(signal(**JOB_FAILED), True, oom=True, rebalanced=True).action == "refuse"
     assert rules.judge(signal(**JOB_FAILED), True, evicted="node", rebalanced=True).action == "hold"
+
+
+# --- 사이트 신호의 원인 구분 (GPU-220, docs/fault-event.md 2.2절) ---
+
+def readings(up=2, total=2, running=5, impaired=0, age=20):
+    return {"observed_at": TS, "vpn_tunnels_up": up, "vpn_tunnels_total": total, "instances_running": running,
+            "instances_impaired": impaired, "aws_observed_at": None if age is None else TS.timestamp() - age}
+
+
+@pytest.mark.parametrize("r, cause", [
+    (readings(up=0), "management_path"),                    # 터널 전부 DOWN, 인스턴스 정상 = VPN 단절
+    (readings(running=0), "eks"),                           # 터널 UP, 인스턴스 없음 = EKS 장애
+    (readings(running=5, impaired=5), "eks"),               # running이어도 전부 상태 검사 이상
+    (readings(), "undetermined"),                           # 둘 다 정상인데 지표만 끊김
+    (readings(up=0, running=0), "undetermined"),            # 둘 다 이상
+    (readings(up=0, total=0), "undetermined"),              # VPN 연결 자체가 없다(지워짐)
+    (readings(up=0, age=61), "undetermined"),               # AWS 조회가 60초 넘게 실패 = 낡은 근거
+    (readings(up=0, age=None), "undetermined"),             # 조회 성공 시각을 모름
+    (readings(up=0, running=None), "undetermined"),         # 그 클러스터의 인스턴스 지표가 없음
+])
+def test_site_cause(r, cause):
+    assert rules.site_evidence(r)["cause"] == cause
+
+
+def test_site_evidence_carries_readings():
+    e = rules.site_evidence(readings(up=0))
+    assert e == {"state": "down", "cause": "management_path", "observed_at": "2026-11-18T14:02:11Z",
+                 "vpn_tunnels_up": 0, "vpn_tunnels_total": 2, "instances_running": 5, "instances_impaired": 0,
+                 "aws_observed_at": "2026-11-18T14:01:51Z"}
+    assert rules.site_evidence(readings(age=None))["aws_observed_at"] is None
+
+
+@pytest.mark.parametrize("cause, expected", [
+    ("management_path", ("network", "hold", 0.8)),          # 예시 12
+    ("eks", ("site", "fence_evacuate", 0.9)),
+    ("undetermined", ("site", "fence_evacuate", 0.7)),      # 지금까지의 사이트 판정
+    (None, ("site", "fence_evacuate", 0.7)),                # 꺼져 있을 때
+])
+def test_site_verdict_by_cause(cause, expected):
+    # 사이트 신호는 수집 경로가 죽어 있어도(collector_healthy=False) 판정 표의 값 그대로다
+    v = rules.judge(signal(signal="site", source="site", node=None), False, site_cause=cause)
+    assert (v.category, v.action, v.confidence) == expected
+    ex = json.loads((EXAMPLES / "12-network-vpn-hold.json").read_text(encoding="utf-8"))
+    if cause == ex["site_evidence"]["cause"]:
+        assert expected == (ex["category"], ex["suggested_action"], ex["confidence"])

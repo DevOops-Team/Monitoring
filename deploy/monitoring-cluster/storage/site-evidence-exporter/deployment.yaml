@@ -1,0 +1,72 @@
+# VPN 터널 상태 · EKS 노드 인스턴스 상태를 AWS API(인터넷 경로, VPN을 안 탐)로 읽어 Pod IP:9106으로 연다 (GPU-220).
+# 분류기가 사이트 신호를 VPN 단절 / EKS 장애로 가를 때 읽는 근거다(docs/classifier.md). 읽기만 하는 스크립트(exporter.py, ConfigMap)
+# 1개만 둔다: 죽어 있으면 근거가 낡아 분류기가 「원인 미확정」으로 내고, 조치는 근거가 없던 때와 같다
+# AWS 키는 Mimir와 같은 방식: 인증서(Secret site-evidence-cert)로 IAM Roles Anywhere에서 1시간짜리 키를 받는 사이드카
+#   역할 devoops-prod-onprem-site-evidence = ec2 Describe 3개 읽기 전용 (IaC terraform/live/base/onprem-roles.tf)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: site-evidence-exporter
+  labels:
+    app.kubernetes.io/name: site-evidence-exporter
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: site-evidence-exporter
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: site-evidence-exporter
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        # restartPolicy: Always = 사이드카(exporter보다 먼저 뜨고 Pod가 끝날 때까지 산다). 127.0.0.1:9911에 키를 내놓고 만료 전에 갱신한다
+        - name: aws-credentials
+          image: public.ecr.aws/rolesanywhere/credential-helper:1.8.5-2026.08.24.20.52
+          restartPolicy: Always
+          args:
+            - serve
+            - --port=9911
+            - --certificate=/cert/client.pem
+            - --private-key=/cert/client.key
+            - --trust-anchor-arn=arn:aws:rolesanywhere:us-east-2:947027666399:trust-anchor/e64f2c94-9faa-4510-9e0d-b04c71170678
+            # profile ARN은 IaC apply 뒤에 나온다(terraform/run.sh output base -- workloads). 채우기 전에는 kustomization에 등록하지 않는다
+            - --profile-arn=PROFILE_ARN_AFTER_IAC_APPLY
+            - --role-arn=arn:aws:iam::947027666399:role/devoops-prod-onprem-site-evidence
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 64Mi}
+          securityContext:        # Tempo의 같은 사이드카와 같은 제한(values/tempo-distributed.yaml)
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: cert, mountPath: /cert, readOnly: true}
+      containers:
+        - name: site-evidence-exporter
+          image: python:3.12.15-alpine3.23
+          command: [python, -u, /app/exporter.py]
+          ports:
+            - {name: metrics, containerPort: 9106}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 64Mi}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: app, mountPath: /app, readOnly: true}
+      volumes:
+        - name: app
+          configMap: {name: site-evidence-exporter}
+        - name: cert
+          secret: {secretName: site-evidence-cert}

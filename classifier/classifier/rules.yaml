@@ -27,6 +27,8 @@ xid:
 signal:
   spot: {category: infra, action: evacuate_preemptive, confidence: 1.0}
   site: {category: site, action: fence_evacuate, confidence: 0.7}
+  # 끊겼던 클러스터의 지표가 다시 옴. 앞서 낸 사이트 사건마다 정상화 1건(site_evidence.state: recovered, GPU-220). 조치 없음
+  site_recovered: {category: site, action: none, confidence: 1.0}
   # GPU 노드가 사라짐(NotReady · Node 삭제), 클러스터 지표는 계속 옴. 노드마다 1건, 그 노드에 학습 작업이 있었을 때만
   node_lost: {category: infra, action: isolate_migrate, confidence: 0.8}
   pod_exit: {category: app, action: restart_in_place, confidence: 0.6}
@@ -63,6 +65,17 @@ evicted_node: {category: infra, action: hold, confidence: 0.5}
 # 노드그룹이 재조정 권고로 노드를 비웠다(권고 지표 + cordon, enrich.py). 예고 없이 Pod가 먼저 죽어 노드 소실로 묶이지 못한다.
 # 원인만 infra로 바로잡는다. 조치는 Pod 장애와 같다: 대체 노드가 이미 떠 있고 컨트롤러가 옛 노드를 「우선」으로만 준다(11/30 시험 기록 #12)
 node_rebalanced: {category: infra, action: restart_in_place, confidence: 0.8}
+
+# 사이트 신호의 원인 구분(GPU-220, docs/fault-event.md 2.2절). 근거 = site-evidence-exporter가 AWS API로 본 터널 · 인스턴스 상태.
+# 켜져 있을 때만 쓴다(SITE_EVIDENCE). 아래 둘이 아니면 원인 미확정이고 위 signal.site 행(지금까지의 판정) 그대로다
+#   management_path = 터널이 전부 DOWN이고 정상 인스턴스가 1대 이상: VPN이 끊겼고 EKS는 살아 있다 → 대피하지 않는다
+#   eks = 터널이 1개 이상 UP인데 정상 인스턴스가 0대: EKS · 워커가 죽었다
+# max_evidence_age_seconds = AWS 조회가 이보다 오래 실패했으면 근거로 안 쓴다(exporter 주기 15초 + Agent 수집 15초의 두 배)
+site_cause:
+  max_evidence_age_seconds: 60
+  verdicts:
+    management_path: {category: network, action: hold, confidence: 0.8}
+    eks: {category: site, action: fence_evacuate, confidence: 0.9}
 
 # 표에 없는 Xid
 unmatched: {category: hw, action: hold, confidence: 0.3}

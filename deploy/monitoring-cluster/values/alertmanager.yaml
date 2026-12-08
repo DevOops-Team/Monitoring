@@ -57,8 +57,9 @@ config:
       # 사이트(GPU-220, 11/25 켬): 펜싱된(일부러 끈) EKS는 룰에서 빠진다. 분류기 ENABLED_SIGNALS(Gitops)에 없는 신호는 분류기가 받아서 버린다(outcome="disabled")
       # 작업 실패(job_failed, GPU-220 11/25 켬): 관리 클러스터 JobSet이 실패로 끝남. 죽은 Pod가 바로 지워져 pod_exit가 못 보는 경우를 잡는다
       # 스트래글러(GPU-296, 11/26 켬): 한 랭크가 10분째 느림. 느린 동안 계속 울려 1분마다 다시 가고, 분류기가 작업 · 세대 · 노드마다 1건만 낸다
+      # 사이트 정상화(site_recovered, GPU-220): 끊겼던 EKS의 지표가 돌아옴. 분류기 ENABLED_SIGNALS에 넣기 전에는 분류기가 받아서 버린다
       # 스팟 회수 예고(GPU-219, 12/01 켬): 예고가 있는 동안(약 2분) 계속 울려 1분마다 다시 가고, 분류기가 노드마다 1건만 낸다
-      - matchers: ["pipeline = failover", 'signal =~ "xid|pod_exit|node_lost|site|job_failed|straggler|spot"']
+      - matchers: ["pipeline = failover", 'signal =~ "xid|pod_exit|node_lost|site|site_recovered|job_failed|straggler|spot"']
         receiver: classifier
         group_by: [alertname, cluster, node, pod, gpu_uuid]   # 사건 하나 = 알림 하나
         group_wait: 0s           # 원인 알람은 약 30초만 발화한다. 기다리면 그 사이 꺼져서 못 보낸다

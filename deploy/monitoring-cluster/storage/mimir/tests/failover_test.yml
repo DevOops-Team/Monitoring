@@ -682,3 +682,69 @@ tests:
       - eval_time: 6m
         alertname: FailoverSpotNotice
         exp_alerts: []
+
+  # 사이트 정상화 (GPU-220). eks-a가 5분까지 오다가 끊기고 15분에 돌아온다(빈 칸 39개 = 5분 15초 ~ 14분 45초).
+  #   끊긴 동안과 돌아온 직후(샘플 3개가 차기 전)는 안 울리고, 15분 30초부터 울린다. eks-b는 끊긴 적이 없어 안 울린다
+  - name: 끊겼던 EKS의 수집이 돌아오면 정상화 알람이 울린다
+    interval: 15s
+    input_series:
+      - series: 'up{job="prometheus-agent", cluster="eks-a", instance="localhost:9090"}'
+        values: '1x20 _x39 1x80'
+      - series: 'up{job="prometheus-agent", cluster="eks-b", instance="localhost:9090"}'
+        values: '1x140'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: FailoverSiteRecovered
+        exp_alerts: []
+      - eval_time: 15m15s
+        alertname: FailoverSiteRecovered
+        exp_alerts: []
+      - eval_time: 15m30s
+        alertname: FailoverSiteRecovered
+        exp_alerts: &recovered
+          - exp_labels: {pipeline: failover, signal: site_recovered, cluster: eks-a}
+            exp_annotations:
+              event_ts: '1970-01-01T00:15:30Z'
+              summary: '클러스터 수집 복귀: eks-a'
+      - eval_time: 20m
+        alertname: FailoverSiteRecovered
+        exp_alerts:
+          - exp_labels: {pipeline: failover, signal: site_recovered, cluster: eks-a}
+            exp_annotations:
+              event_ts: '1970-01-01T00:20:00Z'
+              summary: '클러스터 수집 복귀: eks-a'
+      - eval_time: 27m
+        alertname: FailoverSiteRecovered
+        exp_alerts: []
+    promql_expr_test:
+      - expr: failover:site_unreachable
+        eval_time: 10m
+        exp_samples:
+          - labels: 'failover:site_unreachable{cluster="eks-a"}'
+            value: 1
+
+  # 2분 안 되는 끊김(1분 30초 = 빈 칸 5개)은 기록되지 않고 정상화 알람도 없다
+  - name: 2분 안 되는 끊김은 정상화 알람을 만들지 않는다
+    interval: 15s
+    input_series:
+      - series: 'up{job="prometheus-agent", cluster="eks-a", instance="localhost:9090"}'
+        values: '1x20 _x5 1x60'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: FailoverSiteRecovered
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: FailoverSiteRecovered
+        exp_alerts: []
+
+  # 처음 켜진 EKS(전에 보인 적이 없다)는 끊겼던 것이 아니다
+  - name: 처음 보이는 EKS는 정상화 알람을 만들지 않는다
+    interval: 15s
+    input_series:
+      - series: 'up{job="prometheus-agent", cluster="eks-c", instance="localhost:9090"}'
+        values: '_x20 1x60'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: FailoverSiteRecovered
+        exp_alerts: []
+
