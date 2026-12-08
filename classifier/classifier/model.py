@@ -1,10 +1,10 @@
-"""분류 모델에 물어보고 답을 기록만 한다 (ADR-45, GPU-191).
+"""분류 모델에 물어본다 (ADR-45, GPU-191).
 
-Pod 종료 사건을 발행한 뒤, 그 작업 · 세대의 학습 Pod 로그 끝부분을 모델 서버(classifier-model)에 보내
-「판정 표가 낸 category」와 「모델이 낸 category」를 나란히 남긴다. 사건 · 조치는 바꾸지 않는다.
+Pod 종료 신호를 받으면, 그 작업 · 세대의 학습 Pod 로그 끝부분을 모델 서버(classifier-model)에 보내 원인을 묻는다.
+답은 기억해 두고, 사건을 낼 때 pipeline.py가 꺼내 조치를 정하는 데 쓴다(docs/classifier.md 5.4절).
 
-발행 경로 밖에서 돈다: submit은 큐에 넣기만 하고, 조회 · 요청은 별도 스레드가 한다.
-모델 서버가 없거나 느리거나 틀려도 잃는 것은 기록 한 줄이다.
+판정 경로 밖에서 돈다: start는 큐에 넣기만 하고, 조회 · 요청은 별도 스레드가 한다.
+모델 서버가 없거나 느리거나 답을 모르면 사건은 판정 표대로 나간다.
 """
 from __future__ import annotations
 
@@ -148,14 +148,11 @@ def clue(codes: dict[int, int], stalled: float | None) -> str:
 
 @dataclass(frozen=True)
 class Asked:
-    """발행한 종료 사건 하나. 모델에 물어볼 대상과, 나란히 적을 판정 표의 답."""
-    event_id: str
+    """모델에 물어볼 대상: 종료 신호가 온 작업 · 세대."""
     cluster: str
     job_id: str
     generation: int
     ts: datetime            # 신호 시각
-    rule_category: str
-    rule_action: str
 
 
 @dataclass(frozen=True)
@@ -174,8 +171,8 @@ class Answer:
 
 
 class Recorder:
-    """큐 + 스레드. submit은 기다리지 않는다. 큐가 찼거나 조회 · 요청이 실패하면 on_fail(이유)만 부르고 버린다.
-    start로 물은 것은 작업 · 세대마다 한 번만 묻고 답을 기억한다 → answer로 꺼낸다(발행 전에 미리 묻는 길)."""
+    """큐 + 스레드. start는 기다리지 않는다. 작업 · 세대마다 한 번만 묻고 답을 기억한다 → answer로 꺼낸다.
+    큐가 찼거나 조회 · 요청이 실패하면 on_fail(이유)을 부르고 「답 없음」으로 기억한다."""
 
     def __init__(self, tail: Tail, ask: Ask, on_answer: Callable[[Answer], None],
                  on_fail: Callable[[str, Asked], None], maxsize: int = 100, threads: int = 2):

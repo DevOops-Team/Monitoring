@@ -1056,29 +1056,167 @@ def test_spot_notice_skips_fenced_and_stale_jobs():
     assert fake.sent == []
 
 
-# --- 모델 기록 (ADR-45, GPU-191): 발행한 종료 사건만 넘기고, 사건 · 조치는 그대로다 ---
+# --- 모델의 답으로 조치를 정한다 (ADR-45, GPU-191, docs/classifier.md 5.4절) ---
 
-def test_model_is_asked_only_about_published_exit_events(env):
+class FakeModel:
+    """model.Recorder 자리. reply = 답(Answer) · ASKING(묻는 중) · None(못 받음)."""
+    def __init__(self, reply=None):
+        self.reply, self.started = reply, []
+
+    def start(self, asked):
+        self.started.append(asked)
+
+    def answer(self, job_id, generation):
+        return self.reply
+
+
+def said(category, confidence=0.99, clue="exception", line="<TS> boom", raw_line="2026-12-04 boom"):
+    from classifier import model
+    cause = category in model.CAUSES
+    return model.Answer(model.Asked("eks-a", JOB, GEN, T0), "m1", category, confidence, line if cause else None, 12,
+                        clue, raw_line=raw_line if cause else None)
+
+
+def modelled(env, reply):
     pipe, fake, _ = env
-    asked = []
-    pipe.model = asked.append
+    pipe.model = FakeModel(reply)
+    return pipe, fake
+
+
+def applied(pipe, outcome):
+    return pipe.model_applied.labels(outcome)._value.get()
+
+
+def test_model_is_asked_when_the_exit_signal_arrives_not_after_publishing(env):
+    pipe, fake = modelled(env, None)
     pipe.handle(pod_exit(), at(10))
-    assert asked == []                                      # 기다리는 동안에는 낸 사건이 없다
+    (a,) = pipe.model.started
+    assert (a.cluster, a.job_id, a.generation, a.ts) == ("eks-a", JOB, GEN, T0) and fake.sent == []
+    assert pipe.handle(xid(rank=1), at(40)) == p.PUBLISHED and len(pipe.model.started) == 1    # Xid는 판정 표가 정한다
+
+
+@pytest.mark.parametrize("category, expected", [("app", ("app", "refuse")), ("infra", ("infra", "hold")),
+                                                ("network", ("network", "restart_in_place"))])
+def test_model_answer_decides_the_exit_event(env, category, expected):
+    pipe, fake = modelled(env, said(category, 0.97))
+    pipe.handle(pod_exit(), at(10))
     pipe.flush(at(30))
-    (a,) = asked
-    exit_event = fake.sent[-1]["payload"]
-    assert (a.event_id, a.job_id, a.generation) == (exit_event["event_id"], exit_event["job_id"], exit_event["generation"])
-    assert (a.rule_category, a.rule_action) == (exit_event["category"], exit_event["suggested_action"])
-    assert pipe.handle(xid(rank=1), at(40)) == p.PUBLISHED and len(asked) == 1     # Xid는 판정 표가 정한다. 모델에 안 묻는다
+    e = fake.sent[0]["payload"]
+    assert (e["category"], e["suggested_action"]) == expected and e["confidence"] == 0.97
+    assert e["raw"]["log_line"] == "2026-12-04 boom"        # 모델이 고른 줄의 원본
+    assert applied(pipe, "applied") == 1 and pipe.model_verdicts.labels("app", category, "exception")._value.get() == 1
 
 
-def test_model_failure_does_not_change_the_outcome(env):
+@pytest.mark.parametrize("reply, outcome", [(said("none"), "unchanged"), (said("symptom"), "unchanged"),
+                                             (said("app", clue="killed"), "unchanged"),      # 누가 죽였다 ↔ 코드 문제: 엇갈림
+                                             (said("infra", clue="network"), "unchanged"),   # 통신 ↔ 플랫폼: 엇갈림
+                                             (None, "failed")])
+def test_unknown_or_conflicting_answer_restarts_as_before(env, reply, outcome):
+    pipe, fake = modelled(env, reply)
+    pipe.handle(pod_exit(), at(10))
+    pipe.flush(at(30))
+    e = fake.sent[0]["payload"]
+    assert (e["category"], e["suggested_action"], e["confidence"]) == ("app", "restart_in_place", 0.6)
+    assert applied(pipe, outcome) == 1 and applied(pipe, "applied") == 0
+
+
+def test_network_clue_alone_marks_the_event_as_network(env):
+    """통신 버리기는 로그에 원인 줄이 없어 모델은 모른다. 종료 코드 · 멈춘 시간(단서)으로만 안다. 조치는 재시작 그대로."""
+    pipe, fake = modelled(env, said("none", 0.9, clue="network"))
+    pipe.handle(pod_exit(code="134"), at(10))
+    pipe.flush(at(30))
+    e = fake.sent[0]["payload"]
+    assert (e["category"], e["suggested_action"], e["confidence"]) == ("network", "restart_in_place", 0.6)
+
+
+def test_waits_for_a_slow_answer_only_until_the_limit(env):
+    from classifier import model
+    pipe, fake = modelled(env, model.ASKING)
+    pipe.handle(pod_exit(), at(25))                 # 받은 때 + 20초 = 45초까지 기다린다
+    pipe.flush(at(30))
+    pipe.flush(at(44))
+    assert fake.sent == [] and len(pipe.pending) == 1
+    pipe.model.reply = said("infra")                # 한도 안에 답이 왔다 → 바로 쓴다
+    pipe.flush(at(44.5))
+    assert fake.sent[0]["payload"]["suggested_action"] == "hold" and pipe.pending == []
+
+
+def test_gives_up_on_a_slow_answer_and_restarts(env):
+    from classifier import model
+    pipe, fake = modelled(env, model.ASKING)
+    pipe.handle(pod_exit(), at(25))
+    pipe.flush(at(44))
+    assert fake.sent == []
+    pipe.flush(at(45))
+    assert fake.sent[0]["payload"]["suggested_action"] == "restart_in_place" and applied(pipe, "late") == 1
+
+
+def test_a_late_signal_also_waits_for_the_answer(env):
+    """신호 시각 + 30초가 지나 도착한 신호는 바로 판정했다. 모델이 답하는 중이면 한도까지 기다린다."""
+    from classifier import model
+    pipe, fake = modelled(env, model.ASKING)
+    assert pipe.handle(pod_exit(), at(50)) == p.DEFERRED and fake.sent == []
+    pipe.model.reply = said("app")
+    pipe.flush(at(53))
+    assert fake.sent[0]["payload"]["suggested_action"] == "refuse"
+
+
+def test_no_waiting_when_the_answer_is_ready_or_failed(env):
+    pipe, fake = modelled(env, None)                # 못 받았다(모델 서버가 죽음) → 기다리지 않는다
+    pipe.handle(pod_exit(), at(25))
+    pipe.flush(at(30))
+    assert len(fake.sent) == 1
+
+
+def test_rule_verdicts_are_not_overridden_by_the_model(env):
+    """표가 원인을 정한 것(메모리 부족 → refuse)과 확인하지 못해 낮춘 hold는 모델이 뭐라 해도 그대로다."""
+    pipe, fake = modelled(env, said("infra"))
+    plain = pipe.enrich
+    pipe.enrich = lambda s: replace(plain(s), oom=True, log_line="CUDA out of memory")
+    pipe.handle(pod_exit(), at(10))
+    pipe.flush(at(30))
+    e = fake.sent[0]["payload"]
+    assert (e["category"], e["suggested_action"], e["raw"]["log_line"]) == ("app", "refuse", "CUDA out of memory")
+
+    pipe, fake, life = env[0], env[1], env[2]
+    life.healthy = False                            # job.lifecycle을 못 읽는다 → hold. 모델의 refuse로 바뀌지 않는다
+    pipe.model = FakeModel(said("app"))
+    pipe.handle(pod_exit(rank=1, generation=GEN + 1), at(10))
+    pipe.flush(at(30))
+    e = fake.sent[-1]["payload"]
+    assert (e["category"], e["suggested_action"]) == ("app", "hold")
+
+
+@pytest.mark.parametrize("category", ["app", "infra", "network"])
+def test_other_signals_of_the_same_generation_join_the_model_verdict(env, category):
+    """랭크마다 종료 신호가 오고 작업 실패 신호도 온다. 모델이 정한 사건은 hold여도 한 건만 나간다."""
+    pipe, fake = modelled(env, said(category))
+    pipe.handle(pod_exit(rank=0), at(10))
+    pipe.handle(pod_exit(rank=1), at(11))
+    pipe.flush(at(31))
+    assert pipe.handle(job_failed(), at(40)) == p.ABSORBED
+    assert len(fake.sent) == 1
+
+
+def test_a_generation_already_restarted_is_not_flipped_by_a_late_answer(env):
+    from classifier import model
+    pipe, fake = modelled(env, model.ASKING)
+    pipe.handle(pod_exit(rank=0), at(5))
+    pipe.flush(at(30))                              # 한도(25초)가 지나 표대로 재시작으로 나갔다
+    pipe.model.reply = said("app")                  # 그 뒤에 답이 왔다
+    pipe.handle(pod_exit(rank=1), at(31))
+    pipe.flush(at(32))
+    assert [m["payload"]["suggested_action"] for m in fake.sent] == ["restart_in_place"]
+
+
+def test_model_hook_failure_does_not_change_the_outcome(env):
     pipe, fake, _ = env
 
-    def boom(_asked):
-        raise RuntimeError("model hook broke")
+    class Broken(FakeModel):
+        def start(self, asked):
+            raise RuntimeError("model hook broke")
 
-    pipe.model = boom
+    pipe.model = Broken()
     pipe.handle(pod_exit(), at(10))
     pipe.flush(at(30))
     assert len(fake.sent) == 1 and pipe.model_failed._value.get() == 1

@@ -1,4 +1,4 @@
-"""모델 기록 (ADR-45, GPU-191): 종료 사건의 로그 끝부분을 모델에 보내고 답을 기록만 한다."""
+"""모델에 묻기 (ADR-45, GPU-191): 종료 신호가 온 작업의 로그 끝부분을 모델에 보내고 답을 기억한다."""
 import json
 import threading
 from datetime import datetime, timedelta, timezone
@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from classifier import model
 
 T0 = datetime(2026, 12, 4, 9, 0, 0, tzinfo=timezone.utc)
-ASKED = model.Asked("e1", "eks-a", "8390e869", 2, T0, "app", "restart_in_place")
+ASKED = model.Asked("eks-a", "8390e869", 2, T0)
 
 
 def recorder(tail, ask, maxsize=100):
@@ -269,6 +269,6 @@ def test_old_answers_are_forgotten(monkeypatch):
     r.start(ASKED)
     r.queue.join()
     clock[0] += model.KEEP_SECONDS + 1
-    r.start(model.Asked("e2", "eks-a", "other", 1, T0, "app", "restart_in_place"))
+    r.start(model.Asked("eks-a", "other", 1, T0))
     r.queue.join()
     assert ("8390e869", 2) not in r.asked and ("other", 1) in r.asked
