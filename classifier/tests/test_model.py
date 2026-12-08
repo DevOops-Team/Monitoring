@@ -42,11 +42,37 @@ def test_judge_reads_the_whole_job_and_sends_normalized_distinct_lines():
     r.judge(ASKED)
     # 컨테이너를 가리지 않고 그 작업 · 세대의 Pod 전부를 본다
     assert seen["query"] == ('{k8s_cluster_name="eks-a", k8s_namespace_name="training",'
-                             ' k8s_pod_name=~"job\\\\-8390e869\\\\-g0002\\\\-.+"}')
+                             ' k8s_pod_name=~"job\\\\-8390e869\\\\-g0002\\\\-.+"}'
+                             ' | line_format `{{ trunc 2000 __line__ }}`')       # 긴 줄은 Loki가 잘라서 준다
     assert (seen["start"], seen["end"]) == (T0 - timedelta(minutes=10), T0 + timedelta(minutes=1))
     assert seen["lines"] == ["<TS> step <SEQ>", "init.download_failed (403) Forbidden"]     # 시각만 다른 줄은 한 번만
     assert answers == [model.Answer(ASKED, "m1", "infra", 0.98, "init.download_failed (403) Forbidden", 2)]
     assert failures == []
+
+
+def test_judge_reads_past_repeated_summaries_to_reach_the_cause_line():
+    # 12/08: 랭크마다 같은 종료 요약이 끝 60줄을 채워 그 앞의 원인 줄이 모델에 안 갔다
+    summary = [f"summary line {chr(97 + i)}" for i in range(30)]
+    raw = [("p", f"loading shard {chr(97 + i // 26)}{chr(97 + i % 26)}") for i in range(100)]
+    raw += [("p", "ModuleNotFoundError: No module named 'x'")] + [("p", line) for _ in range(4) for line in summary]
+    seen = {}
+
+    def tail(query, start, end, limit):
+        if "|=" in query:
+            return []
+        seen["limit"] = limit
+        return raw[-limit:]
+
+    def ask(lines):
+        seen["lines"] = lines
+        return "m1", [("none", 0.9)] * len(lines)
+
+    r, _, failures = recorder(tail, ask)
+    r.judge(ASKED)
+    assert seen["limit"] == model.READ_LINES
+    assert len(seen["lines"]) == model.TAIL_LINES       # 모델 서버가 받는 줄 수를 넘지 않는다
+    assert "ModuleNotFoundError: No module named 'x'" in seen["lines"]
+    assert seen["lines"][-30:] == summary and failures == []
 
 
 def test_judge_without_lines_does_not_ask():
