@@ -2,12 +2,14 @@
 groups:
   - name: training
     rules:
-      # trainer가 떠 있는데 학습이 안 나아간다: 그 작업 · 세대의 train_current_step(trainer :8000)이 10분째 한 번도 안 늘었거나 아예 안 들어온다.
+      # trainer가 떠 있는데 학습이 안 나아간다: 그 작업 · 세대의 train_current_step(trainer :8000)이 5분째 한 번도 안 늘었거나 아예 안 들어온다.
       # 복구 뒤 「Pod는 전부 Ready(job.resumed)인데 학습은 안 도는」 경우를 잡으려고 만들었다(11/25 주입 뒤 세대 2: Pod는 8 ~ 10분 떠 있었고 step 지표는 0건).
       # 복구 뒤 세대만이 아니라 모든 세대를 본다 — 세대 1이 멈춘 것도 같은 문제다.
       #  · 왼쪽 = trainer가 Running인 Pod의 작업 · 세대(RecoveryHeartbeatStale과 같은 방식)
       #  · unless = 최근 2분 안에 step이 한 번이라도 바뀐 작업 · 세대는 뺀다. 랭크 하나만 나아가도 진행으로 본다(랭크는 같이 나아간다)
-      #  · for 10m = 「10분째」. 11/25 정상 작업 5개는 trainer 시작 뒤 15 ~ 30초 안에 첫 step이 늘었고 도중 정체는 0초였다. 10분은 가설
+      #  · for 5m = 「5분째」(12/08 GPU-284, 그 전 10분). 멈춘 뒤 약 7분에 운다(2분 창 + 5분).
+      #    근거: 11/23 ~ 12/08 이력에서 이 조건이 4분을 넘겨 이어진 것은 전부 실제로 학습이 안 나아간 경우였다(통신 주입 · Pod는 떴는데 학습이 안 돎).
+      #    세대 교체 · 사이트 장애 때는 3분대까지 이어진다(지표가 끊겨도 마지막 값이 5분 남는다) → 여유 약 1분. 4분 아래로는 줄이지 않는다
       # EKS 수집이 통째로 끊기면(VPN · Agent) 왼쪽도 같이 사라져 울리지 않는다(그 경우는 사이트 알람 몫)
       - alert: TrainingStalled
         expr: >
@@ -22,15 +24,15 @@ groups:
           )
           unless on (cluster, job_id, generation)
             (max by (cluster, job_id, generation) (changes(train_current_step[2m])) > 0)
-        for: 10m
+        for: 5m
         labels:
           severity: warning
         annotations:
-          summary: '학습이 안 나아간다: job {{ $labels.job_id }} · 세대 {{ $labels.generation }} ({{ $labels.cluster }}) — trainer는 떠 있는데 step이 10분째 그대로이거나 지표가 없다'
+          summary: '학습이 안 나아간다: job {{ $labels.job_id }} · 세대 {{ $labels.generation }} ({{ $labels.cluster }}) — trainer는 떠 있는데 step이 5분째 그대로이거나 지표가 없다'
           standard: MON-STD-30
 
       # 학습이 죽지도 멈추지도 않고 아주 느리게 돈다 (MON-STD-35). 사람용(Slack)이고 분류기 입력이 아니다.
-      # 12/03 통신 지연 100ms + 손실 10% 주입: 안 죽고 오류 줄도 없이 step 하나에 11분. TrainingStalled는 10분 직전에 step이 하나 올라가 꺼졌고 아무 알람도 안 울렸다.
+      # 12/03 통신 지연 100ms + 손실 10% 주입: 안 죽고 오류 줄도 없이 step 하나에 11분. TrainingStalled(그때 10분)는 10분 직전에 step이 하나 올라가 꺼졌고 아무 알람도 안 울렸다.
       #  · 왼쪽 = 최근 10분 진행 속도(step/초). 10분 전 값이 있어야 계산되므로 세대가 시작하고 첫 10분은 판정하지 않는다(세대 교체 직후를 거르는 대신)
       #  · 오른쪽 = 그 작업 · 세대가 지금까지 낸 최고 속도(2분 평균의 6시간 최고값)의 1/10
       #  · 1/10 = 12/03 이력에 대입: 스트래글러(GPU 클럭 300 MHz)는 최저 0.22배, CPU · 디스크 부하는 0.93배 이상이라 안 걸리고, 지연 주입만 걸린다(주입 뒤 약 12분에 울림). 1/10 · 2분은 가설
@@ -48,9 +50,9 @@ groups:
 
       # 통신 의심 (MON-STD-36, GPU-191). 사람용(Slack)이고 분류기 입력이 아니다 — 조치는 바꾸지 않는다.
       # 아래 training-records의 training:silent_stall(멈춤 + 노드 2대 이상 + GPU는 돌고 + 노드 송신 거의 없음)이 1분 이어지면 울린다.
-      # 통신이 조용히 막히면 약 10분 40초 뒤 프로세스가 스스로 죽어야 사건이 나간다(12/07 주입 4건). TrainingStalled(10분)는 그 직전이라 늦다.
+      # 통신이 조용히 막히면 약 10분 40초 뒤 프로세스가 스스로 죽어야 사건이 나간다(12/07 주입 4건). TrainingStalled(그때 10분, 12/08부터 5분)는 원인을 말하지 않는다.
       # 기록은 멈춘 뒤 약 2분에 켜지므로 이 알람은 약 3분에 운다. 통신 끊기(REJECT)는 바로 죽어서 대상이 아니다.
-      # 10분 뒤에는 TrainingStalled도 같이 올 수 있다. 1분은 가설(근거 = 과거 이력의 통신 주입 5건)
+      # 약 7분 뒤에는 TrainingStalled도 같이 올 수 있다. 1분은 가설(근거 = 과거 이력의 통신 주입 5건)
       - alert: TrainingNetworkSuspect
         expr: training:silent_stall == 1
         for: 1m

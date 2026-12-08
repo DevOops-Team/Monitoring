@@ -4,8 +4,8 @@ rule_files:
 evaluation_interval: 15s
 
 tests:
-  # 11/25 세대 2와 같은 모양: trainer는 Running인데 step 지표가 한 건도 없다 → 10분 뒤 울린다
-  - name: trainer가 떠 있는데 step 지표가 없으면 10분 뒤 울린다
+  # 11/25 세대 2와 같은 모양: trainer는 Running인데 step 지표가 한 건도 없다 → 5분 뒤 울린다
+  - name: trainer가 떠 있는데 step 지표가 없으면 5분 뒤 울린다
     interval: 15s
     input_series:
       - series: 'kube_pod_labels{cluster="eks-a", namespace="training", pod="job-a-g0002-0", uid="u0", label_devoops_job_id="job-a", label_devoops_generation="2"}'
@@ -17,18 +17,18 @@ tests:
       - series: 'kube_pod_container_status_running{cluster="eks-a", namespace="training", pod="job-a-g0002-1", uid="u1", container="trainer"}'
         values: '1x60'
     alert_rule_test:
-      - eval_time: 9m30s
+      - eval_time: 4m30s
         alertname: TrainingStalled
         exp_alerts: []
-      - eval_time: 10m30s
+      - eval_time: 5m30s
         alertname: TrainingStalled
         exp_alerts:
           - exp_labels: {severity: warning, cluster: eks-a, job_id: job-a, generation: "2"}
             exp_annotations:
-              summary: '학습이 안 나아간다: job job-a · 세대 2 (eks-a) — trainer는 떠 있는데 step이 10분째 그대로이거나 지표가 없다'
+              summary: '학습이 안 나아간다: job job-a · 세대 2 (eks-a) — trainer는 떠 있는데 step이 5분째 그대로이거나 지표가 없다'
               standard: MON-STD-30
 
-  # 도중에 멈춤: 5분까지 step이 늘다가 그대로 → 멈춘 뒤 약 12분(2분 창 + 10분)에 울린다
+  # 도중에 멈춤: 5분까지 step이 늘다가 그대로 → 멈춘 뒤 약 7분(2분 창 + 5분)에 울린다
   - name: step이 늘다가 멈추면 울린다
     interval: 15s
     input_series:
@@ -39,15 +39,15 @@ tests:
       - series: 'train_current_step{cluster="eks-a", job_id="job-a", generation="1", rank="0", pod="job-a-g0001-0"}'
         values: '0+10x20 200x80'
     alert_rule_test:
-      - eval_time: 14m
+      - eval_time: 11m30s
         alertname: TrainingStalled
         exp_alerts: []
-      - eval_time: 18m
+      - eval_time: 12m30s
         alertname: TrainingStalled
         exp_alerts:
           - exp_labels: {severity: warning, cluster: eks-a, job_id: job-a, generation: "1"}
             exp_annotations:
-              summary: '학습이 안 나아간다: job job-a · 세대 1 (eks-a) — trainer는 떠 있는데 step이 10분째 그대로이거나 지표가 없다'
+              summary: '학습이 안 나아간다: job job-a · 세대 1 (eks-a) — trainer는 떠 있는데 step이 5분째 그대로이거나 지표가 없다'
               standard: MON-STD-30
 
   # 정상: 랭크 0만 지표가 들어와도 step이 늘면 진행이다. 느린 step(60초에 한 번)도 진행이다
@@ -94,7 +94,7 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, cluster: eks-a, job_id: job-a, generation: "2"}
             exp_annotations:
-              summary: '학습이 안 나아간다: job job-a · 세대 2 (eks-a) — trainer는 떠 있는데 step이 10분째 그대로이거나 지표가 없다'
+              summary: '학습이 안 나아간다: job job-a · 세대 2 (eks-a) — trainer는 떠 있는데 step이 5분째 그대로이거나 지표가 없다'
               standard: MON-STD-30
 
   # 12/03 지연 주입과 같은 모양: 12분까지 정상(15초에 10 step)이다가 10분에 한 step → 느려진 뒤 약 11분 15초(10분 창 + 2분)에 울린다
