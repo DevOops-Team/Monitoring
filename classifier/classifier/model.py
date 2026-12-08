@@ -38,6 +38,8 @@ CATEGORIES = CAUSES | {NONE, SYMPTOM}       # 모델이 낼 수 있는 답. 그 
 # 이보다 확신이 낮은 줄은 원인으로 고르지 않는다. 12/07 실제 작업에서 원인 줄이 없을 때의 오답이 0.43이었고 맞는 답은 0.99 이상이었다
 MIN_CONFIDENCE = 0.6
 LINE_CHARS = 300    # 기록에 남기는 줄 길이
+ASKING = "asking"   # answer()의 답: 아직 묻는 중이다
+KEEP_SECONDS = 3600 # 미리 물은 답을 기억하는 시간. 같은 작업 · 세대의 종료 신호는 수 분 안에 다 온다
 
 
 # 줄 밖의 단서(12/07, 원인을 아는 주입 작업 31개의 실제 로그로 확인 — docs/classifier.md 5.2절):
@@ -168,21 +170,51 @@ class Answer:
     codes: str = ""         # 랭크별 종료 코드 「0:-6 1:-9」
     stalled: float | None = None    # 마지막으로 step이 오른 뒤 신호까지(초)
     ask_seconds: float = 0.0        # 모델 요청에 걸린 시간(초)
+    raw_line: str | None = None     # 그 답을 낸 줄의 원본(정규화 전). 사건의 raw.log_line에 싣는다
 
 
 class Recorder:
-    """큐 + 스레드. submit은 기다리지 않는다. 큐가 찼거나 조회 · 요청이 실패하면 on_fail(이유)만 부르고 버린다."""
+    """큐 + 스레드. submit은 기다리지 않는다. 큐가 찼거나 조회 · 요청이 실패하면 on_fail(이유)만 부르고 버린다.
+    start로 물은 것은 작업 · 세대마다 한 번만 묻고 답을 기억한다 → answer로 꺼낸다(발행 전에 미리 묻는 길)."""
 
     def __init__(self, tail: Tail, ask: Ask, on_answer: Callable[[Answer], None],
-                 on_fail: Callable[[str, Asked], None], maxsize: int = 100):
+                 on_fail: Callable[[str, Asked], None], maxsize: int = 100, threads: int = 2):
         self.tail, self.ask, self.on_answer, self.on_fail = tail, ask, on_answer, on_fail
         self.queue: queue.Queue[Asked] = queue.Queue(maxsize)
-        threading.Thread(target=self._run, name="model-record", daemon=True).start()
+        # (작업, 세대) → (물은 때, 답). 답 = ASKING(묻는 중) · None(실패) · Answer
+        self.asked: dict[tuple[str, int], tuple[float, Answer | str | None]] = {}
+        self._lock = threading.Lock()
+        # 모델 서버가 둘이라 둘이 같이 묻는다(12/08: 두 사건이 겹치자 하나씩 물어 15 ~ 20초가 걸렸다)
+        for _ in range(threads):
+            threading.Thread(target=self._run, name="model-record", daemon=True).start()
+
+    def start(self, asked: Asked) -> None:
+        """미리 묻는다. 그 작업 · 세대를 이미 물었으면(묻는 중 · 답 있음 · 실패) 다시 묻지 않는다."""
+        key, now = (asked.job_id, asked.generation), time.monotonic()
+        with self._lock:
+            for old in [k for k, (at, _) in self.asked.items() if now - at > KEEP_SECONDS]:
+                del self.asked[old]
+            if key in self.asked:
+                return
+            self.asked[key] = (now, ASKING)
+        self.submit(asked)
+
+    def answer(self, job_id: str, generation: int) -> Answer | str | None:
+        """start로 물은 것의 답. ASKING = 아직 묻는 중, None = 묻지 않았거나 못 받았다."""
+        with self._lock:
+            return self.asked.get((job_id, generation), (0.0, None))[1]
+
+    def _settle(self, asked: Asked, answer: Answer | None) -> None:
+        with self._lock:
+            key = (asked.job_id, asked.generation)
+            if key in self.asked:       # start로 물은 것만 기억한다
+                self.asked[key] = (self.asked[key][0], answer)
 
     def submit(self, asked: Asked) -> None:
         try:
             self.queue.put_nowait(asked)
         except queue.Full:
+            self._settle(asked, None)
             self.on_fail("queue_full", asked)
 
     def _run(self) -> None:
@@ -191,6 +223,7 @@ class Recorder:
             try:
                 self.judge(asked)
             except Exception as e:      # 어떤 실패도 스레드를 죽이지 않는다
+                self._settle(asked, None)
                 self.on_fail(repr(e), asked)
             finally:
                 self.queue.task_done()
@@ -202,8 +235,10 @@ class Recorder:
         cut = f"{query} | line_format `{{{{ trunc {READ_CHARS} __line__ }}}}`"
         raw = self.tail(cut, a.ts - LOG_BEFORE, a.ts + LOG_AFTER, READ_LINES)
         # 같은 줄은 한 번만(순서는 그대로), 그 뒤에 끝에서부터 자른다
-        lines = list(dict.fromkeys(normalize(line) for _, line in raw if line.strip()))[-TAIL_LINES:]
+        originals = {normalize(line): line for _, line in raw if line.strip()}      # 순서는 처음 나온 자리 그대로
+        lines = list(originals)[-TAIL_LINES:]
         if not lines:
+            self._settle(a, None)
             self.on_fail("no_lines", a)
             return
         started = time.monotonic()
@@ -213,8 +248,11 @@ class Recorder:
             raise ValueError("모델 응답이 약속과 다르다")
         category, confidence, line = pick(lines, results)
         codes, stalled = self._clues(a, query)
-        self.on_answer(Answer(a, model[:64], category, confidence, line and line[:LINE_CHARS], len(lines),
-                              clue(codes, stalled), " ".join(f"{r}:{c}" for r, c in sorted(codes.items())), stalled, round(took, 2)))
+        answer = Answer(a, model[:64], category, confidence, line and line[:LINE_CHARS], len(lines),
+                        clue(codes, stalled), " ".join(f"{r}:{c}" for r, c in sorted(codes.items())), stalled, round(took, 2),
+                        line and originals[line][:LINE_CHARS])
+        self._settle(a, answer)
+        self.on_answer(answer)
 
     def _clues(self, a: Asked, query: str) -> tuple[dict[int, int], float | None]:
         """종료 코드와 멈춘 시간. 못 읽으면 모르는 값으로 둔다(모델의 답은 그대로 기록한다)."""

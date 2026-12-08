@@ -46,7 +46,8 @@ def test_judge_reads_the_whole_job_and_sends_normalized_distinct_lines():
                              ' | line_format `{{ trunc 2000 __line__ }}`')       # 긴 줄은 Loki가 잘라서 준다
     assert (seen["start"], seen["end"]) == (T0 - timedelta(minutes=10), T0 + timedelta(minutes=1))
     assert seen["lines"] == ["<TS> step <SEQ>", "init.download_failed (403) Forbidden"]     # 시각만 다른 줄은 한 번만
-    assert answers == [model.Answer(ASKED, "m1", "infra", 0.98, "init.download_failed (403) Forbidden", 2)]
+    assert answers == [model.Answer(ASKED, "m1", "infra", 0.98, "init.download_failed (403) Forbidden", 2,
+                                    raw_line="init.download_failed (403) Forbidden")]
     assert failures == []
 
 
@@ -210,3 +211,64 @@ def test_judge_records_how_long_the_model_took(monkeypatch):
     r, answers, _ = recorder(lambda *a: [(POD0, "RuntimeError: boom")], lambda lines: ("m1", [("app", 0.9)]))
     r.judge(ASKED)
     assert answers[0].ask_seconds == 9.5
+
+
+def test_start_asks_once_per_job_generation_and_remembers_the_answer():
+    calls = []
+
+    def ask(lines):
+        calls.append(lines)
+        return "m1", [("infra", 0.98)]
+
+    r, answers, _ = recorder(lambda q, *a: [] if "|=" in q else [("p", "2026-12-04T09:00:01Z AccessDenied")], ask)
+    assert r.answer("8390e869", 2) is None      # 묻지 않았다
+    r.start(ASKED)
+    r.start(ASKED)
+    r.queue.join()
+    got = r.answer("8390e869", 2)
+    assert len(calls) == 1 and got is answers[0] and got.category == "infra"
+    # 사건에는 정규화 전 줄을 싣는다
+    assert got.line == "<TS> AccessDenied" and got.raw_line == "2026-12-04T09:00:01Z AccessDenied"
+    assert r.answer("8390e869", 3) is None      # 다른 세대
+
+
+def test_answer_says_asking_until_the_model_replies():
+    gate = threading.Event()
+
+    def ask(lines):
+        gate.wait(2)
+        return "m1", [("none", 0.9)]
+
+    r, _, _ = recorder(lambda q, *a: [] if "|=" in q else [("p", "x")], ask)
+    r.start(ASKED)
+    assert r.answer("8390e869", 2) == model.ASKING
+    gate.set()
+    r.queue.join()
+    assert r.answer("8390e869", 2).category == "none"
+
+
+def test_a_failed_start_is_remembered_as_no_answer_and_not_asked_again():
+    calls = []
+
+    def ask(lines):
+        calls.append(lines)
+        raise TimeoutError("model down")
+
+    r, _, failures = recorder(lambda q, *a: [("p", "x")], ask)
+    r.start(ASKED)
+    r.queue.join()
+    r.start(ASKED)
+    r.queue.join()
+    assert r.answer("8390e869", 2) is None and len(calls) == 1 and len(failures) == 1
+
+
+def test_old_answers_are_forgotten(monkeypatch):
+    r, _, _ = recorder(lambda q, *a: [] if "|=" in q else [("p", "x")], lambda lines: ("m1", [("none", 0.9)]))
+    clock = [1000.0]
+    monkeypatch.setattr(model.time, "monotonic", lambda: clock[0])
+    r.start(ASKED)
+    r.queue.join()
+    clock[0] += model.KEEP_SECONDS + 1
+    r.start(model.Asked("e2", "eks-a", "other", 1, T0, "app", "restart_in_place"))
+    r.queue.join()
+    assert ("8390e869", 2) not in r.asked and ("other", 1) in r.asked
