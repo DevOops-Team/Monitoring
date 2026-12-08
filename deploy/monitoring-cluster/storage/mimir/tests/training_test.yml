@@ -166,6 +166,18 @@ tests:
         exp_samples:
           - labels: 'training:silent_stall{cluster="eks-a", job_id="job-a", generation="1"}'
             value: 1
+    # 5분에 멈춤 → 기록은 약 7분에 켜지고 → 1분 이어지면 울린다
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: TrainingNetworkSuspect
+        exp_alerts: []
+      - eval_time: 8m30s
+        alertname: TrainingNetworkSuspect
+        exp_alerts:
+          - exp_labels: {severity: warning, cluster: eks-a, job_id: job-a, generation: "1"}
+            exp_annotations:
+              summary: '랭크 사이 통신 의심: job job-a · 세대 1 (eks-a) — step이 멈췄는데 GPU는 돌고 노드 송신이 거의 없다'
+              standard: MON-STD-36
 
   # 멈췄지만 GPU가 놀고 있으면(코드가 멈춤 · 저장 중) 걸리지 않는다
   - name: 멈췄어도 GPU 사용률이 낮으면 silent_stall이 아니다
@@ -187,3 +199,7 @@ tests:
       - expr: training:silent_stall
         eval_time: 8m
         exp_samples: []
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: TrainingNetworkSuspect
+        exp_alerts: []
