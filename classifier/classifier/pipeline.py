@@ -21,7 +21,7 @@ from . import dedup, intended
 from .event import STALL_CODE, Context, build, dedup_code, dedup_target, iso_z
 from .intended import Lifecycle
 from .publish import SOURCE, InvalidEvent, Publisher, validate
-from .model import Asked
+from .model import ASKING, Answer, Asked, Recorder
 from .rules import EXIT_SIGNALS, Rules, Verdict
 from .signals import RejectError, Signal, parse_alert
 
@@ -31,6 +31,9 @@ POD_EXIT_WAIT = timedelta(seconds=30)       # 임시값. E2E에서 job.fenced와
 # 종료 신호를 판정할 때 그 작업의 노드가 죽는 중이면 신호 시각부터 이만큼까지 노드 소실 사건을 기다린다.
 # 노드 사건은 마지막 Ready 샘플 뒤 약 55초에 나간다(수집 15 + for 15 + 평가 지연 15 + 여유). 그 두 배
 NODE_WAIT = timedelta(seconds=120)
+# 종료 신호를 낼 때 모델이 아직 답하는 중이면 그 알람을 받은 때부터 이만큼까지만 기다린다. 넘으면 판정 표대로 낸다.
+# 모델 요청은 1 ~ 20초 걸렸다(12/08). 답이 먼저 오면 기다리지 않는다
+MODEL_WAIT = timedelta(seconds=20)
 MAX_PENDING = 1000                          # 기다리는 신호의 상한. 넘으면 기다리지 않고 hold로 낸다(메모리 보호)
 RETRY_AFTER = timedelta(seconds=5)          # 기다리던 신호의 발행이 실패했을 때 다시 해 볼 간격
 # 옮기라고 낸 스트래글러가 계속 느리면(복구가 HOLD로 끝남) 이 간격으로, 이 횟수까지 새 사건으로 다시 낸다 (GPU-296)
@@ -72,8 +75,8 @@ class Pipeline:
                  node_check: Callable[[str, str, int], tuple[str, ...] | None] | None = None):
         # (사건, 알람 이름, 봉투 type, 알람을 처음 받은 시각, 대기했는가) → 발행한 사건을 trace로 내보낸다. app.py가 채운다. 없으면 안 낸다
         self.tracer: Callable[[dict[str, Any], str, str, datetime, bool], None] | None = None
-        # 발행한 종료 사건을 넘기면 모델에 물어보고 답을 기록만 한다(model.py). app.py가 채운다. 없으면 안 묻는다
-        self.model: Callable[[Asked], None] | None = None
+        # 종료 신호가 오면 미리 물어 두고, 사건을 낼 때 답을 꺼내 조치를 정한다(model.py, _modelled). app.py가 채운다. 없으면 안 묻는다
+        self.model: Recorder | None = None
         self.rules = rules
         self.signals = signals              # 받을 신호 종류. None이면 전부. 라우팅(Alertmanager)이 틀려도 여기서 막는다
         self.publisher = publisher
@@ -103,10 +106,14 @@ class Pipeline:
         self.published = Counter("classifier_events_published", "발행한 이벤트",
                                  ["type", "category", "action"], registry=self.registry)
         self.model_verdicts = Counter("classifier_model_verdicts",
-                                      "모델이 답한 종료 사건 (판정 표의 category · 모델의 category · 줄 밖의 단서로 본 답). 기록만 한다",
+                                      "모델의 답이 있는 채로 낸 종료 사건 (판정 표의 category · 모델의 category · 줄 밖의 단서로 본 답)",
                                       ["rule", "model", "clue"], registry=self.registry)
-        self.model_failed = Counter("classifier_model_failed", "모델의 답을 못 받은 종료 사건 (판정 · 발행과는 무관)",
+        self.model_failed = Counter("classifier_model_failed", "모델의 답을 못 받은 물음 (사건은 판정 표대로 나간다)",
                                     registry=self.registry)
+        # applied = 모델의 답으로 판정을 바꿨다 / unchanged = 답은 있었으나 표대로(모델이 모름 · 엇갈림 · 표가 이미 원인을 정함)
+        # late = 낼 때까지 답이 안 왔다 / failed = 못 물었다. late가 많으면 MODEL_WAIT · 모델 요청 시간을 본다
+        self.model_applied = Counter("classifier_model_applied", "낸 종료 사건에 모델의 답을 썼는가",
+                                     ["outcome"], registry=self.registry)
         self.trace_failed = Counter("classifier_trace_export_failed", "보내지 못한 trace (판정 · 발행과는 무관)",
                                     registry=self.registry)
         # 0이면 Pod 종료 신호가 전부 hold로 나간다. 재시작 전까지 0으로 남는 경우도 있어 알람으로 봐야 한다
@@ -126,6 +133,8 @@ class Pipeline:
         with self._lock:
             due = [p for p in self.pending if p.due <= now]
             for p in due:
+                if self._asking(p.ctx) and now < p.received + MODEL_WAIT:   # 모델이 답하는 중이다. 다음 박자에 다시 본다
+                    continue
                 outcome = self._pod_exit(p.s, p.ctx, now, p.received)
                 if outcome == PUBLISH_FAILED:       # 웹훅 응답은 이미 나갔다. 여기서 다시 해 본다
                     p.due = now + RETRY_AFTER
@@ -206,10 +215,19 @@ class Pipeline:
             return self._emit(s, ctx, now)
         if any(p.s == s for p in self.pending):             # Alertmanager 재전송
             return DEFERRED
+        if self.model and ctx.job_id is not None and ctx.generation is not None:
+            try:        # 미리 묻는다(큐에 넣기만 한다). 여기서 무슨 일이 나도 판정은 표대로 간다
+                self.model.start(Asked(s.cluster, ctx.job_id, ctx.generation, s.ts))
+            except Exception as e:
+                self.model_failed.inc()
+                log("model.failed", reason=repr(e), job_id=ctx.job_id)
         if now < s.ts + POD_EXIT_WAIT:
             if len(self.pending) >= MAX_PENDING:
                 return self._emit(s, ctx, now, hold=True)
             self.pending.append(Pending(s, ctx, s.ts + POD_EXIT_WAIT, now))
+            return DEFERRED
+        if self._asking(ctx) and len(self.pending) < MAX_PENDING:   # 늦게 도착한 신호도 답을 MODEL_WAIT까지 기다린다(flush)
+            self.pending.append(Pending(s, ctx, now, now))
             return DEFERRED
         outcome = self._pod_exit(s, ctx, now)
         if outcome == DEFERRED:
@@ -376,6 +394,7 @@ class Pipeline:
         if not v.matched:
             self.unmatched.inc()
             log("signal.unmatched", alert=s.alert, xid=s.xid, node=s.node, log_line=s.log_line)
+        rule, (v, ctx, used, answer) = v, self._modelled(s, v, ctx)
 
         d = self.dedup.decide(dedup_target(s, ctx), dedup_code(s), s.ts, v.action)
         if d.kind == dedup.DUPLICATE:
@@ -386,7 +405,38 @@ class Pipeline:
             log("exit.absorbed", alert=s.alert, pod=s.pod, job_id=ctx.job_id, generation=ctx.generation, action=v.action)
             return ABSORBED
 
-        return self._send(s, v, ctx, d.key, d.kind, self._absorbable(s, ctx, v), now, received)[0]
+        outcome, event = self._send(s, v, ctx, d.key, d.kind, self._absorbable(s, ctx, v), now, received)
+        if event and used:
+            self.model_applied.labels(used).inc()
+            if answer:
+                self.model_verdicts.labels(rule.category, answer.category, answer.clue).inc()
+            if used == "applied":
+                # 모델이 정한 판정은 hold여도 기억한다: 같은 세대의 다른 랭크 · 작업 실패 신호가 같은 사건을 또 내지 않게(위 exit.absorbed, _pod_exit)
+                self.exits.setdefault((ctx.job_id, ctx.generation), (s.signal, s.ts, set()))[2].add(v.action)
+            log("model.applied", outcome=used, event_id=event["event_id"], job_id=ctx.job_id, generation=ctx.generation,
+                rule_category=rule.category, rule_action=rule.action, category=v.category, action=v.action,
+                model_category=answer and answer.category, confidence=answer and answer.confidence, clue=answer and answer.clue)
+        return outcome
+
+    def _asking(self, ctx: Context) -> bool:
+        return bool(self.model and ctx.job_id is not None and ctx.generation is not None
+                    and self.model.answer(ctx.job_id, ctx.generation) == ASKING)
+
+    def _modelled(self, s: Signal, v: Verdict, ctx: Context) -> tuple[Verdict, Context, str | None, Answer | None]:
+        """종료 사건의 판정에 모델의 답을 반영한다. (판정, 보강, 쓴 결과, 답). 쓴 결과 = applied · unchanged · late · failed, 안 물었으면 None.
+        확인하지 못해 hold로 낮춘 판정(job.lifecycle을 못 읽음 · 노드가 죽는 중)은 표의 「재시작」이 아니라서 안 바뀐다(rules.modelled).
+        그 세대에 이미 표대로 낸 판정도 뒤집지 않는다."""
+        if not self.model or s.signal not in EXIT_SIGNALS or ctx.job_id is None or ctx.generation is None:
+            return v, ctx, None, None
+        answer = self.model.answer(ctx.job_id, ctx.generation)
+        if not isinstance(answer, Answer):
+            return v, ctx, "late" if answer == ASKING else "failed", None
+        already = v.action in self.exits.get((ctx.job_id, ctx.generation), ("", s.ts, ()))[2]
+        new = None if already else self.rules.modelled(v, answer.category, answer.confidence, answer.clue)
+        if new is None:
+            return v, ctx, "unchanged", answer
+        # 모델이 고른 줄을 사건에 싣는다(사용자 화면 · HOLD를 보는 사람이 읽는다). 단서만으로 정했으면 줄이 없다
+        return new, replace(ctx, log_line=answer.raw_line or ctx.log_line), "applied", answer
 
     def republish(self, s: Signal, ctx: Context, now: datetime, recheck: tuple[str, str]) -> tuple[str, str | None]:
         """HOLD 증거 재조회(recheck.py)가 다시 찾은 지난 실패를 새 사건으로 낸다. (처리 결과, 낸 사건의 event_id).
@@ -432,12 +482,6 @@ class Pipeline:
         self.published.labels(env["type"], v.category, v.action).inc()
         log("event.published", event_id=event["event_id"], type=env["type"], dedup_key=key,
             category=v.category, action=v.action, node=event["node"], job_id=ctx.job_id, correlated=len(correlated))
-        if self.model and s.signal in EXIT_SIGNALS and ctx.job_id is not None and ctx.generation is not None:
-            try:        # 기록만 한다. 여기서 무슨 일이 나도 발행 결과를 바꾸지 않는다
-                self.model(Asked(event["event_id"], s.cluster, ctx.job_id, ctx.generation, s.ts, v.category, v.action))
-            except Exception as e:
-                self.model_failed.inc()
-                log("model.failed", reason=repr(e), event_id=event["event_id"])
         if self.tracer:
             try:        # trace는 덤이다. 여기서 무슨 일이 나도 발행 결과를 바꾸지 않는다
                 self.tracer(event, s.alert, env["type"], received or now, received is not None)

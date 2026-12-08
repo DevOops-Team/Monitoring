@@ -8,6 +8,7 @@ from typing import Any
 
 import yaml
 
+from .model import CAUSES, KILLED, NETWORK
 from .signals import Signal
 
 RULES_PATH = Path(__file__).with_name("rules.yaml")
@@ -57,6 +58,21 @@ class Rules:
         if not collector_healthy and s.signal not in SITE_SIGNALS:    # 사이트 신호는 수집 경로가 죽는 것이 당연하다
             v = self.hold(v)
         return v
+
+    def modelled(self, v: Verdict, category: str, confidence: float, clue: str) -> Verdict | None:
+        """모델의 답(category · 확신)과 줄 밖의 단서(clue)로 바꾼 판정. None = 바꾸지 않는다(표대로 낸다).
+        표가 「원인 모름 → 재시작」으로 낸 것만 바꾼다. 메모리 부족 · 코드 오류처럼 표가 원인을 정한 것은 그대로다.
+        모르거나 엇갈리면 보류가 아니라 표대로(재시작) 낸다 — 사용자 결정 12/07 (docs/classifier.md 5.4절)."""
+        t = self.table["model"]
+        if not v.matched or (v.category, v.action) != (t["replaces"]["category"], t["replaces"]["action"]):
+            return None
+        if clue == NETWORK and category not in CAUSES - {NETWORK}:      # 단서가 통신이고 모델은 통신이거나 모른다
+            row = t["verdicts"][NETWORK]
+            return Verdict(row["category"], row["action"], confidence if category == NETWORK else float(row["confidence"]))
+        if clue in (KILLED, NETWORK) or category not in CAUSES:         # 엇갈리거나(누가 죽였다 · 통신) 모델이 모른다
+            return None
+        row = t["verdicts"][category]
+        return Verdict(row["category"], row["action"], confidence)
 
     def hold(self, v: Verdict) -> Verdict:
         """확인할 수 없는 상태의 판정. category는 두고 hold로 낮춘다."""
