@@ -182,6 +182,16 @@ def test_job_failed_takes_job_from_the_alert_and_checks_cluster_collectors_only(
     assert Enricher(FakeMimir(up=UP[:1]))(s).collector_healthy is False
 
 
+def test_stall_takes_job_from_the_alert_and_checks_cluster_collectors_only():
+    """학습 멈춤 신호도 노드가 없다. 작업 · 세대는 알람 값 그대로, 수집 경로는 클러스터 것만 본다."""
+    s = signal(signal="stall", source="pod", node=None, xid=None, job_id="3f9a1c2e", generation=3)
+    mimir = FakeMimir(up=UP[:2])
+    ctx = Enricher(mimir)(s)
+    assert (ctx.job_id, ctx.generation, ctx.collector_healthy, ctx.az) == ("3f9a1c2e", 3, True, "unknown")
+    assert all("fluent-bit" not in e for e, _ in mimir.calls)
+    assert Enricher(FakeMimir(up=UP[:1]))(s).collector_healthy is False
+
+
 # ---------- 작업 실패: 죽은 Pod의 노드를 trainer 로그에서 찾는다 (GPU-288) ----------
 FAILED_LINE = "E1125 08:00:07.199000 1 api.py:869] failed (exitcode: -9) local_rank: 0 (pid: 61) of binary: /opt/conda/bin/python3.11"
 JOB_FAILED = dict(signal="job_failed", source="pod", node=None, xid=None, job_id="3f9a1c2e", generation=3)

@@ -11,6 +11,8 @@ from .signals import Signal
 
 DCGM_XID_METRIC = "DCGM_FI_DEV_XID_ERRORS"
 STRAGGLER_METRIC = "train_rank_compute_seconds_ratio"      # 그 랭크 계산 시간 ÷ 랭크 중앙값 (알람 annotation ratio)
+STALL_METRIC = "train_current_step"     # 멈춤 사건의 근거 지표. 값은 싣지 않는다(알람이 주지 않는다)
+STALL_CODE = "stall"                    # 멈춤 사건의 dedup_key 코드
 
 
 @dataclass(frozen=True)
@@ -50,13 +52,15 @@ def dedup_target(s: Signal, ctx: Context) -> str:
     Pod 종료는 그 Pod(같은 노드의 다른 Pod가 끝난 것은 다른 사건), 작업 실패는 cluster/작업/세대."""
     if s.signal in SITE_SIGNALS and ctx.job_id:
         return f"{s.cluster}/{ctx.job_id}"     # 사이트 1건이 작업마다 사건이 된다. 키가 같으면 두 번째 작업부터 중복으로 버려진다
-    if s.signal == "job_failed":
+    if s.signal in ("job_failed", "stall"):
         return f"{s.cluster}/{s.job_id}/g{s.generation}"   # 작업 · 세대마다 1건
     return s.pod or s.gpu_uuid or ctx.gpu_uuid or s.node or s.cluster
 
 
 def dedup_code(s: Signal) -> str:
-    """코드 = xid, 없으면 source."""
+    """코드 = xid, 없으면 source. 멈춤은 source가 pod라 작업 실패와 대상 · 코드가 같아진다 → 따로 stall."""
+    if s.signal == "stall":
+        return STALL_CODE
     return str(s.xid) if s.xid is not None else s.source
 
 
@@ -66,7 +70,7 @@ def build(s: Signal, v: Verdict, ctx: Context, dedup_key: str,
     event_id = secrets.token_hex(16)        # trace-id와 같은 값. 판정마다 새로 만든다(재판정 포함)
     from_dcgm = s.source == "dcgm"
     metric, value = (STRAGGLER_METRIC, s.ratio) if s.signal == "straggler" else \
-        (DCGM_XID_METRIC, s.xid) if from_dcgm else (None, None)
+        (DCGM_XID_METRIC, s.xid) if from_dcgm else (STALL_METRIC, None) if s.signal == "stall" else (None, None)
     return {
         "schema_version": "1",
         "event_id": event_id,

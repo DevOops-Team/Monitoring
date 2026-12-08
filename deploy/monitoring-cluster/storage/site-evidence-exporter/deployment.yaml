@@ -33,8 +33,7 @@ spec:
             - --certificate=/cert/client.pem
             - --private-key=/cert/client.key
             - --trust-anchor-arn=arn:aws:rolesanywhere:us-east-2:947027666399:trust-anchor/e64f2c94-9faa-4510-9e0d-b04c71170678
-            # profile ARN은 IaC apply 뒤에 나온다(terraform/run.sh output base -- workloads). 채우기 전에는 kustomization에 등록하지 않는다
-            - --profile-arn=PROFILE_ARN_AFTER_IAC_APPLY
+            - --profile-arn=arn:aws:rolesanywhere:us-east-2:947027666399:profile/38b4707f-ce92-4dd3-b8fc-cb0cc34dd378   # IaC terraform/run.sh output base -- workloads (12/08)
             - --role-arn=arn:aws:iam::947027666399:role/devoops-prod-onprem-site-evidence
           resources:
             requests: {cpu: 10m, memory: 32Mi}
@@ -69,4 +68,4 @@ spec:
         - name: app
           configMap: {name: site-evidence-exporter}
         - name: cert
-          secret: {secretName: site-evidence-cert}
+          secret: {secretName: site-evidence-cert}   # Vault에서 동기화(Gitops monitoring/onprem/vault/site-evidence-cert)

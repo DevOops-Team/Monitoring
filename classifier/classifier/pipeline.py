@@ -18,7 +18,7 @@ from typing import Any, Callable
 from prometheus_client import CollectorRegistry, Counter, Gauge
 
 from . import dedup, intended
-from .event import Context, build, dedup_code, dedup_target, iso_z
+from .event import STALL_CODE, Context, build, dedup_code, dedup_target, iso_z
 from .intended import Lifecycle
 from .publish import SOURCE, InvalidEvent, Publisher, validate
 from .model import Asked
@@ -167,7 +167,8 @@ class Pipeline:
                     self.stragglers[key] = (max(at, last[0]) if last else at,
                                             STRAGGLER_AGAIN_MAX if e["suggested_action"] == "hold"
                                             else last[1] + 1 if last else 0)
-                if e["source"] != "pod":
+                # 멈춤 사건은 source가 pod지만 종료가 아니라 원인이다(_stall). dedup_key의 코드로 구분한다
+                if e["source"] != "pod" or e["dedup_key"].split("|")[1] == STALL_CODE:
                     self._remember_cause(e["job_id"], e["generation"], e["suggested_action"], ts)
                 else:       # source=pod 가운데 대상이 「cluster/작업/g세대」인 것이 작업 실패 사건이다(Pod 이름에는 /가 없다)
                     self._remember_exit("job_failed" if "/" in e["dedup_key"].split("|")[0] else "pod_exit",
@@ -199,6 +200,8 @@ class Pipeline:
             return self._node_lost(s, ctx, now)
         if s.signal == "straggler":
             return self._straggler(s, ctx, now)
+        if s.signal == "stall":
+            return self._stall(s, ctx, now)
         if s.signal not in EXIT_SIGNALS:
             return self._emit(s, ctx, now)
         if any(p.s == s for p in self.pending):             # Alertmanager 재전송
@@ -321,6 +324,23 @@ class Pipeline:
         if outcome in (PUBLISHED, DUPLICATE) and evidence and ctx.collector_healthy and self.lifecycle.healthy:
             self.stragglers[key] = (now, 0 if worth else STRAGGLER_AGAIN_MAX)
         return outcome
+
+    def _stall(self, s: Signal, ctx: Context, now: datetime) -> str:
+        """학습 멈춤. 작업 · 세대마다 1건(멈춘 동안 알람이 1분마다 다시 온다 — 같은 event_ts라 중복 제거가 거른다).
+        그 세대에 이미 다른 사건을 냈거나 종료 신호가 판정을 기다리는 중이면 내지 않는다: 멈춤은 그 장애의 한 모습이고,
+        종료 신호 쪽이 원인(메모리 부족 · 코드 오류)을 더 잘 안다. 낸 뒤에는 원인 사건으로 기억되어, 컨트롤러가
+        그 작업을 내리며 생기는 Pod 종료가 새 사건이 되지 않는다(_pod_exit)."""
+        if self.lifecycle.intended(s.job_id, s.generation):
+            return INTENDED
+        if (self.lifecycle.latest(s.job_id) or 0) > s.generation:
+            return STALE
+        key = (s.job_id, s.generation)
+        if key in self.exits or self.causes.get(key, s.ts) != s.ts:     # causes의 시각이 같으면 이 멈춤 자신이다 → 중복 제거로
+            return ABSORBED
+        if any((p.ctx.job_id, p.ctx.generation) == key for p in self.pending):
+            return ABSORBED
+        # job.lifecycle을 못 읽으면 위 거르기가 비어 있다 → 취소된 작업을 되살리지 않게 hold (Pod 종료와 같은 기준)
+        return self._emit(s, ctx, now, hold=not self.lifecycle.healthy)
 
     def _pod_exit(self, s: Signal, ctx: Context, now: datetime, received: datetime | None = None) -> str:
         """대기가 끝난 Pod 종료 · 작업 실패 신호 (4절 표). received = 기다렸던 신호면 처음 받은 시각."""

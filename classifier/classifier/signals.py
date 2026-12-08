@@ -11,10 +11,12 @@ from typing import Any
 # job_failed = 학습 작업(JobSet)이 실패로 끝남. Pod 종료와 같은 종류의 사건이라 source는 pod, 어느 Pod · 노드인지는 모른다
 # straggler = 한 랭크가 10분째 느림. 알람이 작업 · 세대 · 노드를 직접 준다(trainer 지표 라벨)
 # site_recovered = 끊겼던 클러스터의 지표가 다시 온다. 장애가 아니라 앞서 낸 사이트 사건의 정상화다(GPU-220)
+# stall = trainer는 살아 있는데 그 작업 · 세대의 step이 90초째 안 오른다(GPU-284). 컨트롤러가 하는 일이 작업 실패와 같아
+#   (그 작업을 내리고 같은 노드에 다시 띄운다) source는 pod다. 어느 Pod · 노드 탓인지는 모른다
 _SOURCE = {"pod_exit": "pod", "job_failed": "pod", "spot": "spot", "site": "site", "site_recovered": "site",
-           "node_lost": "node", "straggler": "straggler"}
-_NO_NODE = ("site", "site_recovered", "job_failed")
-_WITH_JOB = ("job_failed", "straggler")     # 알람 라벨에 job_id · generation이 있는 신호
+           "node_lost": "node", "straggler": "straggler", "stall": "pod"}
+_NO_NODE = ("site", "site_recovered", "job_failed", "stall")
+_WITH_JOB = ("job_failed", "straggler", "stall")     # 알람 라벨에 job_id · generation이 있는 신호
 _XID_SOURCES = ("dmesg", "dcgm")
 _GPU_UUID = re.compile(r"^GPU-[0-9a-f-]+$")     # v1 스키마와 같은 형식
 _POD_NAME = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")     # 쿠버네티스 이름 규칙
@@ -27,19 +29,19 @@ class RejectError(ValueError):
 
 @dataclass(frozen=True)
 class Signal:
-    signal: str                 # xid | pod_exit | job_failed | spot | site | site_recovered | node_lost | straggler
+    signal: str                 # xid | pod_exit | job_failed | spot | site | site_recovered | node_lost | straggler | stall
     source: str                 # dcgm | dmesg | pod | spot | site | node | straggler
     alert: str                  # alertname
     cluster: str
     ts: datetime                # 원본 신호 발생 시각 (annotation event_ts)
-    node: str | None = None     # site · job_failed는 None
+    node: str | None = None     # site · job_failed · stall은 None
     gpu_uuid: str | None = None
     xid: int | None = None
     exit_code: int | None = None   # 알 수 있을 때만. kube-state-metrics는 재시작하지 않는 컨테이너의 종료 코드를 내지 않는다
     reason: str | None = None   # pod_exit: 컨테이너 종료 사유 (Error · OOMKilled …)
     pod: str | None = None
     log_line: str | None = None
-    job_id: str | None = None       # job_failed · straggler만: 알람이 작업 · 세대를 직접 준다
+    job_id: str | None = None       # job_failed · straggler · stall만: 알람이 작업 · 세대를 직접 준다
     generation: int | None = None
     ratio: float | None = None      # straggler만: 그 랭크 계산 시간 ÷ 랭크 중앙값 (annotation ratio)
 

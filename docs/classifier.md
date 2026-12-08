@@ -55,23 +55,23 @@ Alertmanager 웹훅 ─▶ signals ─▶ enrich ─▶ intended ─▶ rules �
 | 종류 | 이름 | 필수 | 뜻 |
 |---|---|---|---|
 | 라벨 | `pipeline` | 모든 알람 | 값 `failover` |
-| 라벨 | `signal` | 모든 알람 | `xid` · `pod_exit` · `job_failed`(이벤트 `source: pod`) · `spot` · `site` · `site_recovered`(이벤트 `source: site`, 10절) · `node_lost`(이벤트 `source: node`) · `straggler` |
+| 라벨 | `signal` | 모든 알람 | `xid` · `pod_exit` · `job_failed`(이벤트 `source: pod`) · `spot` · `site` · `site_recovered`(이벤트 `source: site`, 10절) · `node_lost`(이벤트 `source: node`) · `straggler` · `stall`(이벤트 `source: pod`, 3.4절) |
 | 라벨 | `source` | `xid`만 | `dmesg`(커널 로그 경로) 또는 `dcgm`(dcgm-exporter 지표 경로: 필드 230 마지막 번호 + Xid 번호별 횟수). 나머지 신호는 `signal`에서 정해진다 |
 | 라벨 | `cluster` | 모든 알람 | 예 `eks-a` |
-| 라벨 | `node` | `site` · `job_failed` 제외 | 노드 이름 |
+| 라벨 | `node` | `site` · `job_failed` · `stall` 제외 | 노드 이름 |
 | 라벨 | `gpu_uuid` | `xid`(알 수 있을 때) | `GPU-…`. 커널 로그 경로는 PCI 주소만 알므로 비워 두면 분류기가 dcgm-exporter 라벨로 찾는다 |
 | 라벨 | `xid` | `xid` | 번호 |
 | 라벨 | `pod` · `reason` | `pod_exit` | 학습 컨테이너(`trainer`)가 끝난 Pod와 종료 사유(`Error` · `OOMKilled` …) |
-| 라벨 | `job_id` · `generation` | `job_failed` · `straggler` | `job_failed`: 실패한 학습 작업과 세대(관리 클러스터 JobSet 라벨 `devoops/job-id` · `devoops/generation`). `straggler`: 느린 랭크의 작업과 세대(trainer 지표 라벨). 이 두 신호만 알람이 작업을 직접 준다 |
+| 라벨 | `job_id` · `generation` | `job_failed` · `straggler` · `stall` | `job_failed`: 실패한 학습 작업과 세대(관리 클러스터 JobSet 라벨 `devoops/job-id` · `devoops/generation`). `straggler`: 느린 랭크의 작업과 세대(trainer 지표 라벨). `stall`: 멈춘 작업과 세대(trainer 지표 라벨). 이 세 신호만 알람이 작업을 직접 준다 |
 | 라벨 | `exit_code` | `pod_exit`(알 수 있을 때) | 종료 코드. kube-state-metrics는 재시작하지 않는 컨테이너의 종료 코드를 내지 않아 지금 룰은 비워 보낸다(2026-11-18 kind 확인). 종료 원인은 코드가 아니라 사유와 `job.lifecycle`로 가린다(ADR-43) |
 | annotation | `event_ts` | 모든 알람 | **원본 신호 발생 시각**(UTC). 룰 평가 시각이 아니다 |
 | annotation | `log_line` | 있으면 | 근거가 된 로그 한 줄 |
 | annotation | `ratio` | `straggler` | 그 랭크의 GPU 계산 시간 ÷ 랭크 중앙값(예 `1.60`). 사건의 `raw.value`로 나간다 |
 
 - 필수 값이 빠진 알람은 이벤트를 만들지 않고 카운터 `classifier_signals_rejected_total`만 올린다.
-- 분류기는 env `ENABLED_SIGNALS`에 적힌 종류만 받는다(기본 `xid,pod_exit`). 그 밖의 `signal`은 계약에 맞아도 이벤트를 만들지 않는다(`outcome="disabled"`). Alertmanager 라우팅이 틀리거나 누가 알람을 직접 넣어도 `site`의 `fence_evacuate`가 나가지 않게 하는 두 번째 잠금이다. `site` · `spot` · `node_lost` · `job_failed` · `straggler`를 켤 때는 라우트와 이 값을 같이 바꾼다(`node_lost` 라우트는 2026-11-24에 미리 열어 둠).
-- 룰은 `deploy/monitoring-cluster/storage/mimir/rules/failover.yml`에 있다(2026-11-18): `FailoverXidDcgm`(`xid` · `dcgm`) · `FailoverPodExit`(`pod_exit`) · `FailoverSiteDown`(`site`) · `FailoverGpuNodeLost`(`node_lost`, 2026-11-24: GPU 노드만 사라지고 클러스터 지표는 계속 올 때) · `FailoverJobFailed`(`job_failed`, 2026-11-25: 관리 클러스터 JobSet이 실패로 끝남) · `FailoverStraggler`(`straggler`, 2026-11-26 GPU-296: 한 랭크의 GPU 계산 시간이 랭크 중앙값의 1.5배를 10분째 넘음). 커널 로그 경로 Xid는 Loki 룰 `FailoverXidKernel`(`xid` · `dmesg`, `deploy/monitoring-cluster/storage/loki/rules/xid.yml`, 2026-11-27 GPU-218)이다: EKS 커널 로그의 `NVRM: Xid` 줄마다 알람 하나, `event_ts` = 줄 시각, `log_line` = 원문, `gpu_uuid`는 비운다. 실제 드라이버 줄로는 아직 확인 전이다(8절). 스팟 회수 예고는 `FailoverSpotNotice`(`spot`, 2026-11-27 GPU-219)다: GPU 노드의 `spot-notice-exporter`(`deploy/eks/spot-notice-exporter`)가 그 노드 IMDS `spot/instance-action`을 5초마다 읽어 예고를 처음 본 시각을 지표로 내고, 그 값이 `event_ts`다. 라우트와 `ENABLED_SIGNALS`에는 아직 없어 사건으로 나가지 않는다(8절).
-- 룰은 사건 직후 1~3분만 울리고(사이트는 8분), 그동안 `event_ts`가 바뀌지 않게 쓴다. **`straggler`만 예외**로 느린 동안 계속 울린다: `event_ts`는 느려지기 시작한 시각(알람이 pending이 된 시각, ruler의 `ALERTS_FOR_STATE`)으로 고정하고, 분류기가 작업 · 세대 · 노드마다 1건만 낸다(3.3절. 옮기라고 낸 뒤에도 계속 느리면 10분 간격으로 2번까지 다시 낸다). `event_ts`가 평가할 때마다 밀리면 중복 제거 창(±45초)을 벗어나 같은 고장이 여러 번 나간다.
+- 분류기는 env `ENABLED_SIGNALS`에 적힌 종류만 받는다(기본 `xid,pod_exit`). 그 밖의 `signal`은 계약에 맞아도 이벤트를 만들지 않는다(`outcome="disabled"`). Alertmanager 라우팅이 틀리거나 누가 알람을 직접 넣어도 `site`의 `fence_evacuate`가 나가지 않게 하는 두 번째 잠금이다. `site` · `spot` · `node_lost` · `job_failed` · `straggler` · `stall`을 켤 때는 라우트와 이 값을 같이 바꾼다(`node_lost` 라우트는 2026-11-24에 미리 열어 둠).
+- 룰은 `deploy/monitoring-cluster/storage/mimir/rules/failover.yml`에 있다(2026-11-18): `FailoverXidDcgm`(`xid` · `dcgm`) · `FailoverPodExit`(`pod_exit`) · `FailoverSiteDown`(`site`) · `FailoverGpuNodeLost`(`node_lost`, 2026-11-24: GPU 노드만 사라지고 클러스터 지표는 계속 올 때) · `FailoverJobFailed`(`job_failed`, 2026-11-25: 관리 클러스터 JobSet이 실패로 끝남) · `FailoverStraggler`(`straggler`, 2026-11-26 GPU-296: 한 랭크의 GPU 계산 시간이 랭크 중앙값의 1.5배를 10분째 넘음) · `FailoverTrainingStalled`(`stall`, 2026-12-08 GPU-284: trainer는 살아 있는데 step이 90초째 안 오름, 3.4절). 커널 로그 경로 Xid는 Loki 룰 `FailoverXidKernel`(`xid` · `dmesg`, `deploy/monitoring-cluster/storage/loki/rules/xid.yml`, 2026-11-27 GPU-218)이다: EKS 커널 로그의 `NVRM: Xid` 줄마다 알람 하나, `event_ts` = 줄 시각, `log_line` = 원문, `gpu_uuid`는 비운다. 실제 드라이버 줄로는 아직 확인 전이다(8절). 스팟 회수 예고는 `FailoverSpotNotice`(`spot`, 2026-11-27 GPU-219)다: GPU 노드의 `spot-notice-exporter`(`deploy/eks/spot-notice-exporter`)가 그 노드 IMDS `spot/instance-action`을 5초마다 읽어 예고를 처음 본 시각을 지표로 내고, 그 값이 `event_ts`다. 라우트와 `ENABLED_SIGNALS`에는 아직 없어 사건으로 나가지 않는다(8절).
+- 룰은 사건 직후 1~3분만 울리고(사이트는 8분), 그동안 `event_ts`가 바뀌지 않게 쓴다. **`straggler`만 예외**로 느린 동안 계속 울린다: `event_ts`는 느려지기 시작한 시각(알람이 pending이 된 시각, ruler의 `ALERTS_FOR_STATE`)으로 고정하고, 분류기가 작업 · 세대 · 노드마다 1건만 낸다(3.3절. 옮기라고 낸 뒤에도 계속 느리면 10분 간격으로 2번까지 다시 낸다). `stall`도 멈춘 동안(약 6분 30초까지) 계속 울린다: `event_ts`는 멈추기 시작한 시각으로 고정하고 분류기가 작업 · 세대마다 1건만 낸다(3.4절). `event_ts`가 평가할 때마다 밀리면 중복 제거 창(±45초)을 벗어나 같은 고장이 여러 번 나간다.
 - `ckpt-init` 종료는 `pod_exit`로 보내지 않는다. 복구 컨트롤러가 `job.init_failed`를 직접 구독한다.
 
 ## 3. 판정 표 (초안, 값은 전부 가설)
@@ -131,6 +131,46 @@ Alertmanager 웹훅 ─▶ signals ─▶ enrich ─▶ intended ─▶ rules �
 | `job_failed` | 위와 같은데 그 노드가 같은 10분 안에 `DiskPressure` · `MemoryPressure`였음(또는 압박 조회 실패) | `infra` | `hold` | 0.5 | 같은 노드에 다시 띄우면 또 쫓겨난다. 컨트롤러는 `source: pod` 사건을 옛 노드 고정 재시작으로만 처리해(K8s `recovery/policy.py`) 다른 노드로 보내지 못한다 → 사람이 본다. 옮기게 하려면 컨트롤러 변경이 필요하다(한송이와 협의). **이 경우는 실제로 본 적이 없다**(단위 테스트만) |
 | `job_failed` | 그 작업 · 세대의 Pod가 최근 10분 안에 있던 노드가 **재조정 권고를 받았고 cordon됨**(`spot_rebalance_recommendation_timestamp_seconds` + `kube_node_spec_unschedulable` == 1). 메모리 부족 · 쫓겨남이 아닐 때만 묻는다 | `infra` | `restart_in_place` | 0.8 | 2026-12-01(GPU-219). 관리형 노드그룹은 재조정 권고를 보고 대체 노드를 띄운 뒤 그 노드를 cordon하고 비운다. Pod가 노드 NotReady보다 먼저 죽어 노드 소실로 묶이지 못하고 `app`으로 나갔다(11/30 팀 시험 기록 #12). 원인만 바로잡고 조치는 그대로다. 그 노드를 `node`에 싣는다(여럿이면 비움). 권고만으로는 보지 않는다(권고는 노드가 내려갈 때까지 몇 시간도 남는다), cordon만으로도 보지 않는다(사람 · 고장 격리도 cordon한다). `pod_exit`에는 적용하지 않는다(그 Pod의 노드가 사건에 실려 원인 노드와 어긋난다). **실제 권고로는 본 적이 없다**(단위 테스트 + 11/30 이력에 cordon 조건만 대입) |
 | `job_failed` | 관리 클러스터 JobSet이 실패로 끝남, 의도된 종료 아님 | `app` | `restart_in_place` | 0.6 | **작업 · 세대마다 1건.** `pod_exit`와 같은 일을 다른 곳에서 본다: JobSet이 Failed가 되면 MultiKueue가 EKS 쪽 JobSet을 바로 지워 죽은 Pod가 약 14초만 보이고, 수집 15초에 한 번도 안 잡히면 `pod_exit`가 안 온다(11/25 주입에서 워커 `kill -9`를 놓침). 관리 클러스터 JobSet은 Failed로 남아 놓치지 않는다. `node`는 trainer 로그에서 찾는다(2026-11-26 GPU-288, 1절 표): 랭크마다 Pod가 따로 `torchrun`을 돌려 **죽은 Pod의 로그에만** `failed (exitcode: N)` 줄이 남는다. 여러 Pod에 줄이 있으면(전 랭크가 코드 오류로 같이 죽음) 가장 먼저 찍힌 줄의 노드다 — 「먼저 죽은 노드」이지 「원인 노드」라는 뜻은 아니다. 못 찾으면 null. `raw.exit_code`는 채우지 않는다(로그의 `-9`는 시그널 번호라 컨테이너 종료 코드 137과 뜻이 다르다). 같은 (job_id, generation)에 `pod_exit` 사건과 겹치면 먼저 낸 쪽만 사건 |
+
+### 3.4 학습 멈춤 (2026-12-08, GPU-284)
+
+랭크 사이 통신이 조용히 막히면 프로세스는 살아 있는데 step만 멈춘다. PyTorch가 약 10분 뒤 스스로 죽어야 Pod 종료 신호가 와서, 주입 → 발행이 약 10분 40초였다(시험 기록 #22 · #61). 죽기를 기다리지 않고 「step이 90초째 안 오른다」를 신호로 받는다. **조치는 그대로다**: 10분 뒤 죽었을 때와 같은 재시작을 약 8분 앞당길 뿐이다(사용자 결정 12/08).
+
+| 신호 | 조건 | category | suggested_action | confidence | 비고 |
+|---|---|---|---|---|---|
+| `stall` | 그 작업 · 세대의 어느 랭크도 step이 90초째 안 오름. trainer 지표는 계속 들어온다 | `app` | `restart_in_place` | 0.6 | **작업 · 세대마다 1건.** 사건 모양은 작업 실패(`job_failed`)와 같다: `source: pod` · `job_id` · `generation` 있음 · `node` null. 스키마 · 복구 컨트롤러 변경 없음(컨트롤러는 `source: pod`를 옛 노드 우선 재시작으로 처리한다). 구분은 `dedup_key`의 코드 `stall`(`eks-a/3f9a1c2e/g3|stall|…`)과 `raw.metric: train_current_step`. 원인(`category`)은 정하지 못한다 — `app`은 「GPU · 노드 고장으로 보지 않는다」는 뜻이다 |
+
+**알람 룰 `FailoverTrainingStalled`**(`rules/failover.yml`)의 조건(전부):
+
+- 최근 90초 창의 step 표본이 모든 랭크에서 전부 같은 값이고 그 상태가 15초 이어진다 → 마지막으로 오른 뒤 90초에 운다
+- step > 0
+- 그 창에 모든 랭크의 표본이 5개 이상 들어왔다. 사이트 장애 · 노드 종료 · Pod 종료로 지표가 끊긴 것은 멈춤이 아니다(끊긴 뒤 5분 동안 마지막 값이 남아 보이는 것을 거른다)
+- 멈추기 전 5분 동안 step이 3번 이상 올랐다. 첫 step 근처의 느린 구간을 뺀다. 이 조건 때문에 멈춘 지 약 6분 30초가 지나면 알람이 꺼진다
+
+GPU 사용률 · 송신량(5.3절 `training:silent_stall`)은 조건에 넣지 않았다. 없어도 아래 이력에서 잘못 걸린 것이 없고, 넣으면 통신 지연처럼 「아주 느리게 도는」 경우(step 하나에 4 ~ 11분)를 놓친다.
+
+**분류기가 내지 않는 경우**(`pipeline.py` `_stall`):
+
+| 조건 | 결과 |
+|---|---|
+| 그 작업 · 세대에 `job.fenced` · `job.cancelled`가 왔다 | 버림 (`intended`) |
+| 더 새 세대가 있다 | 버림 (`stale_generation`) |
+| 그 세대에 이미 사건을 냈다(종료 · Xid · 노드 소실 등) | 버림 (`absorbed`). 멈춤은 그 장애의 한 모습이다 |
+| 그 세대의 종료 신호가 판정을 기다리는 중이다(4절의 30초) | 버림 (`absorbed`). 메모리 부족 · 코드 오류는 종료 신호 쪽만 안다 |
+| `job.lifecycle`을 못 읽는다 · 수집 경로가 죽었다 | `hold`로 낸다 |
+| 같은 멈춤의 알람이 다시 왔다(1분마다) | 버림 (`duplicate`) |
+
+멈춤 사건을 낸 뒤에는 그 세대가 「원인 사건을 낸 세대」가 된다(4절): 컨트롤러가 작업을 내리며 생기는 `pod_exit` · `job_failed`는 새 사건이 아니다. 다시 띄운 세대가 또 멈추면 새 사건이고, 횟수는 컨트롤러가 센다(연속 3회).
+
+**이력 대입(2026-11-23 ~ 12-08, 작업 · 세대 199개)**: 11번 걸렸고 전부 통신 주입이다(버리기 6 · 손실 30% 2 · 지연 + 손실 2 · 코어 덤프를 끄기 전의 끊기 1). 마지막으로 step이 오른 뒤 90초에 걸린다(주입 뒤 약 1분 40초). 그 밖에 step이 30초 넘게 멈춘 것은 지표가 끊긴 꼬리 11건(조건 3이 거른다)과 한 작업의 step 2 → 3 구간(조건 4가 거른다)뿐이었다. 체크포인트 저장으로 30초 넘게 멈춘 적은 없다.
+
+**알고 있는 한계**
+
+- 살아 있는 작업을 `source: pod` 사건으로 컨트롤러가 실제로 내리고 다시 띄우는지는 EKS에서 확인 전이다(8절). Xid 43(시험 기록 #21)에서 살아 있는 작업이 재시작된 적은 있으나 `source`가 달랐다
+- 같은 노드에 다시 띄우므로 원인이 그 노드 · 그 구간의 통신이면 새 세대도 멈춘다 → 사건이 다시 나가고 3회 뒤 컨트롤러가 HOLD한다. 지금(10분 뒤 재시작)도 결과는 같고 시점만 빠르다
+- 이력의 작업은 거의 전부 같은 학습(SmolLM2)이다. step 하나가 원래 90초를 넘는 학습에서는 잘못 걸린다 → 그런 학습을 올리기 전에 이 알람을 먼저 본다
+- 멈춤 사건이 HOLD로 끝난 뒤 프로세스가 스스로 죽으면 그 종료는 사건으로 나가지 않는다(위 「원인 사건을 낸 세대」)
+- trainer는 사용자 코드라 step 값을 꾸밀 수 있다. 영향은 자기 작업의 재시작이고 컨트롤러가 횟수로 막는다
 
 ## 4. 의도된 종료 거르기
 
@@ -243,7 +283,7 @@ Pod 종료 · 작업 실패 사건을 발행한 뒤, 분류기는 모델 서버(
 
 - **이력 대입(11/23 ~ 12/07)**: 통신 주입 5건(버리기 2 · 손실 30% 1 · 지연 100ms + 손실 10% 2)만 걸리고 그 밖에는 0건. 주입 뒤 약 2분에 걸려 죽을 때까지(또는 주입을 풀 때까지) 이어진다. 「step이 3분 안 오름」만 보면 89번 걸린다(작업 시작 · 종료 · 세대 교체) — GPU 사용률과 송신량 조건이 그것을 거른다
 - **모르는 것**: 통신 장애가 아닌 이유로 모든 랭크가 GPU 100%로 멈추는 경우가 있는지(표본이 주입 5건뿐) · 어느 노드가 문제인지(양쪽 다 상대가 조용하다고만 본다) · 한 노드에 다른 작업이 같이 돌 때
-- **다음**: 이번 주 R 시나리오 동안 이 시계열이 언제 1이 되는지 본다 → 조치(다른 노드들로 다시 띄우기가 후보)를 복구 쪽과 정한 뒤 분류기 신호로 올린다. 그때까지 알람 · 사건은 없다
+- **그 뒤**: 이 기록은 사람용 알람 `TrainingNetworkSuspect`(MON-STD-36)가 본다. 분류기 신호는 이 조건이 아니라 「step이 90초째 안 오름」만으로 따로 만들었다(3.4절, GPU-284) — 조치를 지금과 같은 재시작으로 두면 원인이 통신인지 가를 필요가 없어서다. 다른 노드로 보내는 조치를 붙이게 되면 이 기록이 그 근거가 된다
 
 ## 6. 발행
 
@@ -337,6 +377,7 @@ Pod 2개가 서로 다른 노드에 뜨고, 쿠버네티스 Lease `classifier`�
 - [x] (나) 학습 코드 오류 판정을 실제 제출로 확인(GPU-356, 2026-12-04 구현 · 같은 날 v1.65.0 반영 뒤 eks-a에서 2건): 일부러 틀린 `train.py` 2종을 냈다. 없는 모듈 `import`(작업 `a70b3860`, 예외 종류로) = 예외 줄 14:15:08 → `refuse` 14:15:49 → 컨트롤러 `REJECTED` · `NEEDS_CONFIG_FIX`. step 전에 `raise RuntimeError`(작업 `27a62caf`, 첫 세대 진행 없음으로) = 예외 줄 14:17:45 → `refuse` 14:18:49. 둘 다 새 세대가 뜨지 않았고 #alerts-gpu `RecoveryRejected`(`classifier_refuse`)가 한 번씩 왔다. **같이 본 것**: 첫 건에서는 `refuse`보다 10초 먼저 Pod 종료 신호가 작업을 못 찾은 채(`job_id` null) `hold`로 따로 나가 `RecoveryHold`(「전역 복구 감시 · 장애 분류기가 추가 확인을 요청함」)가 한 줄 더 왔다. Pod가 뜨자마자 죽으면 지표에서 그 Pod의 작업을 못 찾을 수 있다(기존 동작, 둘째 건에서는 안 나감) → 작업을 못 찾은 Pod 종료는 뒤따르는 작업 실패 신호를 기다리게 할지는 후보로 둔다. 남은 일: 사용자 화면에 이 줄을 보여 주는 방법(Backend · Frontend 노찬경) · 특정 step에서만 터지는 버그(재시작 뒤 같은 step에서 또 죽으면 알 수 있다)
 - [ ] (나 · 한송이) `pod_exit` 대기 30초를 E2E 실측으로 조정
 - [ ] (나) 알람이 한꺼번에 몰릴 때(GPU-344): 알람 하나를 잠금 하나 안에서(조회 → 판정 → 발행) 처리하므로 한 번에 한 건이다. kind 시험(12/02, `scripts/classifier-burst-kind.sh`)에서 동시 30건까지 누락 · 중복은 없었고, 지연은 건수 × 한 건 처리 시간(조회 약 3번)이었다. 운영 실사건의 한 건 처리는 0.02 ~ 0.07초라 평소에는 15건 동시여도 약 1초지만, Mimir 조회가 1초 느려지면 15건의 마지막 사건이 약 80초에 나간다. **고칠지(조회를 잠금 밖으로)는 EKS가 켜진 상태에서 조회 부하(k6)를 걸고 분류기의 조회 시간을 실측한 뒤 정한다.** 값은 `docs/measurements/2026-12-02-classifier-burst.md`
+- [ ] (나 · 한송이) 학습 멈춤(`stall`, 3.4절, GPU-284) 켜기 전 EKS 확인: 통신 버리기 주입에서 ① 꺼진 채 `FailoverTrainingStalled`가 약 1분 40초 뒤 울리는지 ② `ENABLED_SIGNALS`에 `stall`을 넣은 뒤 사건이 나가고 컨트롤러가 살아 있는 작업을 내리고 다시 띄우는지 · 재개까지 시간
 - [ ] (김현수) `job.lifecycle` 토픽 보존 기간, rank별 종료 사유 `job.trainer_exited` 도입 여부
 - [x] (나) 종료 코드 75 무시 삭제(11/25, GPU-223): trainer(GPU-244) · Backend jobspec에서 75가 없어져 판정 표 `ignore.exit_code`를 `[0]`으로, 3.1절 · fault-event.md 「이벤트를 만들지 않는 종료」도 고침
 

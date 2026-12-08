@@ -140,6 +140,9 @@ class Enricher:
                            jobs=self._cluster_jobs(s, node=s.node, alive=True))
         if s.signal == "job_failed":
             return self._job_failed(s)
+        if s.signal == "stall":     # 작업 · 세대는 알람에 있다. 노드를 특정하지 않으므로 수집 경로는 클러스터 것만 본다
+            return Context(az=UNKNOWN_AZ, collector_healthy=self._collector_healthy(s, node_path=False),
+                           job_id=s.job_id, generation=s.generation)
         if s.signal == "straggler":     # 작업 · 세대 · 노드는 알람에 있다(trainer 지표 라벨)
             return Context(az=self._az(s), collector_healthy=self._collector_healthy(s), job_id=s.job_id,
                            generation=s.generation, gpu_uuid=self._gpu_uuid(s), step_seconds=self._step_seconds(s))
