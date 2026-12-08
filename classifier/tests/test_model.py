@@ -49,6 +49,31 @@ def test_judge_reads_the_whole_job_and_sends_normalized_distinct_lines():
     assert failures == []
 
 
+def test_judge_reads_past_repeated_summaries_to_reach_the_cause_line():
+    # 12/08: 랭크마다 같은 종료 요약이 끝 60줄을 채워 그 앞의 원인 줄이 모델에 안 갔다
+    summary = [f"summary line {chr(97 + i)}" for i in range(30)]
+    raw = [("p", f"loading shard {chr(97 + i // 26)}{chr(97 + i % 26)}") for i in range(100)]
+    raw += [("p", "ModuleNotFoundError: No module named 'x'")] + [("p", line) for _ in range(4) for line in summary]
+    seen = {}
+
+    def tail(query, start, end, limit):
+        if "|=" in query:
+            return []
+        seen["limit"] = limit
+        return raw[-limit:]
+
+    def ask(lines):
+        seen["lines"] = lines
+        return "m1", [("none", 0.9)] * len(lines)
+
+    r, _, failures = recorder(tail, ask)
+    r.judge(ASKED)
+    assert seen["limit"] == model.READ_LINES
+    assert len(seen["lines"]) == model.TAIL_LINES       # 모델 서버가 받는 줄 수를 넘지 않는다
+    assert "ModuleNotFoundError: No module named 'x'" in seen["lines"]
+    assert seen["lines"][-30:] == summary and failures == []
+
+
 def test_judge_without_lines_does_not_ask():
     r, answers, failures = recorder(lambda *a: [], lambda lines: (_ for _ in ()).throw(AssertionError("물어봄")))
     r.judge(ASKED)
