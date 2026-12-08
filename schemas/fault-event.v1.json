@@ -258,6 +258,89 @@
       "description": "재조회 요청이 가리킨 원본 사건(HOLD된 사건)의 ID. gpu.fault의 event_id일 수도, job.failed의 ID일 수도 있다. recheck_request_id와 항상 같이 넣는다(선택)",
       "type": "string",
       "pattern": "^[A-Za-z0-9][-A-Za-z0-9_.:]{0,199}$"
+    },
+    "site_evidence": {
+      "description": "사이트 사건의 원인 근거와 정상화 표시. source가 site일 때만 넣는다(선택, 2026-12-08 GPU-220). EKS 지표가 끊겼을 때 VPN을 안 타는 길(AWS API)로 본 터널 · 인스턴스 상태를 싣는다. 못 읽은 값은 null",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "observed_at"
+      ],
+      "properties": {
+        "state": {
+          "description": "down = 끊김을 알리는 사건, recovered = 그 클러스터의 지표가 다시 도착함(정상화)",
+          "enum": [
+            "down",
+            "recovered"
+          ]
+        },
+        "cause": {
+          "description": "down일 때 필수. management_path = VPN 터널이 전부 DOWN이고 인스턴스는 정상(관리 · 수집 경로 장애), eks = 터널은 UP인데 정상 인스턴스가 0대(EKS · 워커 장애), undetermined = 그 밖이거나 근거가 낡음 · 조회 실패",
+          "enum": [
+            "management_path",
+            "eks",
+            "undetermined"
+          ]
+        },
+        "observed_at": {
+          "description": "분류기가 근거를 읽은 시각 (UTC)",
+          "type": "string",
+          "format": "date-time"
+        },
+        "vpn_tunnels_up": {
+          "description": "AWS가 본 VPN 터널 중 UP인 수",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "vpn_tunnels_total": {
+          "description": "AWS가 본 VPN 터널 수(연결 상태가 available인 것)",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "instances_running": {
+          "description": "그 클러스터의 EC2 인스턴스 중 running인 수",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "instances_impaired": {
+          "description": "running 가운데 EC2 상태 검사가 impaired인 수",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "aws_observed_at": {
+          "description": "위 네 값을 AWS에서 마지막으로 읽는 데 성공한 시각 (UTC). 둘 중 더 오래된 쪽",
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "recovers_event_id": {
+          "description": "recovered일 때 필수. 정상화된 원본 사이트 사건(state가 down인 사건)의 event_id",
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "job_running": {
+          "description": "recovered일 때: 그 작업 · 세대의 학습 Pod가 지금 그 클러스터에서 Running인가. 못 읽으면 null",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
     }
   },
   "dependentRequired": {
@@ -348,6 +431,108 @@
         "properties": {
           "category": {
             "const": "straggler"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "site_evidence"
+        ]
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "const": "site"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "site_evidence"
+        ],
+        "properties": {
+          "site_evidence": {
+            "properties": {
+              "state": {
+                "const": "down"
+              }
+            },
+            "required": [
+              "state"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "site_evidence": {
+            "required": [
+              "cause"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "site_evidence"
+        ],
+        "properties": {
+          "site_evidence": {
+            "properties": {
+              "state": {
+                "const": "recovered"
+              }
+            },
+            "required": [
+              "state"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "suggested_action": {
+            "const": "none"
+          },
+          "site_evidence": {
+            "required": [
+              "recovers_event_id"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "site_evidence"
+        ],
+        "properties": {
+          "site_evidence": {
+            "properties": {
+              "cause": {
+                "const": "management_path"
+              }
+            },
+            "required": [
+              "cause"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "category": {
+            "const": "network"
+          },
+          "suggested_action": {
+            "const": "hold"
           }
         }
       }

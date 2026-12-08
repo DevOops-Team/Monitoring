@@ -44,6 +44,7 @@
 | `suggested_action` | enum | 아래 3절 8개 |
 | `straggler_evidence` | 객체 (선택) | 스트래글러 판정 근거. `category: straggler`일 때만 넣는다. `duration_seconds`(느린 상태가 이어진 시간) · `cause_node`(원인 노드, **이벤트의 `node`와 같은 값** — 스키마로는 못 막아서 분류기 테스트로 검증) · `estimated_gain_seconds`(순절감 = 그대로 둘 때 손해 − 이전 비용 C, 음수 가능). 시간은 전부 **정수 초**. 필드 이름은 컨트롤러 FSDP-002와 같다 |
 | `recheck_request_id` · `source_event_id` | 문자열 (선택, 둘이 항상 같이) | **HOLD 증거 재조회로 낸 사건에만 있다**(2026-12-07 GPU-365, 한송이 확인). 운영자가 Admin에서 HOLD 사건의 증거 재조회를 요청하면(`recovery.evidence_recheck_requested`, `action: recheck_fault`) 분류기가 그 작업 · 세대의 실패를 다시 조사해 새 사건을 낸다. `recheck_request_id` = 그 요청의 `request_id`, `source_event_id` = 요청이 가리킨 원본 사건의 ID(`gpu.fault`의 `event_id`일 수도, `job.failed`의 ID일 수도 있다). **추적용이다.** 다른 필드의 뜻과 컨트롤러의 판단은 알람으로 낸 사건과 같다. 알람으로 낸 사건에는 두 필드가 없다(null로도 보내지 않는다) — `docs/classifier.md` 9절 |
+| `site_evidence` | 객체 (선택) | **사이트 사건의 원인 근거와 정상화 표시**(2026-12-08 GPU-220, 한송이 요청 — 계약 확인 전 · 분류기 기본 꺼짐). `source: site`일 때만 넣는다. 뜻과 값은 2.2절 |
 
 스키마가 강제하는 규칙 두 개:
 
@@ -52,6 +53,7 @@
 - `category: straggler` + `suggested_action: evacuate_preemptive`면 `straggler_evidence` 필수, `duration_seconds` ≥ 180 · `estimated_gain_seconds` ≥ 1 (ADR-37, 컨트롤러 조건과 같은 값. 2026-12-02에 600 → 180, GPU-296)
 - `straggler_evidence`는 `category: straggler`에만 허용. `hold`에는 값 제한 없이 넣을 수 있다(HOLD 이유 확인용)
 - `recheck_request_id`와 `source_event_id`는 둘 다 있거나 둘 다 없어야 한다
+- `site_evidence`는 `source: site`에만 허용. `state: down`이면 `cause` 필수, `state: recovered`면 `recovers_event_id` 필수 · `suggested_action`은 `none`, `cause: management_path`면 `category: network` · `suggested_action: hold`
 - `dedup_key`는 `대상|코드|10자리 epoch 초` 형식만 허용 (ISO 시각 문자열 금지: `…11Z`와 `…11.000Z`가 다른 키가 되는 것 방지)
 
 ### 2.1 중복 처리 규칙
@@ -86,6 +88,34 @@
 - 키는 같고 action이 바뀌었으면 **새 `event_id`로** 보낸다(재판정 `fault.reclassified`, `dedup_key`는 그대로). 컨트롤러는 새 사건으로 받고, 실제로 새 복구를 시작할지는 그때의 실행 세대와 펜싱 상태를 보고 정한다 (예: 08 `hold` → 01 `isolate_migrate`)
 - 단, **이미 낸 조치를 `hold`로 낮추는 재판정은 내지 않는다.** `hold`는 「확인하지 못했다」는 뜻이라 먼저 낸 판정보다 아는 것이 많지 않다(2026-12-07 실제 스팟 회수: 예고 알람이 다시 왔을 때 노드가 이미 내려가는 중이라 수집 경로를 확인하지 못했고, 그 `hold`가 진행 중이던 이전을 멈췄다 — GPU-219)
 - **HOLD 증거 재조회로 낸 사건은 이 규칙을 건너뛴다**(2026-12-07 GPU-365): 같은 실패로 이미 낸 사건이 있고 `suggested_action`이 같아도 **새 `event_id`로** 낸다. 운영자가 다시 조사하라고 한 것이기 때문이다. `dedup_key`는 같은 실패의 먼저 낸 사건과 같고(측정 뷰는 한 건으로 센다), 봉투 type은 `fault.detected`다. 같은 요청을 두 번 처리하지 않는 것은 분류기가 `(source_event_id, request_id)`로 한다. `hold`로는 내지 않는다
+
+### 2.2 사이트 사건의 원인 구분과 정상화 (`site_evidence`, 2026-12-08 GPU-220)
+
+**상태: 제안 — 한송이 · 김현수 확인 전. 분류기에서 기본 꺼짐(`SITE_EVIDENCE` · `site_recovered`). 꺼져 있으면 사이트 사건은 이 절이 없던 때와 같다.**
+
+EKS 지표가 2분 끊기면 분류기는 VPN이 끊긴 것인지 EKS가 죽은 것인지 모른 채 `site` · `fence_evacuate`를 냈다. 이제 VPN을 안 타는 길(AWS EC2 API, 모니터링 클러스터의 `site-evidence-exporter`)로 본 터널 · 인스턴스 상태를 근거로 싣고 원인을 나눈다.
+
+| AWS가 본 터널 | 정상 인스턴스(`instances_running` − `instances_impaired`) | `cause` | `category` · `suggested_action` |
+|---|---|---|---|
+| 전부 DOWN | 1대 이상 | `management_path` | `network` · `hold` |
+| 1개 이상 UP | 0대 | `eks` | `site` · `fence_evacuate` |
+| 그 밖(둘 다 이상하거나, 둘 다 정상인데 지표만 끊김) | | `undetermined` | `site` · `fence_evacuate` (지금과 같음) |
+| 근거가 60초 넘게 낡았거나 못 읽음 | | `undetermined` | `site` · `fence_evacuate` (지금과 같음) |
+
+- `site_evidence` 필드: `state`(`down`) · `cause` · `observed_at`(분류기가 근거를 읽은 시각) · `vpn_tunnels_up` · `vpn_tunnels_total` · `instances_running` · `instances_impaired` · `aws_observed_at`(AWS 조회에 마지막으로 성공한 시각). 못 읽은 값은 null. 마지막 지표 시각은 지금처럼 `ts`
+- **판정은 사건을 낼 때 1회다.** 그 뒤 상태가 바뀌어도(VPN이 끊긴 채 EKS까지 죽는 경우 등) 다시 내지 않는다
+- **온프레 인터넷이 끊긴 경우는 지금처럼 사건을 내지 않는다**(알람 룰이 1.1.1.1 프로브 실패로 억제)
+- AWS 조회도 pfSense · 회선은 VPN과 같이 쓴다. 조회가 안 되면 `undetermined`다
+- **인스턴스가 살아 있다는 것은 학습이 돈다는 근거가 아니다.** `management_path`는 「대피하지 말 것」까지만 말한다. 학습 생존(하트비트 · 진행)과 옛 실행 종료 증거는 컨트롤러가 계속 검증한다
+- EKS API는 비공개 전용이라 「API에 닿는가」는 VPN 경로와 같은 신호다. 따로 근거로 싣지 않는다
+
+**정상화 사건.** 끊겼던 클러스터의 Agent 지표가 1분 연속 다시 도착하면, 그 클러스터로 냈던 사이트 사건(`state: down`)마다 1건을 같은 토픽으로 낸다.
+
+- `source: site` · `category: site` · `suggested_action: none` · `collector_healthy: true`, `job_id` · `generation`은 원본 사건과 같다
+- `site_evidence`: `state: recovered` · `recovers_event_id`(원본 사건의 `event_id`) · `job_running`(그 작업 · 세대의 학습 Pod가 지금 Running인가, 못 읽으면 null) · 그때의 터널 · 인스턴스 값
+- `ts` = 지표가 다시 도착한 시각. `dedup_key`의 시각도 이 값이라 원본 사건과 키가 다르다
+- 원본 사건마다 한 번만 낸다. 이미 새 세대로 옮겨졌거나 의도된 종료(`job.fenced` · `job.cancelled`)가 온 작업에는 내지 않는다
+- 정상화는 「수집 경로가 돌아왔다」는 사실만 말한다. 이 사건만으로 HOLD를 풀지, 다른 조건을 더 볼지는 컨트롤러가 정한다
 
 ## 3. suggested_action → 컨트롤러 동작
 
@@ -146,6 +176,7 @@ RelocationRequest `action`은 `restartInPlace` · `moveToSpare` · `evacuateClus
 | GPU 노드가 사라졌다(`source: node`) | `isolate_migrate` | `RETRY_GROUP`으로 바꿔 노드 고정 없는 `restartInPlace`를 요청한다(격리 없음). `node`가 비면 `hold` (3.1절, 2026-11-27) |
 | 이 Job이 이미 복구 중이다 | 무엇이든 | 무시 (중복 처리 방지) |
 | VPN 단절인지 AZ 장애인지 아직 모른다 | `fence_evacuate` | `hold` 후 VPN 터널을 우회하는 별도 경로(DynamoDB `heartbeat_at` · progress 갱신, EC2 상태 조회)를 보고 결정. 워커는 프라이빗 서브넷이라 공인망에서 직접 probe할 수 없다. 이 경로도 pfSense · 회선은 VPN과 공유하므로, 조회 자체가 실패하면 하트비트가 멈춘 것으로 보지 않고 `hold`를 유지한다 (MON-STD-18) |
+| 분류기가 원인을 나눠 보냈다(`site_evidence.cause`, 2.2절 — 켜진 뒤) | `hold`(`management_path`) / `fence_evacuate`(`eks` · `undetermined`) | 위 행의 하트비트 확인은 잘못된 대피를 막는 안전장치로 그대로 둔다. 분류 결과를 받아도 현재 작업 · 세대 · 권한과 옛 실행 종료 증거를 검증한다(한송이 2026-12-08). 받는 방식은 확인 전 |
 | 자동 복구를 3번(확정, 한송이 2026-11-26) 다 쓴 뒤 또 같은 에러 | `restart_in_place` | 4번째 요청은 `REJECTED`로 닫는다. 횟수는 컨트롤러만 센다(분류기는 반복이어도 `restart_in_place` 그대로 보낸다). **횟수 초기화**(2026-12-01 GPU-308, K8s `recovery-controller/docs/contracts.md`): 새 세대의 승인 step이 「재개한 step + 체크포인트 간격」 이상이 되면 세대당 한 번 0으로 되돌린다. 간격은 Backend가 `job.submitted`에 싣는 `checkpoint_every_steps`(Backend 1.18.0, 12/01 16:24 뒤 제출분부터)라 그 전에 낸 작업은 초기화되지 않는다. 12/01 17:14 실제 초기화 확인(재개 step 200 → 승인 step 300에서 `retry_count` 1 → 0, 같은 노트 7절) |
 | 스트래글러인데 옮길 자리가 없거나 이미 한 번 옮겼다 | `evacuate_preemptive` | `hold` (3.1절. 용량 조회 실패도 `hold`) |
 | 스팟 회수 예고인데 `job_id` · `generation` · `node` 중 빈 것이 있다 | `evacuate_preemptive` | `hold` (3.1절) |
@@ -165,6 +196,8 @@ RelocationRequest `action`은 `restartInPlace` · `moveToSpare` · `evacuateClus
 | `09-straggler-hold` | 같은 1.6배 · 720초지만 남은 스텝이 적어 손해 240초 < 2 × 300 → 순절감 −60초 | straggler → hold |
 | `10-infra-node-lost-isolate` | GPU 노드가 NotReady가 되거나 Node가 지워짐(스팟 회수 · 인스턴스 종료), CPU 노드의 Agent · KSM은 살아 있음 | infra → isolate_migrate |
 | `11-app-oom-refuse` | trainer 컨테이너가 메모리 한도를 넘겨 `OOMKilled`로 끝남 | app → refuse |
+| `12-network-vpn-hold` | EKS 지표 끊김 + AWS가 본 터널 2개 전부 DOWN + 인스턴스 5대 정상 (`site_evidence.cause: management_path`) | network → hold |
+| `13-site-recovered-none` | 12의 클러스터 지표가 다시 도착(끊긴 지 약 9분 30초 뒤). `site_evidence.state: recovered`, 12의 `event_id`를 가리킴 | site → none |
 
 01과 08은 같은 사건이다. 로그 경로가 죽어 DCGM 경로(08, 14:02:40)가 먼저 와서 `hold`, 로그 경로가 살아나 커널 로그(01, 14:02:11)가 뒤늦게 와서 `isolate_migrate`. `ts` 차이 29초 < 45초라 01은 08의 키를 재사용한다. action이 달라졌으므로 새 `event_id`로 나가고, 컨트롤러는 새 사건으로 처리한다.
 
@@ -183,3 +216,5 @@ RelocationRequest `action`은 `restartInPlace` · `moveToSpare` · `evacuateClus
 - [x] (김성모) `moveToOtherCluster` 시나리오 10 실행 확인 — 해당 없음 (2026-11-17): ADR-38로 action이 없어지고 ADR-39로 SDC가 범위 밖이 됨
 - [x] (한송이 · 김현수) 컨트롤러 중복 제거 기준 — 2026-11-17 한송이 확인: 컨트롤러는 `event_id`로만 중복을 판정하고 `dedup_key`는 쓰지 않는다. 재판정은 새 `event_id` + 같은 `dedup_key`로 내면 새 사건으로 처리되므로 현수 안건 7 "dedup_key로 거르면 재판정을 놓침"은 생기지 않는다. 2.1절을 이 기준으로 고침(같은 사건 묶기는 분류기 책임)
 - [ ] (김성모) `refuse` 때 쿼터 자동 반납 실제 확인 (JobSet Failed → Workload 종료)
+- [ ] (한송이) `site_evidence` 계약(2.2절): `undetermined`를 지금처럼 `fence_evacuate`로 받을지 `hold`로 받을지 · 정상화를 `gpu.fault`의 `none` 사건으로 받아도 되는지 · 칸 이름과 값 — 2026-12-08 제안
+- [ ] (김현수) 수집기가 `site_evidence`를 거부 없이 저장하는지 · 정상화(`none`) 사건이 장애 집계(`v_incidents`)에 새 건으로 잡히지 않는지
