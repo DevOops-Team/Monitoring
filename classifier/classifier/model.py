@@ -21,7 +21,10 @@ from typing import Callable
 
 from .normalize import normalize
 
-TAIL_LINES = 60     # 작업 하나에서 읽는 줄 수(끝에서부터). 모델 서버가 한 번에 받는 64줄 안쪽
+TAIL_LINES = 60     # 모델에 보내는 줄 수(겹치는 줄을 뺀 뒤 끝에서부터). 모델 서버가 한 번에 받는 64줄 안쪽
+# Loki에서 읽는 줄 수. 보내는 줄 수보다 넉넉히 읽는다: torchrun은 랭크마다 같은 종료 요약을 30줄쯤 남겨서,
+# 끝 60줄만 읽으면 요약으로 다 차고 그 앞의 원인 줄(예외 · 메모리 부족)이 빠진다(12/08 주입 3건에서 모델이 원인 줄을 못 받았다)
+READ_LINES = 400
 # 원인 줄은 신호 시각보다 앞선다(enrich.py와 같은 창)
 LOG_BEFORE, LOG_AFTER = timedelta(minutes=10), timedelta(minutes=1)
 NONE = "none"       # 모델의 「평범한 줄」 클래스
@@ -193,8 +196,9 @@ class Recorder:
         # 컨테이너를 가리지 않는다: 저장소 · 권한 오류는 trainer가 아니라 ckpt-init · ckpt-sidecar에 찍힌다
         pods = re.escape(f"job-{a.job_id}-g{a.generation:04d}-") + ".+"
         query = f'{{k8s_cluster_name="{_q(a.cluster)}", k8s_namespace_name="training", k8s_pod_name=~"{_q(pods)}"}}'
-        raw = self.tail(query, a.ts - LOG_BEFORE, a.ts + LOG_AFTER, TAIL_LINES)
-        lines = list(dict.fromkeys(normalize(line) for _, line in raw if line.strip()))     # 같은 줄은 한 번만, 순서는 그대로
+        raw = self.tail(query, a.ts - LOG_BEFORE, a.ts + LOG_AFTER, READ_LINES)
+        # 같은 줄은 한 번만(순서는 그대로), 그 뒤에 끝에서부터 자른다
+        lines = list(dict.fromkeys(normalize(line) for _, line in raw if line.strip()))[-TAIL_LINES:]
         if not lines:
             self.on_fail("no_lines", a)
             return
