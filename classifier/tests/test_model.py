@@ -42,7 +42,8 @@ def test_judge_reads_the_whole_job_and_sends_normalized_distinct_lines():
     r.judge(ASKED)
     # 컨테이너를 가리지 않고 그 작업 · 세대의 Pod 전부를 본다
     assert seen["query"] == ('{k8s_cluster_name="eks-a", k8s_namespace_name="training",'
-                             ' k8s_pod_name=~"job\\\\-8390e869\\\\-g0002\\\\-.+"}')
+                             ' k8s_pod_name=~"job\\\\-8390e869\\\\-g0002\\\\-.+"}'
+                             ' | line_format `{{ trunc 2000 __line__ }}`')       # 긴 줄은 Loki가 잘라서 준다
     assert (seen["start"], seen["end"]) == (T0 - timedelta(minutes=10), T0 + timedelta(minutes=1))
     assert seen["lines"] == ["<TS> step <SEQ>", "init.download_failed (403) Forbidden"]     # 시각만 다른 줄은 한 번만
     assert answers == [model.Answer(ASKED, "m1", "infra", 0.98, "init.download_failed (403) Forbidden", 2)]
