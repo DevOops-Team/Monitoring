@@ -208,6 +208,35 @@ groups:
             {{ with printf "max(timestamp(up{job=\"prometheus-agent\", cluster=%q}))" $labels.cluster | query }}{{ (. | first | value | toTime).UTC.Format "2006-01-02T15:04:05Z" }}{{ end }}
           summary: '클러스터 수집 복귀: {{ $labels.cluster }}'
 
+      # 학습 멈춤(GPU-284): trainer는 살아서 지표를 내는데 그 작업 · 세대의 어느 랭크도 step이 90초째 안 오른다.
+      #   랭크 사이 통신이 조용히 막히면 프로세스가 약 10분 뒤 스스로 죽어야 Pod 종료 알람이 울린다(12/07 주입: 발행까지 약 10분 40초).
+      #   그 10분을 기다리지 않고 분류기가 재시작 사건을 내게 한다. 사람용 TrainingStalled(10분) · TrainingNetworkSuspect는 training.yml에 그대로 있다
+      # 조건(전부): ① 최근 90초 창의 표본(15초 수집이면 6개)이 전부 같은 값이고 그 상태가 for 15초 → 마지막으로 오른 뒤 90초에 울린다 ② step > 0
+      #   ③ 그 창에 모든 랭크의 표본이 5개 이상 들어왔다 — 사이트 장애 · 노드 종료로 지표가 끊긴 것은 멈춤이 아니다
+      #   ④ 멈추기 전 5분 동안 step이 3번 이상 올랐다 — 첫 step 근처의 느린 구간은 뺀다. 이 조건 때문에 멈춘 지 약 6분 30초가 지나면 꺼진다
+      # 근거: 11/23 ~ 12/08 이력(작업 · 세대 199개)에 대입하면 통신 주입 구간에서만 걸린다(docs/classifier.md 3.4절)
+      # 스트래글러처럼 「상태」다: 멈춘 동안 계속 울리고 분류기가 작업 · 세대마다 1건만 낸다.
+      # event_ts = 멈추기 시작한 시각(마지막으로 오른 표본) = pending이 된 시각(ALERTS_FOR_STATE) − 75초. 울리는 내내 같은 값이다
+      # trainer는 사용자 코드라 step 값을 꾸밀 수 있다 → 영향은 자기 작업의 재시작(복구 컨트롤러가 작업당 연속 3회로 막는다)
+      - alert: FailoverTrainingStalled
+        expr: >
+          (max by (cluster, job_id, generation) (changes(train_current_step{job="annotated-pods", namespace="training", container="trainer"}[90s])) == 0)
+          and on (cluster, job_id, generation)
+          (max by (cluster, job_id, generation) (train_current_step{job="annotated-pods", namespace="training", container="trainer"}) > 0)
+          and on (cluster, job_id, generation)
+          (min by (cluster, job_id, generation) (count_over_time(train_current_step{job="annotated-pods", namespace="training", container="trainer"}[90s])) >= 5)
+          and on (cluster, job_id, generation)
+          (max by (cluster, job_id, generation) (changes(train_current_step{job="annotated-pods", namespace="training", container="trainer"}[5m] offset 90s)) >= 3)
+        for: 15s
+        labels:
+          pipeline: failover
+          signal: stall
+        annotations:
+          event_ts: >-
+            {{ with printf "max(ALERTS_FOR_STATE{alertname=\"FailoverTrainingStalled\", cluster=%q, job_id=%q, generation=%q}) - 75" $labels.cluster $labels.job_id $labels.generation | query }}{{ (. | first | value | toTime).UTC.Format "2006-01-02T15:04:05Z" }}{{ end }}
+          log_line: 'train_current_step: no progress for 90s while trainer is running'
+          summary: '학습 멈춤: {{ $labels.cluster }} {{ $labels.job_id }} 세대 {{ $labels.generation }} — step이 90초째 안 오른다'
+
       # 스트래글러: 한 랭크의 GPU 계산 시간이 그 작업 · 세대 랭크 중앙값의 1.5배를 3분째 넘는다(MON-STD-08, ADR-37 조건 「180초 지속」 — 12/02에 10분에서 줄임, GPU-296).
       #   for를 바꾸면 분류기 rules.yaml min_duration_seconds · 스키마 최솟값 · 복구 컨트롤러 검사를 같이 맞춘다
       # 위 룰들과 달리 「사건」이 아니라 「상태」다: 느린 동안 계속 울린다. 분류기가 작업 · 세대 · 노드마다 사건 1건만 낸다(docs/classifier.md 3.3절).

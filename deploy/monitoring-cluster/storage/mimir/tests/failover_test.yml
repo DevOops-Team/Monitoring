@@ -748,3 +748,110 @@ tests:
         alertname: FailoverSiteRecovered
         exp_alerts: []
 
+  # --- FailoverTrainingStalled. step은 15초마다 10씩 오른다 ---
+  # 26) 5분(값 200)까지 오르다 두 랭크가 같이 멈춘다. 멈춘 지 90초(6분 30초)에 울리고 event_ts는 멈추기 시작한 5분이다
+  - name: 학습이 멈추면 90초 뒤에 울리고 event_ts는 멈춘 시각이다
+    interval: 15s
+    input_series:
+      - series: 'train_current_step{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-20", pod="job-3f9a1c2e-g0001-workers-0-0", job_id="3f9a1c2e", generation="1", rank="0"}'
+        values: '0+10x20 200x60'
+      - series: 'train_current_step{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-21", pod="job-3f9a1c2e-g0001-workers-0-1", job_id="3f9a1c2e", generation="1", rank="1"}'
+        values: '0+10x20 200x60'
+    alert_rule_test:
+      - eval_time: 6m15s
+        alertname: FailoverTrainingStalled
+        exp_alerts: []
+      - eval_time: 6m30s
+        alertname: FailoverTrainingStalled
+        exp_alerts: &stall
+          - exp_labels: {pipeline: failover, signal: stall, cluster: eks-a, job_id: 3f9a1c2e, generation: "1"}
+            exp_annotations:
+              event_ts: '1970-01-01T00:05:00Z'
+              log_line: 'train_current_step: no progress for 90s while trainer is running'
+              summary: '학습 멈춤: eks-a 3f9a1c2e 세대 1 — step이 90초째 안 오른다'
+      - eval_time: 9m
+        alertname: FailoverTrainingStalled
+        exp_alerts: *stall
+      - eval_time: 12m
+        alertname: FailoverTrainingStalled
+        exp_alerts: []
+
+  # 27) 한 랭크라도 오르면 멈춤이 아니다
+  - name: 한 랭크만 멈추면 울리지 않는다
+    interval: 15s
+    input_series:
+      - series: 'train_current_step{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-20", pod="job-3f9a1c2e-g0001-workers-0-0", job_id="3f9a1c2e", generation="1", rank="0"}'
+        values: '0+10x80'
+      - series: 'train_current_step{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-21", pod="job-3f9a1c2e-g0001-workers-0-1", job_id="3f9a1c2e", generation="1", rank="1"}'
+        values: '0+10x20 200x60'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: FailoverTrainingStalled
+        exp_alerts: []
+
+  # 28) 지표가 끊긴 것(사이트 장애 · 노드 종료 · Pod 종료)은 멈춤이 아니다. 마지막 값이 5분 동안 남아 보여도 울리지 않는다
+  - name: 지표가 끊기면 울리지 않는다
+    interval: 15s
+    input_series:
+      - series: 'train_current_step{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-20", pod="job-3f9a1c2e-g0001-workers-0-0", job_id="3f9a1c2e", generation="1", rank="0"}'
+        values: '0+10x20 _x40'
+      - series: 'train_current_step{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-21", pod="job-3f9a1c2e-g0001-workers-0-1", job_id="3f9a1c2e", generation="1", rank="1"}'
+        values: '0+10x20 _x40'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: FailoverTrainingStalled
+        exp_alerts: []
+      - eval_time: 6m30s
+        alertname: FailoverTrainingStalled
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: FailoverTrainingStalled
+        exp_alerts: []
+
+  # 28-2) 끊기기 직전에 수집이 한 번 빠지면 마지막 표본 하나만 창에 30초 남는다(변화 0으로 보인다). 표본 수 조건이 막는다
+  - name: 끊기기 직전 수집이 한 번 빠져도 울리지 않는다
+    interval: 15s
+    input_series:
+      - series: 'train_current_step{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-20", pod="job-3f9a1c2e-g0001-workers-0-0", job_id="3f9a1c2e", generation="1", rank="0"}'
+        values: '0+10x18 _ 200 _x40'
+      - series: 'train_current_step{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-21", pod="job-3f9a1c2e-g0001-workers-0-1", job_id="3f9a1c2e", generation="1", rank="1"}'
+        values: '0+10x18 _ 200 _x40'
+    alert_rule_test:
+      - eval_time: 6m15s
+        alertname: FailoverTrainingStalled
+        exp_alerts: []
+      - eval_time: 6m30s
+        alertname: FailoverTrainingStalled
+        exp_alerts: []
+
+  # 29) 첫 step 근처에서 느린 것(11/26 작업 9c6c1a83: step 2 → 3에 2분)은 멈추기 전 진행 이력이 모자라 울리지 않는다
+  - name: 시작 직후의 느린 step은 울리지 않는다
+    interval: 15s
+    input_series:
+      - series: 'train_current_step{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-20", pod="job-3f9a1c2e-g0001-workers-0-0", job_id="3f9a1c2e", generation="1", rank="0"}'
+        values: '1x4 2x8 3x40'
+      - series: 'train_current_step{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-21", pod="job-3f9a1c2e-g0001-workers-0-1", job_id="3f9a1c2e", generation="1", rank="1"}'
+        values: '1x4 2x8 3x40'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: FailoverTrainingStalled
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: FailoverTrainingStalled
+        exp_alerts: []
+
+  # 30) 체크포인트 저장처럼 1분 안에 다시 오르면 울리지 않는다
+  - name: 1분 멈췄다 다시 오르면 울리지 않는다
+    interval: 15s
+    input_series:
+      - series: 'train_current_step{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-20", pod="job-3f9a1c2e-g0001-workers-0-0", job_id="3f9a1c2e", generation="1", rank="0"}'
+        values: '0+10x20 200x4 210+10x40'
+      - series: 'train_current_step{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-21", pod="job-3f9a1c2e-g0001-workers-0-1", job_id="3f9a1c2e", generation="1", rank="1"}'
+        values: '0+10x20 200x4 210+10x40'
+    alert_rule_test:
+      - eval_time: 6m15s
+        alertname: FailoverTrainingStalled
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: FailoverTrainingStalled
+        exp_alerts: []

@@ -34,6 +34,9 @@ signal:
   pod_exit: {category: app, action: restart_in_place, confidence: 0.6}
   # 학습 작업(JobSet)이 실패로 끝남. Pod 종료와 같은 일인데 죽은 Pod가 지워져 Pod 종료 알람이 못 본 경우를 잡는다(GPU-220)
   job_failed: {category: app, action: restart_in_place, confidence: 0.6}
+  # trainer는 살아 있는데 step이 90초째 안 오름(랭크 사이 통신이 조용히 막힌 경우 등). 약 10분 뒤 스스로 죽으면 어차피
+  # 위 pod_exit · job_failed로 재시작된다 → 조치는 같고 시점만 앞당긴다(GPU-284, 사용자 결정 12/08: 같은 노드에 재시작)
+  stall: {category: app, action: restart_in_place, confidence: 0.6}
   # 한 랭크가 10분째 느림. 아래 straggler 조건을 못 채우면 category는 두고 hold로 낸다(ADR-37)
   straggler: {category: straggler, action: evacuate_preemptive, confidence: 0.75}
 

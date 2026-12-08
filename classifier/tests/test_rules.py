@@ -109,6 +109,13 @@ def test_job_failed_is_judged_like_pod_exit():
     assert (v.category, v.action, v.confidence, v.matched) == ("app", "restart_in_place", 0.6, True)
 
 
+def test_stall_is_restart_in_place_and_holds_when_collectors_are_down():
+    s = signal(signal="stall", source="pod", node=None, job_id="3f9a1c2e", generation=3)
+    v = rules.judge(s, True)
+    assert (v.category, v.action, v.confidence, v.matched) == ("app", "restart_in_place", 0.6, True)
+    assert rules.judge(s, False).action == "hold"
+
+
 @pytest.mark.parametrize("xid, expected", [
     (64, ("hw", "reset_then_migrate", 0.85)),       # NVIDIA 카탈로그 즉시 조치 RESET_GPU
     (94, ("hw", "restart_in_place", 0.8)),          # RESTART_APP
