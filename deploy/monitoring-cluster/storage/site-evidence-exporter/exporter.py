@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -29,6 +30,7 @@ CREDENTIALS_URL = os.environ.get("CREDENTIALS_URL", "http://127.0.0.1:9911")   #
 CLUSTER_PREFIX = os.environ.get("CLUSTER_PREFIX", "devoops-prod-")
 HOST = f"ec2.{REGION}.amazonaws.com"
 INTERVAL = 15
+CLUSTER_NAME = re.compile(r"[a-z0-9-]{1,40}")
 
 state = {"vpn": None, "instances": None, "at": {}}     # vpn = (up, total), instances = {cluster: (running, impaired)}
 failed = set()      # 계속 실패하는 조회는 처음 한 번만 적으려고
@@ -105,7 +107,10 @@ def read_instances(creds):
     for root in pages("DescribeInstances", {"Filter.1.Name": "tag-key", "Filter.1.Value.1": "eks:cluster-name"}, creds):
         for i in root.findall("reservationSet/item/instancesSet/item"):
             tags = {t.findtext("key"): t.findtext("value") for t in i.findall("tagSet/item")}
-            cluster_of[i.findtext("instanceId")] = tags["eks:cluster-name"].removeprefix(CLUSTER_PREFIX)
+            cluster = tags["eks:cluster-name"].removeprefix(CLUSTER_PREFIX)
+            if not CLUSTER_NAME.fullmatch(cluster):     # 라벨 값으로 그대로 나간다. 이름 모양이 아닌 태그는 세지 않는다
+                continue
+            cluster_of[i.findtext("instanceId")] = cluster
             if i.findtext("instanceState/name") == "running":
                 running.add(i.findtext("instanceId"))
     impaired = {s.findtext("instanceId")

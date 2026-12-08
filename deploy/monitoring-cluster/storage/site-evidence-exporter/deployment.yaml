@@ -39,6 +39,12 @@ spec:
           resources:
             requests: {cpu: 10m, memory: 32Mi}
             limits: {memory: 64Mi}
+          securityContext:        # Tempo의 같은 사이드카와 같은 제한(values/tempo-distributed.yaml)
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
           volumeMounts:
             - {name: cert, mountPath: /cert, readOnly: true}
       containers:
