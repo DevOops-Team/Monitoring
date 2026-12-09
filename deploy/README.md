@@ -935,6 +935,7 @@ aws iam list-role-policies --role-name $ROLE $P          # 후: `gpu191-deny-s3`
 **11/30 결과**: 학습 중에는 예상대로다 — trainer는 계속 돌고, 두 랭크의 `ckpt-sidecar`가 5초마다 `sidecar.error … (AccessDenied) when calling the PutObject operation`을 남기며, 알람은 없다(`train_last_checkpoint_step`은 저장 기준이라 계속 오른다).
 재시작 뒤는 예상과 다르다: 새 세대 `ckpt-init`이 `init.download_failed … (403) when calling the HeadObject operation: Forbidden`으로 실패하자 **컨트롤러가 재시작 1회 만에 HOLD**했다(`RecoveryHold`, 워커를 죽인 지 약 2분 20초 뒤. REJECTED 아님). 분류기는 두 번 다 `app` · `restart_in_place`를 냈다.
 **12/04 결과**(컨트롤러 2.28.0, GPU-345): 위 「예상」의 「재시작 3회 뒤 REJECTED」와 11/30의 「재시작 1회 뒤 HOLD」는 옛 동작이다. 지금은 `ckpt-init`이 403으로 실패하면 컨트롤러가 분류기를 기다리지 않고 **바로 HOLD**한다(`RecoveryHold` 사유 `init_non_transient_failure`). 거부 정책이 붙은 채 제출한 작업은 제출 26초 뒤 HOLD · 재시작 0회, 워커를 죽여 올린 새 세대는 세대 2가 생기고 약 25초 뒤 HOLD · 세대 3 없음. 분류기는 여전히 `app` · `restart_in_place`를 내고 컨트롤러가 그 권고를 HOLD로 막는다. 값과 타임라인은 `docs/measurements/2026-12-04-init-s3-403.md`.
+**12/09 결과**(분류기 1.76.1, 모델 조치 켜짐, GPU-191): 거부 정책이 붙은 채 제출하면 분류기가 모델 판정으로 `infra` · `hold`를 1건 낸다(재시작 권고 아님, 403 뒤 50초). 컨트롤러가 자체 HOLD(`init_non_transient_failure`)와 분류기 사건의 HOLD(`classifier_hold`)를 따로 세어 `RecoveryHold`가 2건 왔고, 같은 날 컨트롤러 2.34.4에서 먼저 기록된 HOLD에 연결하도록 고쳤다(고친 뒤 확인은 아직). 작업을 그 클러스터로 보내려면 다른 클러스터의 빈 학습 노드 수보다 큰 GPU 수로 제출한다. 값은 `docs/measurements/2026-12-09-model-action-vpn-cut.md` 2절.
 끝나면 HOLD로 남은 작업을 UI에서 중단한다.
 
 ### ⑫ 디스크 채우기
@@ -964,7 +965,7 @@ kubectl -n training exec $POD -c trainer -- rm -f /ckpt/gpu191.fill
 **11/30 오후 재시험**(분류기 1.56.0): 약 40초 뒤 `Evicted`, 주입 68.6초 뒤 `gpu.fault`가 **`infra` · `restart_in_place` · 쫓겨난 Pod의 노드**로 나갔다(알람은 그대로 `FailoverJobFailed`).
 
 
-### ⑬ VPN 단절 (아직 실행 전 — 절차 초안, 12/08, GPU-220)
+### ⑬ VPN 단절 (GPU-220, 2026-12-09 첫 실행)
 
 사이트 원인 구분(`docs/classifier.md` 10절)의 첫 실전 검증이다. EKS는 그대로 두고 온프레 ↔ AWS 터널 2개만 끊는다. **켜져 있어야 한다**(`SITE_EVIDENCE=true` · `site_recovered`). 꺼진 채로 하면 지금까지처럼 `site` · `fence_evacuate`가 나가 실제 대피가 시작된다.
 
@@ -985,6 +986,8 @@ curl -sG http://172.30.0.35:9009/prometheus/api/v1/query_range --data-urlencode 
 기대: T0 + 약 2분 15초에 `FailoverSiteDown` → 작업마다 `network` · `hold`, `site_evidence.cause: management_path`(터널 0 · 인스턴스 정상). 컨트롤러는 대피하지 않는다. 터널을 되살리면 지표가 돌아온 뒤 약 1분에 `FailoverSiteRecovered` → 작업마다 `site` · `none`, `site_evidence.state: recovered` · `job_running: true`.
 
 볼 것: ① 터널 DOWN 반영 지연이 135초보다 짧은가(길면 첫 사건의 `cause`가 `undetermined`다. 조치는 똑같이 `hold`) ② 컨트롤러가 `hold`를 어떻게 처리하는가(DynamoDB 복구 기록) ③ 정상화 사건이 컨트롤러에 `IGNORED`로 기록되는가(HOLD는 정상화 사건으로 풀리지 않는다, 한송이 2026-12-09) ④ 끊긴 동안 학습이 계속 돌았는가(되살린 뒤 step). 확인 명령: `kubectl -n monitoring logs deploy/classifier --since=15m | grep -E 'site|published'`.
+
+**12/09 결과**(분류기 1.76.1, eks-a 작업 1개): 박기현이 17:18:24에 터널 2개를 끊고 약 5분 뒤 살렸다. AWS가 둘째 터널까지 DOWN으로 바꾼 것은 T0 + 126초, `FailoverSiteDown`은 + 116초, 사건 `network` · `hold`(`cause: management_path`)는 + 130초 — 반영이 발행 4초 전이라 `undetermined`로 나갈 수도 있는 여유다. 컨트롤러는 HOLD `collector_unhealthy`로 기록하고 대피하지 않았으며 학습은 끊긴 동안 계속 돌았다. 살린 뒤 `site` · `none` 정상화 사건이 나갔고 컨트롤러는 `IGNORED`로 기록했다 → **HOLD는 정상화 뒤에도 남는다.** 대상 작업은 끊기 6분 이상 전에 제출한다(직전에 낸 작업은 학습을 시작하지 못해 사건이 없었다). 값은 `docs/measurements/2026-12-09-model-action-vpn-cut.md` 3절.
 
 ### HOLD가 나면
 
