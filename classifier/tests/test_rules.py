@@ -254,7 +254,7 @@ def test_site_evidence_carries_readings():
 @pytest.mark.parametrize("cause, expected", [
     ("management_path", ("network", "hold", 0.8)),          # 예시 12
     ("eks", ("site", "fence_evacuate", 0.9)),
-    ("undetermined", ("site", "fence_evacuate", 0.7)),      # 지금까지의 사이트 판정
+    ("undetermined", ("site", "hold", 0.5)),                # 원인을 모르면 대피를 시작하지 않는다
     (None, ("site", "fence_evacuate", 0.7)),                # 꺼져 있을 때
 ])
 def test_site_verdict_by_cause(cause, expected):

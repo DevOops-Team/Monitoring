@@ -99,13 +99,13 @@ EKS 지표가 2분 끊기면 분류기는 VPN이 끊긴 것인지 EKS가 죽은 
 |---|---|---|---|
 | 전부 DOWN | 1대 이상 | `management_path` | `network` · `hold` |
 | 1개 이상 UP | 0대 | `eks` | `site` · `fence_evacuate` |
-| 그 밖(둘 다 이상하거나, 둘 다 정상인데 지표만 끊김) | | `undetermined` | `site` · `fence_evacuate` (지금과 같음) |
-| 근거가 60초 넘게 낡았거나 못 읽음 | | `undetermined` | `site` · `fence_evacuate` (지금과 같음) |
+| 그 밖(둘 다 이상하거나, 둘 다 정상인데 지표만 끊김) | | `undetermined` | `site` · `hold` |
+| 근거가 60초 넘게 낡았거나 못 읽음 | | `undetermined` | `site` · `hold` |
 
 - `site_evidence` 필드: `state`(`down`) · `cause` · `observed_at`(분류기가 근거를 읽은 시각) · `vpn_tunnels_up` · `vpn_tunnels_total` · `instances_running` · `instances_impaired` · `aws_observed_at`(AWS 조회에 마지막으로 성공한 시각). 못 읽은 값은 null. 마지막 지표 시각은 지금처럼 `ts`
-- **판정은 알람이 울리는 동안만 한다**(끊긴 뒤 약 2분 ~ 10분, 펜싱되면 그때까지). 그동안 1분마다 근거를 다시 읽어, 조치가 달라지면 같은 `dedup_key`의 재판정 사건으로 낸다: `hold`(VPN 단절)로 낸 뒤 인스턴스가 죽으면 `fence_evacuate`가 나간다. 반대로 `fence_evacuate`를 낸 뒤의 `hold`와, 원인을 냈던 사건 뒤의 `undetermined`는 내지 않는다(아는 것이 적은 판정이 먼저 낸 판정을 뒤집지 않는다). 알람이 꺼진 뒤의 변화는 사건으로 나가지 않는다
+- **판정은 알람이 울리는 동안만 한다**(끊긴 뒤 약 2분 ~ 10분, 펜싱되면 그때까지). 그동안 1분마다 근거를 다시 읽어, 조치가 달라지면 같은 `dedup_key`의 재판정 사건으로 낸다: `hold`(VPN 단절 · 원인 미확정)로 낸 뒤 EKS 장애로 확인되면 `fence_evacuate`가 나간다. 반대로 `fence_evacuate`를 낸 뒤의 `hold`는 내지 않는다(아는 것이 적은 판정이 먼저 낸 판정을 뒤집지 않는다). 알람이 꺼진 뒤의 변화는 사건으로 나가지 않는다
 - **온프레 인터넷이 끊긴 경우는 지금처럼 사건을 내지 않는다**(알람 룰이 1.1.1.1 프로브 실패로 억제)
-- AWS 조회도 pfSense · 회선은 VPN과 같이 쓴다. 조회가 안 되면 `undetermined`다
+- AWS 조회도 pfSense · 회선은 VPN과 같이 쓴다. 조회가 안 되면 `undetermined`(`hold`)다. **원인을 모르면 자동 대피를 시작하지 않는다(한송이 2026-12-09)** → exporter가 죽어 있으면 진짜 EKS 장애도 `hold`로 나간다. 사람용 알람 `SiteEvidenceStale`이 그 상태를 알린다
 - **인스턴스가 살아 있다는 것은 학습이 돈다는 근거가 아니다.** `management_path`는 「대피하지 말 것」까지만 말한다. 학습 생존(하트비트 · 진행)과 옛 실행 종료 증거는 컨트롤러가 계속 검증한다
 - EKS API는 비공개 전용이라 「API에 닿는가」는 VPN 경로와 같은 신호다. 따로 근거로 싣지 않는다
 
@@ -176,7 +176,7 @@ RelocationRequest `action`은 `restartInPlace` · `moveToSpare` · `evacuateClus
 | GPU 노드가 사라졌다(`source: node`) | `isolate_migrate` | `RETRY_GROUP`으로 바꿔 노드 고정 없는 `restartInPlace`를 요청한다(격리 없음). `node`가 비면 `hold` (3.1절, 2026-11-27) |
 | 이 Job이 이미 복구 중이다 | 무엇이든 | 무시 (중복 처리 방지) |
 | VPN 단절인지 AZ 장애인지 아직 모른다 | `fence_evacuate` | `hold` 후 VPN 터널을 우회하는 별도 경로(DynamoDB `heartbeat_at` · progress 갱신, EC2 상태 조회)를 보고 결정. 워커는 프라이빗 서브넷이라 공인망에서 직접 probe할 수 없다. 이 경로도 pfSense · 회선은 VPN과 공유하므로, 조회 자체가 실패하면 하트비트가 멈춘 것으로 보지 않고 `hold`를 유지한다 (MON-STD-18) |
-| 분류기가 원인을 나눠 보냈다(`site_evidence.cause`, 2.2절 — 켜진 뒤) | `hold`(`management_path`) / `fence_evacuate`(`eks` · `undetermined`) | 위 행의 하트비트 확인은 잘못된 대피를 막는 안전장치로 그대로 둔다. 분류 결과를 받아도 현재 작업 · 세대 · 권한과 옛 실행 종료 증거를 검증한다(한송이 2026-12-08). 받는 방식은 확인 전 |
+| 분류기가 원인을 나눠 보냈다(`site_evidence.cause`, 2.2절 — 켜진 뒤) | `hold`(`management_path` · `undetermined`) / `fence_evacuate`(`eks`) | 위 행의 하트비트 확인은 잘못된 대피를 막는 안전장치로 그대로 둔다. 분류 결과를 받아도 현재 작업 · 세대 · 권한과 옛 실행 종료 증거를 검증한다(한송이 2026-12-08). `source: site` · `network` · `hold` 조합은 거부 없이 받는다(`collector_healthy: false`면 HOLD 사유는 `collector_unhealthy`로 기록된다). 정상화(`none`) 사건은 기록하고 `IGNORED`로 닫는다 — `recovers_event_id`로 기존 HOLD를 풀지는 않는다(한송이 2026-12-09) |
 | 자동 복구를 3번(확정, 한송이 2026-11-26) 다 쓴 뒤 또 같은 에러 | `restart_in_place` | 4번째 요청은 `REJECTED`로 닫는다. 횟수는 컨트롤러만 센다(분류기는 반복이어도 `restart_in_place` 그대로 보낸다). **횟수 초기화**(2026-12-01 GPU-308, K8s `recovery-controller/docs/contracts.md`): 새 세대의 승인 step이 「재개한 step + 체크포인트 간격」 이상이 되면 세대당 한 번 0으로 되돌린다. 간격은 Backend가 `job.submitted`에 싣는 `checkpoint_every_steps`(Backend 1.18.0, 12/01 16:24 뒤 제출분부터)라 그 전에 낸 작업은 초기화되지 않는다. 12/01 17:14 실제 초기화 확인(재개 step 200 → 승인 step 300에서 `retry_count` 1 → 0, 같은 노트 7절) |
 | 스트래글러인데 옮길 자리가 없거나 이미 한 번 옮겼다 | `evacuate_preemptive` | `hold` (3.1절. 용량 조회 실패도 `hold`) |
 | 스팟 회수 예고인데 `job_id` · `generation` · `node` 중 빈 것이 있다 | `evacuate_preemptive` | `hold` (3.1절) |
@@ -216,5 +216,5 @@ RelocationRequest `action`은 `restartInPlace` · `moveToSpare` · `evacuateClus
 - [x] (김성모) `moveToOtherCluster` 시나리오 10 실행 확인 — 해당 없음 (2026-11-17): ADR-38로 action이 없어지고 ADR-39로 SDC가 범위 밖이 됨
 - [x] (한송이 · 김현수) 컨트롤러 중복 제거 기준 — 2026-11-17 한송이 확인: 컨트롤러는 `event_id`로만 중복을 판정하고 `dedup_key`는 쓰지 않는다. 재판정은 새 `event_id` + 같은 `dedup_key`로 내면 새 사건으로 처리되므로 현수 안건 7 "dedup_key로 거르면 재판정을 놓침"은 생기지 않는다. 2.1절을 이 기준으로 고침(같은 사건 묶기는 분류기 책임)
 - [ ] (김성모) `refuse` 때 쿼터 자동 반납 실제 확인 (JobSet Failed → Workload 종료)
-- [ ] (한송이) `site_evidence` 계약(2.2절): `undetermined`를 지금처럼 `fence_evacuate`로 받을지 `hold`로 받을지 · 정상화를 `gpu.fault`의 `none` 사건으로 받아도 되는지 · 칸 이름과 값 — 2026-12-08 제안
+- [x] (한송이) `site_evidence` 계약(2.2절) — 2026-12-09 확정: `undetermined`는 `hold`(원인을 모르면 자동 대피를 시작하지 않는다) · 정상화는 `gpu.fault`의 `source: site` · `none` 사건으로 받는다(컨트롤러는 기록 · `IGNORED`, HOLD 자동 해제에는 쓰지 않는다) · 칸 이름과 값은 2.2절 그대로(근거 보존용) · `site` · `network` · `hold` 조합 수신 가능
 - [ ] (김현수) 수집기가 `site_evidence`를 거부 없이 저장하는지 · 정상화(`none`) 사건이 장애 집계(`v_incidents`)에 새 건으로 잡히지 않는지

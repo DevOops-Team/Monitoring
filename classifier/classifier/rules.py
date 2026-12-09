@@ -49,7 +49,7 @@ class Rules:
         worth = 스트래글러를 옮길 만하다(straggler_evidence). 아니면 category는 두고 hold.
         evicted = 그 작업의 Pod가 쫓겨났다("pod" = 그 Pod의 한도 초과, "node" = 노드 압박). enrich.py가 찾는다.
         rebalanced = 그 작업의 노드를 노드그룹이 재조정 권고로 비우는 중이었다. enrich.py가 찾는다.
-        site_cause = 사이트 신호의 원인(site_evidence()가 정한 값). 없으면 지금까지의 사이트 판정."""
+        site_cause = 사이트 신호의 원인(site_evidence()가 정한 값). 없으면(꺼져 있으면) 지금까지의 사이트 판정."""
         if self.ignored(s):
             return None
         v = self._match(s, oom, evicted, rebalanced, code_error, site_cause) or self.unmatched(s)
@@ -115,7 +115,7 @@ class Rules:
         """사이트 신호의 근거(enrich.py가 읽은 값) → 사건에 넣을 site_evidence. 원인(cause)을 여기서 정한다.
         r = observed_at(읽은 시각) · vpn_tunnels_up · vpn_tunnels_total · instances_running · instances_impaired ·
         aws_observed_at(AWS 조회에 마지막으로 성공한 epoch 초). 못 읽은 값은 None.
-        값이 하나라도 없거나 낡았으면 원인을 정하지 않는다(undetermined → 지금까지의 사이트 판정)."""
+        값이 하나라도 없거나 낡았으면 원인을 정하지 않는다(undetermined → hold)."""
         up, total, running, impaired, aws_at = (r[k] for k in (
             "vpn_tunnels_up", "vpn_tunnels_total", "instances_running", "instances_impaired", "aws_observed_at"))
         fresh = aws_at is not None and r["observed_at"].timestamp() - aws_at <= self.table["site_cause"]["max_evidence_age_seconds"]

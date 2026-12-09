@@ -28,3 +28,21 @@ groups:
         annotations:
           summary: '분류기({{ $labels.pod }})가 job.lifecycle을 못 읽는다 — Pod 종료 신호가 전부 hold로 나간다. 안 돌아오면 분류기 재시작'
           standard: MON-STD-27
+
+      # 사이트 장애의 원인을 가르는 근거(site-evidence-exporter가 AWS에서 읽는 터널 · 인스턴스 상태, docs/classifier.md 10절)가 낡았다.
+      # 분류기는 60초 넘게 낡은 근거를 안 쓰고 원인 미확정(hold)으로 낸다 → 이 상태에서는 진짜 EKS 장애도 자동 대피가 시작되지 않는다.
+      # exporter는 1개다. min = vpn · instances 조회 중 더 오래 실패한 쪽. Pod가 없으면 시계열이 없어 absent로 잡는다.
+      # 2분은 Pod 재시작 · 잠깐의 AWS API 실패에 울리지 않게 둔 여유다(가정)
+      - alert: SiteEvidenceStale
+        expr: |
+          time() - min(site_evidence_last_success_timestamp_seconds{job="site-evidence-exporter"}) > 60
+          or absent(site_evidence_last_success_timestamp_seconds{job="site-evidence-exporter"})
+        for: 2m
+        labels:
+          severity: warning
+          # min() · absent()는 라벨을 결과에 싣지 않는다. 다른 알람과 같게 보이도록 직접 적는다
+          job: site-evidence-exporter
+          cluster: monitoring
+        annotations:
+          summary: 'AWS 상태 조회(site-evidence-exporter)가 실패하고 있거나 지표가 없다 — 사이트 장애의 원인을 못 가려 hold로 나가고 자동 대피가 시작되지 않는다'
+          standard: MON-STD-27
