@@ -26,11 +26,9 @@ spec:
   tolerations:
     - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
     - {key: devoops/spare, operator: Exists, effect: NoSchedule}
-  imagePullSecrets:
-    - name: ghcr-pull
-  containers:
+  containers:   # 이미지는 ECR pull-through 캐시 (노드 역할로 pull, GPU-396)
     - name: gpu-clock
-      image: ghcr.io/devoops-team/dcgm-hostengine:1.8.0
+      image: 947027666399.dkr.ecr.us-east-2.amazonaws.com/ghcr/devoops-team/dcgm-hostengine:1.8.0
       command: ["/bin/sh", "-c"]
       args:
         - |

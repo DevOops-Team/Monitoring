@@ -38,11 +38,9 @@ spec:
         - {key: devoops/spare, operator: Exists, effect: NoSchedule}
         - {key: devoops/faulty, operator: Exists, effect: NoSchedule}                    # relocator가 붙이는 격리 taint
         - {key: node.kubernetes.io/unschedulable, operator: Exists, effect: NoSchedule}  # cordon — 이게 없으면 Pending (kind 확인 12/01)
-      imagePullSecrets:
-        - name: ghcr-pull
-      containers:
+      containers:   # 이미지는 ECR pull-through 캐시 (노드 역할로 pull, GPU-396)
         - name: gpu-check
-          image: ghcr.io/devoops-team/trainer:1.16.0   # 학습 이미지 = PyTorch + CUDA, 학습이 돌던 노드에는 이미 있다
+          image: 947027666399.dkr.ecr.us-east-2.amazonaws.com/ghcr/devoops-team/trainer:1.16.0   # 학습 이미지 = PyTorch + CUDA, 학습이 돌던 노드에는 이미 있다
           env:
             - {name: MIN_RATE, value: "20"}    # T4 정상 32.8회/초, 클럭 300 MHz 제한 6.05회/초 (12/02 실측)
             - {name: SECONDS, value: "20"}

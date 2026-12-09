@@ -413,7 +413,7 @@ EKS는 비용 때문에 켰다 끈다. 그래서 **클러스터 이름을 파일
 | Agent · KSM · OTel 게이트웨이 | CPU 노드 (`workload=system`, t3.large 1대) | GPU 노드는 스팟이라 회수되면 수집이 같이 죽는다. 버퍼는 hostPath |
 | Fluent Bit · node-exporter | 전 노드 | 어떤 taint든 통과 |
 | dcgm-exporter 4.8.4 | GPU 노드 (`devoops/gpu=true`) | 수집 5초. Agent의 `annotated-pods` 잡이 긁는다(`job="annotated-pods"`). 메모리는 내장 엔진일 때 T4에서 약 435MiB(한도 1Gi, 256Mi에서는 OOMKilled 반복) |
-| ↳ 사이드카 `nv-hostengine` (11/20~) | dcgm-exporter Pod 안 | DCGM 엔진(`ghcr.io/devoops-team/dcgm-hostengine`). exporter는 `-r localhost:5555`로 여기에 붙는다. `dcgmi`로 Xid를 주입하려고 뺐다(아래 「장애 주입」 ③). 이미지가 비공개라 `monitoring/ghcr-pull`이 필요하다(IaC가 EKS를 만들 때 넣는다) |
+| ↳ 사이드카 `nv-hostengine` (11/20~) | dcgm-exporter Pod 안 | DCGM 엔진(`ghcr.io/devoops-team/dcgm-hostengine`). exporter는 `-r localhost:5555`로 여기에 붙는다. `dcgmi`로 Xid를 주입하려고 뺐다(아래 「장애 주입」 ③). EKS는 ECR pull-through 캐시 주소(`947027666399.dkr.ecr.us-east-2.amazonaws.com/ghcr/devoops-team/dcgm-hostengine`)로 노드 역할 권한으로 받는다 — `ghcr-pull` 불필요 (GPU-396, IaC GPU-397) |
 | spot-notice-exporter (11/27, GPU-219) | GPU 노드 (`devoops/gpu=true`) | 그 노드 IMDS `spot/instance-action`을 5초마다 읽어 스팟 회수 예고를 :9105로 낸다(`spot_interruption_notice_timestamp_seconds`는 예고가 있을 때만, `spot_notice_imds_ok`는 늘). 스크립트는 ConfigMap(`deploy/eks/spot-notice-exporter/exporter.py`), 이미지는 공개 `python`. 같은 `annotated-pods` 잡. 12/01 실제 EKS에서 IMDS를 읽는 것 확인(`spot_notice_imds_ok` 1, 실제 회수 4건). 재조정 권고(IMDS `events/recommendations/rebalance`)도 읽어 권고가 있는 동안 `spot_rebalance_recommendation_timestamp_seconds`(권고 시각)를 낸다 — 알람은 없고 분류기가 작업 실패의 원인을 가릴 때만 본다(권고 + cordon이면 `infra`) |
 | 학습 Pod의 trainer 지표 (`train_*`, :8000) | 학습 Pod (`training` 네임스페이스) | 같은 `annotated-pods` 잡. 어노테이션은 Backend가 JobSet Pod 템플릿에 붙인다(Backend v1.7.0부터). 우리 쪽 설정은 없다 |
 
@@ -437,7 +437,7 @@ pfSense의 IPsec 인바운드(EKS 172.28.0.0/16 → `172.30.0.35` 9009 · 3100 �
 | 1 | ArgoCD 앱 | 관리 클러스터 `kubectl -n argocd get application \| grep eks-monitoring` | 클러스터마다 하나, Synced · Healthy |
 | 2 | 수집 대상 | `count by (cluster, job) (up{cluster=~"eks-.*"} == 1)` | `prometheus-agent` 1 · `kube-state-metrics` 1 · `otel-gateway` 1 · `fluent-bit` 6 · `node-exporter` 6 · `kubelet` 6 · `cadvisor` 6 |
 | 3 | 이름 주입 | `count(up{cluster="unset"})` | 0 |
-| 4 | dcgm-exporter | `count by (cluster) (DCGM_FI_DEV_GPU_TEMP)` | 클러스터마다 5. 사이드카는 GPU를 못 받아도 「GPU 0개」로 뜨므로 Pod Running이 아니라 이 개수로 본다. 0이면: `kubectl -n monitoring get pods -l app.kubernetes.io/name=dcgm-exporter`(2/2인지) · `ImagePullBackOff`면 `kubectl -n monitoring get secret ghcr-pull` · `logs <Pod> -c nv-hostengine` · `logs <Pod> -c dcgm-exporter`. 못 고치면 사이드카 PR(#172)을 되돌린다 |
+| 4 | dcgm-exporter | `count by (cluster) (DCGM_FI_DEV_GPU_TEMP)` | 클러스터마다 5. 사이드카는 GPU를 못 받아도 「GPU 0개」로 뜨므로 Pod Running이 아니라 이 개수로 본다. 0이면: `kubectl -n monitoring get pods -l app.kubernetes.io/name=dcgm-exporter`(2/2인지) · `ImagePullBackOff`면 `describe pod`의 pull 오류와 `aws ecr validate-pull-through-cache-rule --ecr-repository-prefix ghcr`(GHCR 토큰 만료 여부, IaC docs/ECR-PULL-THROUGH-CACHE.md) · `logs <Pod> -c nv-hostengine` · `logs <Pod> -c dcgm-exporter`. 못 고치면 사이드카 PR(#172)을 되돌린다 |
 | 5 | dcgm 라벨 이름 | `DCGM_FI_DEV_GPU_TEMP{cluster="eks-a"}`의 라벨 | `node` · `UUID`가 있다. 다르면 `classifier/classifier/enrich.py`의 `GPU_METRIC` 조회를 고친다(커널 로그 경로와 DCGM 경로의 중복 제거가 여기에 달렸다) |
 | 6 | 노드 라벨 | `kube_node_labels{cluster="eks-a"}` | `label_topology_kubernetes_io_zone` · `label_node_kubernetes_io_instance_type` |
 | 7 | 커널 로그 | Loki `{k8s_cluster_name="eks-a", service_name="kernel"}` | GPU 노드에서 줄이 온다. 안 오면 AL2023 NVIDIA AMI의 journald 위치(`/var/log/journal`)를 본다 |
