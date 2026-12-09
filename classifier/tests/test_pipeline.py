@@ -1314,15 +1314,28 @@ def test_site_vpn_down_is_hold_with_evidence():
     assert pipe.sites[("eks-a", JOB, GEN)] == (payloads[0]["event_id"], T0, "management_path")
 
 
-def test_site_eks_down_and_undetermined_evacuate():
-    for readings, cause, confidence in ((site_readings(running=0), "eks", 0.9), (site_readings(), "undetermined", 0.7),
-                                        (site_readings(up=0, age=90), "undetermined", 0.7)):
+def test_site_eks_down_evacuates_and_undetermined_holds():
+    """원인을 모르면(애매하거나 근거가 낡음) 대피를 시작하지 않는다."""
+    for readings, cause, action, confidence in ((site_readings(running=0), "eks", "fence_evacuate", 0.9),
+                                                (site_readings(), "undetermined", "hold", 0.5),
+                                                (site_readings(up=0, age=90), "undetermined", "hold", 0.5)):
         pipe, fake, box = evidence_pipe()
         box["site"] = readings
         assert pipe.handle(site(), at(150)) == p.PUBLISHED
         e = fake.sent[0]["payload"]
         assert (e["category"], e["suggested_action"], e["confidence"], e["site_evidence"]["cause"]) == (
-            "site", "fence_evacuate", confidence, cause)
+            "site", action, confidence, cause)
+
+
+def test_site_undetermined_hold_escalates_when_cause_is_known():
+    """AWS에 늦게 반영돼 처음에는 원인을 몰랐다(hold). 알람이 울리는 동안 EKS 장애로 확인되면 fence_evacuate가 나간다."""
+    pipe, fake, box = evidence_pipe()
+    box["site"] = site_readings()
+    assert pipe.handle(site(), at(150)) == p.PUBLISHED
+    box["site"] = site_readings(running=0, now=210)
+    assert pipe.handle(site(), at(210)) == p.PUBLISHED
+    assert [(m["payload"]["suggested_action"], m["payload"]["site_evidence"]["cause"]) for m in fake.sent] == [
+        ("hold", "undetermined"), ("fence_evacuate", "eks")]
 
 
 def test_site_lookup_failure_also_carries_evidence():
@@ -1347,7 +1360,7 @@ def test_site_hold_escalates_when_instances_die():
 
 
 def test_site_stale_evidence_does_not_overturn_hold():
-    """hold를 낸 뒤 AWS 조회가 끊겨 원인을 못 정하게 됐다. 「모르겠다」(= fence_evacuate)가 hold를 뒤집으면 안 된다."""
+    """hold를 낸 뒤 AWS 조회가 끊겨 원인을 못 정하게 됐다. 「모르겠다」도 hold라 다시 내지 않는다."""
     pipe, fake, box = evidence_pipe()
     box["site"] = site_readings(up=0)
     assert pipe.handle(site(), at(150)) == p.PUBLISHED
@@ -1357,13 +1370,14 @@ def test_site_stale_evidence_does_not_overturn_hold():
 
 
 def test_site_evacuate_is_not_overturned_by_later_hold():
-    """터널 DOWN이 AWS에 늦게 반영돼 먼저 fence_evacuate가 나갔다. 뒤늦은 hold는 내지 않는다(중복 제거의 기존 규칙)."""
-    pipe, fake, box = evidence_pipe()
-    box["site"] = site_readings()
-    assert pipe.handle(site(), at(150)) == p.PUBLISHED
-    box["site"] = site_readings(up=0, now=210)
-    assert pipe.handle(site(), at(210)) == p.DUPLICATE
-    assert [m["payload"]["suggested_action"] for m in fake.sent] == ["fence_evacuate"]
+    """EKS 장애로 fence_evacuate를 낸 뒤 근거가 바뀌거나 낡아도, 뒤늦은 hold는 내지 않는다(중복 제거의 기존 규칙)."""
+    for later in (site_readings(up=0, now=210), site_readings(up=0, age=200, now=210)):
+        pipe, fake, box = evidence_pipe()
+        box["site"] = site_readings(running=0)
+        assert pipe.handle(site(), at(150)) == p.PUBLISHED
+        box["site"] = later
+        assert pipe.handle(site(), at(210)) == p.DUPLICATE
+        assert [m["payload"]["suggested_action"] for m in fake.sent] == ["fence_evacuate"]
 
 
 # --- 사이트 정상화 (GPU-220) ---

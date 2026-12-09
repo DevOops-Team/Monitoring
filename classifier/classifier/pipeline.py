@@ -237,11 +237,11 @@ class Pipeline:
     def _site(self, s: Signal, ctx: Context, now: datetime) -> str:
         """작업마다 사건 1건. 조회가 실패하면 job_id 없는 1건(컨트롤러가 HOLD → 사람이 본다).
         근거를 읽었으면(SITE_EVIDENCE) 원인을 정해 싣는다. 알람이 울리는 동안 재전송마다 다시 읽으므로 원인이 달라질 수 있다:
-        조치가 달라지면 재판정으로 나가되(중복 제거), 「모르겠다」가 먼저 낸 판정을 뒤집지는 않는다(_site_known)."""
+        조치가 달라지면 재판정으로 나간다(중복 제거). 「모르겠다」는 hold라서 먼저 낸 판정을 뒤집지 않는다."""
         if ctx.site is not None:
             ctx = replace(ctx, site_evidence=self.rules.site_evidence(ctx.site))
         if ctx.jobs is None:
-            return DUPLICATE if self._site_known(s, ctx, None, None) else self._emit(s, ctx, now)
+            return self._emit(s, ctx, now)
         jobs = [(job, gen) for job, gen in ctx.jobs
                 if gen is None or not (self.lifecycle.intended(job, gen) or (self.lifecycle.latest(job) or 0) > gen)]
         if not jobs:
@@ -249,21 +249,12 @@ class Pipeline:
             return NO_JOBS
         # job.lifecycle을 못 읽으면 위 거르기가 비어 있다 → 취소된 작업을 되살리지 않게 hold (Pod 종료와 같은 기준)
         hold = not self.lifecycle.healthy
-        outcomes = [DUPLICATE if self._site_known(s, ctx, job, gen) else
-                    self._emit(s, replace(ctx, job_id=job, generation=gen, jobs=None), now, hold=hold)
-                    for job, gen in jobs]
+        outcomes = [self._emit(s, replace(ctx, job_id=job, generation=gen, jobs=None), now, hold=hold) for job, gen in jobs]
         # 하나라도 못 냈으면 Alertmanager가 다시 보내게 한다. 이미 낸 작업은 그때 duplicate로 걸러진다
         for outcome in (PUBLISH_FAILED, PUBLISHED):
             if outcome in outcomes:
                 return outcome
         return outcomes[0]
-
-    def _site_known(self, s: Signal, ctx: Context, job: str | None, gen: int | None) -> bool:
-        """같은 끊김으로 이미 원인을 실어 낸 작업인데 이번에는 원인을 못 정했다. 근거가 낡았다는 이유로
-        먼저 낸 hold(VPN 단절)가 fence_evacuate로 뒤집히면 안 된다 → 내지 않는다."""
-        last = self.sites.get((s.cluster, job, gen))
-        return (last is not None and ctx.site_evidence is not None and ctx.site_evidence["cause"] == "undetermined"
-                and abs((s.ts - last[1]).total_seconds()) <= dedup.WINDOW_SECONDS)
 
     def _site_recovered(self, s: Signal, ctx: Context, now: datetime) -> str:
         """끊겼던 클러스터의 지표가 다시 온다. 그 클러스터로 낸 사이트 사건(self.sites)마다 정상화 사건 1건.
