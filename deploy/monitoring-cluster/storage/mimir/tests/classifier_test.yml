@@ -82,3 +82,49 @@ tests:
       - eval_time: 12m
         alertname: ClassifierLifecycleUnhealthy
         exp_alerts: []
+
+  # 4) 조회 성공 시각이 5분에 멈춘다(instances만) → 60초 넘게 낡은 상태가 2분 이어져야 울리고, 다시 성공하면 꺼진다
+  - name: AWS 상태 조회가 계속 실패하면 울린다
+    interval: 15s
+    input_series:
+      - series: 'site_evidence_last_success_timestamp_seconds{job="site-evidence-exporter", cluster="monitoring", api="vpn"}'
+        values: '0+15x80'
+      - series: 'site_evidence_last_success_timestamp_seconds{job="site-evidence-exporter", cluster="monitoring", api="instances"}'
+        values: '0+15x20 300x39 900+15x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: SiteEvidenceStale
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: SiteEvidenceStale
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: SiteEvidenceStale
+        exp_alerts:
+          - exp_labels: {severity: warning, job: site-evidence-exporter, cluster: monitoring}
+            exp_annotations:
+              summary: 'AWS 상태 조회(site-evidence-exporter)가 실패하고 있거나 지표가 없다 — 사이트 장애의 원인을 못 가려 hold로 나가고 자동 대피가 시작되지 않는다'
+              standard: MON-STD-27
+      - eval_time: 16m
+        alertname: SiteEvidenceStale
+        exp_alerts: []
+
+  # 5) exporter Pod가 사라져 시계열이 끊긴다 → 2분 뒤 울린다
+  - name: exporter 지표가 없으면 울린다
+    interval: 15s
+    input_series:
+      - series: 'site_evidence_last_success_timestamp_seconds{job="site-evidence-exporter", cluster="monitoring", api="vpn"}'
+        values: '0+15x20 stale'
+      - series: 'site_evidence_last_success_timestamp_seconds{job="site-evidence-exporter", cluster="monitoring", api="instances"}'
+        values: '0+15x20 stale'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: SiteEvidenceStale
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: SiteEvidenceStale
+        exp_alerts:
+          - exp_labels: {severity: warning, job: site-evidence-exporter, cluster: monitoring}
+            exp_annotations:
+              summary: 'AWS 상태 조회(site-evidence-exporter)가 실패하고 있거나 지표가 없다 — 사이트 장애의 원인을 못 가려 hold로 나가고 자동 대피가 시작되지 않는다'
+              standard: MON-STD-27
