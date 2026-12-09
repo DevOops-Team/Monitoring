@@ -40,7 +40,8 @@ spec:
         - {key: node.kubernetes.io/unschedulable, operator: Exists, effect: NoSchedule}  # cordon — 이게 없으면 Pending (kind 확인 12/01)
       containers:   # 이미지는 ECR pull-through 캐시 (노드 역할로 pull, GPU-396)
         - name: gpu-check
-          image: 947027666399.dkr.ecr.us-east-2.amazonaws.com/ghcr/devoops-team/trainer:1.16.0   # 학습 이미지 = PyTorch + CUDA, 학습이 돌던 노드에는 이미 있다
+          image: 947027666399.dkr.ecr.us-east-2.amazonaws.com/ghcr/devoops-team/trainer:1.26.0@sha256:ffc8a1b1ce112455906df03faada30c18f709f8c4f4db7516ac6063e9acd2302   # 학습 이미지 = PyTorch + CUDA, 학습이 돌던 노드에는 이미 있다
+          # ↑ 학습 Pod와 같은 이미지여야 노드에 이미 있다: Gitops onprem/platform/backend/overlays/onprem의 trainer 버전 · digest와 맞춘다 (GPU-401)
           env:
             - {name: MIN_RATE, value: "20"}    # T4 정상 32.8회/초, 클럭 300 MHz 제한 6.05회/초 (12/02 실측)
             - {name: SECONDS, value: "20"}

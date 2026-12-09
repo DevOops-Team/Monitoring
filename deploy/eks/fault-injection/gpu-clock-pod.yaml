@@ -28,7 +28,7 @@ spec:
     - {key: devoops/spare, operator: Exists, effect: NoSchedule}
   containers:   # 이미지는 ECR pull-through 캐시 (노드 역할로 pull, GPU-396)
     - name: gpu-clock
-      image: 947027666399.dkr.ecr.us-east-2.amazonaws.com/ghcr/devoops-team/dcgm-hostengine:1.8.0
+      image: 947027666399.dkr.ecr.us-east-2.amazonaws.com/ghcr/devoops-team/dcgm-hostengine:1.8.0@sha256:2026e81001f00cb68602bff2b488edad9bcb7b8ee229d627e4ab0e384cfa08f1
       command: ["/bin/sh", "-c"]
       args:
         - |
