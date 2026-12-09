@@ -117,7 +117,7 @@ Alertmanager 웹훅 ─▶ signals ─▶ enrich ─▶ intended ─▶ rules �
 | signal | 조건 | category | suggested_action | confidence | 근거 |
 |---|---|---|---|---|---|
 | `spot` | 회수 예고 | `infra` | `evacuate_preemptive` | 1.0 | ADR-36. 예시 05. 작업은 **예고 시각에 그 노드에서 Running인 Pod**로 찾는다. 노드 소실처럼 직전 5분을 보면 방금 끝난 작업의 Pod까지 잡혀 작업이 둘로 보이고 `job_id` 없는 사건이 나간다(12/07 실제 회수: 4분 전 정지된 작업이 같이 잡혀 컨트롤러가 `job_identity_unresolved`로 HOLD, 예고 2분을 못 씀 — GPU-219) |
-| `site` | 클러스터 수집 끊김 | `site` | `fence_evacuate` | 0.7 | **그때 돌던 작업마다 1건**(컨트롤러가 사건 1건 = 작업 1개로 대피). `job.lifecycle`로 펜싱 · 중단 · 옛 세대인 작업은 뺀다(못 읽으면 작업마다 `hold`). VPN 단절과 구분은 10절(GPU-220, 기본 꺼짐)을 켜면 분류기가 하고, 꺼져 있으면 컨트롤러가 한다(fault-event.md 4절). 예시 06. `node` · `gpu_uuid`는 null |
+| `site` | 클러스터 수집 끊김 | `site` | `fence_evacuate` | 0.7 | **그때 돌던 작업마다 1건**(컨트롤러가 사건 1건 = 작업 1개로 대피). `job.lifecycle`로 펜싱 · 중단 · 옛 세대인 작업은 뺀다(못 읽으면 작업마다 `hold`). VPN 단절과 구분은 10절(GPU-220, 운영은 12/09부터 켜짐)대로 분류기가 한다. 꺼져 있으면 이 행 그대로이고 구분은 컨트롤러가 한다(fault-event.md 4절). 예시 06. `node` · `gpu_uuid`는 null |
 | `node_lost` | GPU 노드가 NotReady · 삭제(클러스터 지표는 계속 옴) | `infra` | `isolate_migrate` | 0.8 | **노드마다 1건, 그 노드에서 돌던 작업만**. 같은 작업의 다른 노드도 사라지면 노드마다 나가고 둘째 건부터는 컨트롤러가 이미 복구 중이라 닫는다. 자리가 없으면 디스패처가 다른 클러스터로(ADR-38). `job.lifecycle`로 펜싱 · 중단 · 옛 세대인 작업은 뺀다(못 읽으면 `hold`). 예시 10 |
 | `straggler` | 한 랭크가 3분째 느리고, 옮기는 편이 이득 | `straggler` | `evacuate_preemptive` | 0.75 | ADR-37 · GPU-296. **작업 · 세대 · 노드마다 1건**(알람은 느린 동안 1분마다 다시 오지만 이득을 계산해 낸 뒤에는 남은 스텝이 줄어 판정이 달라져도 다시 내지 않는다 — 옮기는 중에 `hold`로 뒤집히면 안 되고, 이득은 처음 판정할 때가 가장 크다). **다시 내기(2026-12-03)**: 이 사건을 낸 뒤 10분이 지나도 같은 세대 · 노드의 알람이 오고 다시 계산해도 옮길 만하면 새 사건으로 다시 낸다(10분 간격, 2번까지 = 최대 3건. `pipeline.py` `STRAGGLER_AGAIN_AFTER` · `STRAGGLER_AGAIN_MAX`). 복구가 HOLD로 끝나 이전이 없었던 노드를 다시 알리기 위한 것이다(12/03 주입 3회). 다시 낸 사건은 `ts` = 다시 낸 시각이라 `dedup_key` · `event_id`가 새로 생기고(`fault.detected`), `duration_seconds`는 느려지기 시작한 때부터 그대로 센다. 그때 옮길 만하지 않으면 안 내고, 아래 `hold` 사건은 다시 내지 않는다. 분류기는 복구 결과를 읽지 않고 시간만 본다. 조건(`rules.yaml` `straggler`): 지속 = 지금 − `event_ts` ≥ 180초(2026-12-02에 600초에서 줄임) **이고** 손해 = 남은 스텝 × (느린 step 시간 − 정상 step 시간) ≥ 2 × C. 느린 step 시간은 느려진 뒤 구간만(1 ~ 5분), 정상 step 시간은 느려지기 1분 전의 5분 평균으로 잰다 — 정상 구간 기록이 없으면(학습 시작부터 느림 · 워밍업 직후) 이득을 못 구해 `hold`다. C(이전 비용 300초, 2026-12-01 실측 뒤 900초에서 낮춤). `straggler_evidence` = `duration_seconds` · `cause_node`(= 사건 `node`) · `estimated_gain_seconds`(손해 − C). 남은 스텝 = `job.progress`의 `total_steps − step`, step 시간은 1절 표. 펜싱 · 중단 · 옛 세대는 버린다. 옮길 자리 · 작업당 1회 · 정책 스위치는 컨트롤러가 본다(지금 스위치는 꺼져 있어 전부 HOLD). 예시 07 |
 | `straggler` | 느리지만 위 조건 미달 | `straggler` | `hold` | 0.75 | 증거는 그대로 싣는다(HOLD 이유 확인용). 예시 09 |
@@ -480,7 +480,7 @@ payload 공통 필드: `request_id` · `source_event_id` · `action`(`recheck_fa
 
 ## 10. 사이트 신호의 원인 구분과 정상화 (2026-12-08, GPU-220)
 
-**상태: 코드는 들어 있고 꺼져 있다.** 한송이 요청(12/08)으로 만들었고, 사건 계약(`docs/fault-event.md` 2.2절)은 한송이 · 김현수 확인 전이다. 꺼져 있으면 사이트 사건은 3.3절 표 그대로다.
+**상태: 운영에서 켜져 있다(2026-12-09 14:38, Gitops `monitoring/onprem/classifier`).** 한송이 요청(12/08)으로 만들었고, 사건 계약(`docs/fault-event.md` 2.2절)은 한송이(12/09) · 김현수(12/08)가 확인했다. 실제 사이트 장애 · VPN 단절로는 아직 돌려 보지 못했다(아래 「확인 필요」). 코드 기본값은 꺼짐이고, 꺼져 있으면 사이트 사건은 3.3절 표 그대로다.
 
 **왜.** `FailoverSiteDown`은 「그 EKS의 Agent 지표가 2분 끊김」 하나만 본다. VPN이 끊겨도 EKS가 죽어도 같은 신호라, 지금까지는 둘 다 `site` · `fence_evacuate`로 내고 컨트롤러가 하트비트로 대신 갈랐다. 하트비트는 사이드카 생존 근거일 뿐이라 그것만으로는 어느 쪽인지 확정할 수 없고, 연결이 돌아와도 HOLD를 닫을 근거가 없다.
 
@@ -513,12 +513,12 @@ payload 공통 필드: `request_id` · `source_event_id` · `action`(`recheck_fa
 - 낸 사이트 사건의 기억은 재시작 때 `gpu.fault`에서 되살린다(7절, 최근 1시간). **1시간 넘게 끊긴 사이에 대장이 바뀌면 그 사건의 정상화는 나가지 않는다.**
 - 일부러 끈 EKS를 다시 켠 경우처럼 낸 사건이 없으면 버린다(`outcome="no_jobs"`).
 
-**켜는 법.** 둘을 같이 켠다(Gitops `monitoring/onprem/classifier`). 하나만 켜면: `SITE_EVIDENCE`만 = 원인은 나가고 정상화는 안 나감, `site_recovered`만 = 아무것도 안 나감.
+**켜고 끄는 법.** 둘을 같이 켜고 같이 끈다(Gitops `monitoring/onprem/classifier`). 하나만 켜면: `SITE_EVIDENCE`만 = 원인은 나가고 정상화는 안 나감, `site_recovered`만 = 아무것도 안 나감.
 
 - env `SITE_EVIDENCE=true` — 사이트 신호에 근거를 읽어 원인을 나눠 낸다
 - `ENABLED_SIGNALS`에 `site_recovered` — Alertmanager 라우트에는 이미 있다(`values/alertmanager.yaml`)
 
-켜기 전에: exporter 지표가 Mimir에 있어야 하고(없으면 전부 `undetermined` = `hold`라 사이트 자동 대피가 멈춘다), 받는 쪽 확인이 끝나야 한다(절차는 `deploy/README.md` 「분류기」).
+켜져 있는 동안 exporter 지표가 Mimir에 있어야 한다(없으면 전부 `undetermined` = `hold`라 사이트 자동 대피가 멈춘다). 켜진 것은 분류기 시작 로그 `startup`의 `site_evidence: true`와 `signals`의 `site_recovered`로 확인한다(`deploy/README.md` 「분류기」).
 
 **한계.**
 
@@ -530,6 +530,6 @@ payload 공통 필드: `request_id` · `source_event_id` · `action`(`recheck_fa
 **확인 필요**
 
 - [x] (한송이) 계약 확인 — 2026-12-09: `undetermined`는 `hold` · 정상화는 `none` 사건으로 받되 기록만(`IGNORED`, HOLD를 풀지 않는다) · 칸 이름 그대로 (`docs/fault-event.md` 5절)
-- [ ] (김현수) 수집기가 `site_evidence`를 저장하는지 · 정상화 사건이 장애 집계에 새 건으로 안 잡히는지
-- [ ] (박기현) IaC 역할 `devoops-prod-onprem-site-evidence` apply · 인증서 발급 → exporter 등록(`storage/kustomization.yaml` · Agent scrape 잡)
+- [x] (김현수) 수집기가 `site_evidence`를 저장하는지 · 정상화 사건이 장애 집계에 새 건으로 안 잡히는지 — 2026-12-08: 수집기는 거부 없이 저장, 정상화 사건은 Data 022로 장애 집계에서 뺐다(운영 DB 적용). 켠 뒤 첫 사건에서 뷰를 다시 본다
+- [x] (박기현) IaC 역할 `devoops-prod-onprem-site-evidence` apply · 인증서 발급 → exporter 등록(`storage/kustomization.yaml` · Agent scrape 잡) — 2026-12-08: v1.74.0에서 exporter가 떠서 지표 4종이 Mimir에 들어온다
 - [ ] (나) 실제 확인 2건: 인스턴스 종료 방식 사이트 장애 → `eks` / VPN 단절 → `management_path` · `hold` → 복구 뒤 정상화. 터널 DOWN 반영 지연 측정

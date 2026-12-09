@@ -44,7 +44,7 @@
 | `suggested_action` | enum | 아래 3절 8개 |
 | `straggler_evidence` | 객체 (선택) | 스트래글러 판정 근거. `category: straggler`일 때만 넣는다. `duration_seconds`(느린 상태가 이어진 시간) · `cause_node`(원인 노드, **이벤트의 `node`와 같은 값** — 스키마로는 못 막아서 분류기 테스트로 검증) · `estimated_gain_seconds`(순절감 = 그대로 둘 때 손해 − 이전 비용 C, 음수 가능). 시간은 전부 **정수 초**. 필드 이름은 컨트롤러 FSDP-002와 같다 |
 | `recheck_request_id` · `source_event_id` | 문자열 (선택, 둘이 항상 같이) | **HOLD 증거 재조회로 낸 사건에만 있다**(2026-12-07 GPU-365, 한송이 확인). 운영자가 Admin에서 HOLD 사건의 증거 재조회를 요청하면(`recovery.evidence_recheck_requested`, `action: recheck_fault`) 분류기가 그 작업 · 세대의 실패를 다시 조사해 새 사건을 낸다. `recheck_request_id` = 그 요청의 `request_id`, `source_event_id` = 요청이 가리킨 원본 사건의 ID(`gpu.fault`의 `event_id`일 수도, `job.failed`의 ID일 수도 있다). **추적용이다.** 다른 필드의 뜻과 컨트롤러의 판단은 알람으로 낸 사건과 같다. 알람으로 낸 사건에는 두 필드가 없다(null로도 보내지 않는다) — `docs/classifier.md` 9절 |
-| `site_evidence` | 객체 (선택) | **사이트 사건의 원인 근거와 정상화 표시**(2026-12-08 GPU-220, 한송이 요청 — 계약 확인 전 · 분류기 기본 꺼짐). `source: site`일 때만 넣는다. 뜻과 값은 2.2절 |
+| `site_evidence` | 객체 (선택) | **사이트 사건의 원인 근거와 정상화 표시**(2026-12-08 GPU-220, 한송이 요청 — 12/09 계약 확정 · 운영 분류기에서 켜짐). `source: site`일 때만 넣는다. 뜻과 값은 2.2절 |
 
 스키마가 강제하는 규칙 두 개:
 
@@ -91,7 +91,7 @@
 
 ### 2.2 사이트 사건의 원인 구분과 정상화 (`site_evidence`, 2026-12-08 GPU-220)
 
-**상태: 제안 — 한송이 · 김현수 확인 전. 분류기에서 기본 꺼짐(`SITE_EVIDENCE` · `site_recovered`). 꺼져 있으면 사이트 사건은 이 절이 없던 때와 같다.**
+**상태: 확정(한송이 2026-12-09 · 김현수 2026-12-08), 운영 분류기에서 켜짐(2026-12-09, `SITE_EVIDENCE` · `site_recovered`). 실제 사이트 장애 · VPN 단절로는 아직 확인 전이다. 꺼져 있으면 사이트 사건은 이 절이 없던 때와 같다.**
 
 EKS 지표가 2분 끊기면 분류기는 VPN이 끊긴 것인지 EKS가 죽은 것인지 모른 채 `site` · `fence_evacuate`를 냈다. 이제 VPN을 안 타는 길(AWS EC2 API, 모니터링 클러스터의 `site-evidence-exporter`)로 본 터널 · 인스턴스 상태를 근거로 싣고 원인을 나눈다.
 
@@ -176,7 +176,7 @@ RelocationRequest `action`은 `restartInPlace` · `moveToSpare` · `evacuateClus
 | GPU 노드가 사라졌다(`source: node`) | `isolate_migrate` | `RETRY_GROUP`으로 바꿔 노드 고정 없는 `restartInPlace`를 요청한다(격리 없음). `node`가 비면 `hold` (3.1절, 2026-11-27) |
 | 이 Job이 이미 복구 중이다 | 무엇이든 | 무시 (중복 처리 방지) |
 | VPN 단절인지 AZ 장애인지 아직 모른다 | `fence_evacuate` | `hold` 후 VPN 터널을 우회하는 별도 경로(DynamoDB `heartbeat_at` · progress 갱신, EC2 상태 조회)를 보고 결정. 워커는 프라이빗 서브넷이라 공인망에서 직접 probe할 수 없다. 이 경로도 pfSense · 회선은 VPN과 공유하므로, 조회 자체가 실패하면 하트비트가 멈춘 것으로 보지 않고 `hold`를 유지한다 (MON-STD-18) |
-| 분류기가 원인을 나눠 보냈다(`site_evidence.cause`, 2.2절 — 켜진 뒤) | `hold`(`management_path` · `undetermined`) / `fence_evacuate`(`eks`) | 위 행의 하트비트 확인은 잘못된 대피를 막는 안전장치로 그대로 둔다. 분류 결과를 받아도 현재 작업 · 세대 · 권한과 옛 실행 종료 증거를 검증한다(한송이 2026-12-08). `source: site` · `network` · `hold` 조합은 거부 없이 받는다(`collector_healthy: false`면 HOLD 사유는 `collector_unhealthy`로 기록된다). 정상화(`none`) 사건은 기록하고 `IGNORED`로 닫는다 — `recovers_event_id`로 기존 HOLD를 풀지는 않는다(한송이 2026-12-09) |
+| 분류기가 원인을 나눠 보냈다(`site_evidence.cause`, 2.2절 — 2026-12-09부터 켜짐) | `hold`(`management_path` · `undetermined`) / `fence_evacuate`(`eks`) | 위 행의 하트비트 확인은 잘못된 대피를 막는 안전장치로 그대로 둔다. 분류 결과를 받아도 현재 작업 · 세대 · 권한과 옛 실행 종료 증거를 검증한다(한송이 2026-12-08). `source: site` · `network` · `hold` 조합은 거부 없이 받는다(`collector_healthy: false`면 HOLD 사유는 `collector_unhealthy`로 기록된다). 정상화(`none`) 사건은 기록하고 `IGNORED`로 닫는다 — `recovers_event_id`로 기존 HOLD를 풀지는 않는다(한송이 2026-12-09) |
 | 자동 복구를 3번(확정, 한송이 2026-11-26) 다 쓴 뒤 또 같은 에러 | `restart_in_place` | 4번째 요청은 `REJECTED`로 닫는다. 횟수는 컨트롤러만 센다(분류기는 반복이어도 `restart_in_place` 그대로 보낸다). **횟수 초기화**(2026-12-01 GPU-308, K8s `recovery-controller/docs/contracts.md`): 새 세대의 승인 step이 「재개한 step + 체크포인트 간격」 이상이 되면 세대당 한 번 0으로 되돌린다. 간격은 Backend가 `job.submitted`에 싣는 `checkpoint_every_steps`(Backend 1.18.0, 12/01 16:24 뒤 제출분부터)라 그 전에 낸 작업은 초기화되지 않는다. 12/01 17:14 실제 초기화 확인(재개 step 200 → 승인 step 300에서 `retry_count` 1 → 0, 같은 노트 7절) |
 | 스트래글러인데 옮길 자리가 없거나 이미 한 번 옮겼다 | `evacuate_preemptive` | `hold` (3.1절. 용량 조회 실패도 `hold`) |
 | 스팟 회수 예고인데 `job_id` · `generation` · `node` 중 빈 것이 있다 | `evacuate_preemptive` | `hold` (3.1절) |
