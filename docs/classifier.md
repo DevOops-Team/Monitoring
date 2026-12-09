@@ -499,11 +499,11 @@ payload 공통 필드: `request_id` · `source_event_id` · `action`(`recheck_fa
 |---|---|---|---|
 | 전부 DOWN | 1대 이상 | `management_path` | `network` · `hold` · 0.8 |
 | 1개 이상 UP | 0대 | `eks` | `site` · `fence_evacuate` · 0.9 |
-| 그 밖 | | `undetermined` | `site` · `fence_evacuate` · 0.7 (3.3절 그대로) |
+| 그 밖 | | `undetermined` | `site` · `hold` · 0.5 — 원인을 모르면 자동 대피를 시작하지 않는다(한송이 2026-12-09) |
 | 값이 하나라도 없거나, 조회 성공 시각이 60초 넘게 낡음 | | `undetermined` | 위와 같음 |
 
 - 작업마다 1건, `job.lifecycle` 거르기, 못 읽으면 `hold`는 3.3절과 같다. 사건에 `site_evidence`(원인과 그때의 값)가 실린다.
-- **알람이 울리는 동안 재전송(1분)마다 근거를 다시 읽는다.** 조치가 달라지면 중복 제거의 재판정 규칙대로 같은 `dedup_key` · 새 `event_id`로 나간다: `hold`(VPN 단절) 뒤 인스턴스가 죽으면 `fence_evacuate`. 반대 방향은 안 나간다 — `hold`는 먼저 낸 조치를 뒤집지 않고(기존 규칙), 원인을 냈던 작업에 뒤늦게 온 `undetermined`도 내지 않는다(`pipeline.py` `_site_known`: 근거가 낡았다는 이유로 `hold`가 `fence_evacuate`로 뒤집히면 안 된다).
+- **알람이 울리는 동안 재전송(1분)마다 근거를 다시 읽는다.** 조치가 달라지면 중복 제거의 재판정 규칙대로 같은 `dedup_key` · 새 `event_id`로 나간다: `hold`(VPN 단절 · 원인 미확정) 뒤 EKS 장애로 확인되면 `fence_evacuate`. 반대 방향은 안 나간다 — `hold`는 먼저 낸 조치를 뒤집지 않는다(기존 규칙). 원인 미확정도 `hold`라서, 근거가 낡았다는 이유로 먼저 낸 판정이 뒤집히지 않는다.
 - 온프레 인터넷이 끊긴 경우는 알람 룰이 억제해 사건이 없다(지금과 같음). AWS 조회도 같은 회선을 쓰므로 그때는 근거도 못 읽는다.
 
 **정상화.** 룰 두 개(`failover.yml`): 기록 룰 `failover:site_unreachable`이 「지금 2분째 안 보이는 EKS」를 그때그때 남기고(회선이 돌아오면 Agent가 밀린 샘플을 채워 넣어, 나중에 `up`을 조회하면 빈칸이 없다), `FailoverSiteRecovered`(`signal: site_recovered`)가 「최근 10분 안에 끊겼고 지금 1분에 샘플 3개 이상」일 때 울린다. 분류기는 그 클러스터로 낸 사이트 사건(`site_evidence`를 실은 것)마다 정상화 사건 1건을 낸다: `site` · `none`, `site_evidence.state: recovered` · `recovers_event_id` · `job_running`.
@@ -518,18 +518,18 @@ payload 공통 필드: `request_id` · `source_event_id` · `action`(`recheck_fa
 - env `SITE_EVIDENCE=true` — 사이트 신호에 근거를 읽어 원인을 나눠 낸다
 - `ENABLED_SIGNALS`에 `site_recovered` — Alertmanager 라우트에는 이미 있다(`values/alertmanager.yaml`)
 
-켜기 전에: exporter 지표가 Mimir에 있어야 하고(없으면 전부 `undetermined` = 꺼진 것과 같은 조치), 받는 쪽 확인이 끝나야 한다(절차는 `deploy/README.md` 「분류기」).
+켜기 전에: exporter 지표가 Mimir에 있어야 하고(없으면 전부 `undetermined` = `hold`라 사이트 자동 대피가 멈춘다), 받는 쪽 확인이 끝나야 한다(절차는 `deploy/README.md` 「분류기」).
 
 **한계.**
 
-- AWS가 터널 DOWN을 반영하는 지연을 모른다. 감지(약 135초)보다 늦으면 VPN 단절도 첫 사건이 `undetermined` · `fence_evacuate`로 나가고, 뒤늦은 `hold`는 나가지 않는다. 실제 VPN 단절 주입(`deploy/README.md` ⑬)으로 재고, 늦으면 첫 판정을 한 주기 기다리게 한다.
+- AWS가 터널 DOWN을 반영하는 지연을 모른다. 감지(약 135초)보다 늦어도 조치는 같다: 첫 사건이 `undetermined` · `hold`로 나가고, 뒤에 VPN 단절로 확인돼도 같은 `hold`라 다시 나가지 않는다(사건의 `cause`는 `undetermined`로 남는다). 반대로 EKS 장애에서 AWS 반영이 늦으면 대피가 그만큼(재전송 1분 단위) 늦어진다. 실제 주입(`deploy/README.md` ⑬)으로 지연을 잰다.
 - 인스턴스가 살아 있다는 것은 학습이 돈다는 근거가 아니다. `management_path`는 「대피하지 말 것」까지만 말한다.
 - 알람이 꺼진 뒤(끊긴 지 약 10분, 또는 펜싱)의 변화는 사건으로 나가지 않는다.
-- exporter는 1개이고 고장 알람이 없다. 죽으면 근거가 낡아 전부 `undetermined`로 나간다(조치는 꺼진 것과 같다).
+- exporter는 1개다. 죽으면 근거가 낡아 전부 `undetermined` · `hold`로 나가 **진짜 EKS 장애도 자동 대피가 시작되지 않는다.** 사람용 알람 `SiteEvidenceStale`(조회가 60초 넘게 실패한 상태 2분 · 지표 없음, `rules/classifier.yml`)이 알린다. 전체 장애 시험 전에 이 알람이 꺼져 있는지 본다.
 
 **확인 필요**
 
-- [ ] (한송이) 계약 확인: `undetermined`를 `fence_evacuate`로 받을지 `hold`로 받을지 · 정상화를 `gpu.fault`의 `none` 사건으로 받을지 · 칸 이름
+- [x] (한송이) 계약 확인 — 2026-12-09: `undetermined`는 `hold` · 정상화는 `none` 사건으로 받되 기록만(`IGNORED`, HOLD를 풀지 않는다) · 칸 이름 그대로 (`docs/fault-event.md` 5절)
 - [ ] (김현수) 수집기가 `site_evidence`를 저장하는지 · 정상화 사건이 장애 집계에 새 건으로 안 잡히는지
 - [ ] (박기현) IaC 역할 `devoops-prod-onprem-site-evidence` apply · 인증서 발급 → exporter 등록(`storage/kustomization.yaml` · Agent scrape 잡)
 - [ ] (나) 실제 확인 2건: 인스턴스 종료 방식 사이트 장애 → `eks` / VPN 단절 → `management_path` · `hold` → 복구 뒤 정상화. 터널 DOWN 반영 지연 측정

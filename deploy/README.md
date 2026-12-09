@@ -984,7 +984,7 @@ curl -sG http://172.30.0.35:9009/prometheus/api/v1/query_range --data-urlencode 
 
 기대: T0 + 약 2분 15초에 `FailoverSiteDown` → 작업마다 `network` · `hold`, `site_evidence.cause: management_path`(터널 0 · 인스턴스 정상). 컨트롤러는 대피하지 않는다. 터널을 되살리면 지표가 돌아온 뒤 약 1분에 `FailoverSiteRecovered` → 작업마다 `site` · `none`, `site_evidence.state: recovered` · `job_running: true`.
 
-볼 것: ① 터널 DOWN 반영 지연이 135초보다 짧은가(길면 첫 사건이 `undetermined` · `fence_evacuate`로 나간다 → 그 자리에서 멈추고 터널을 되살린다) ② 컨트롤러가 `hold`를 어떻게 처리하는가(DynamoDB 복구 기록) ③ 정상화 사건 뒤 HOLD가 닫히는가 ④ 끊긴 동안 학습이 계속 돌았는가(되살린 뒤 step). 확인 명령: `kubectl -n monitoring logs deploy/classifier --since=15m | grep -E 'site|published'`.
+볼 것: ① 터널 DOWN 반영 지연이 135초보다 짧은가(길면 첫 사건의 `cause`가 `undetermined`다. 조치는 똑같이 `hold`) ② 컨트롤러가 `hold`를 어떻게 처리하는가(DynamoDB 복구 기록) ③ 정상화 사건이 컨트롤러에 `IGNORED`로 기록되는가(HOLD는 정상화 사건으로 풀리지 않는다, 한송이 2026-12-09) ④ 끊긴 동안 학습이 계속 돌았는가(되살린 뒤 step). 확인 명령: `kubectl -n monitoring logs deploy/classifier --since=15m | grep -E 'site|published'`.
 
 ### HOLD가 나면
 
