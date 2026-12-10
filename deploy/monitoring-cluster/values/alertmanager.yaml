@@ -35,7 +35,7 @@ resources:
 configmapReload:
   enabled: false
 
-# 라우팅: Watchdog → healthchecks.io (데드맨), RecoveryHold · RecoveryRejected → Slack(해결 알림 없음), 나머지 → Slack #alerts-gpu
+# 라우팅: Watchdog → healthchecks.io (데드맨), RecoveryHold · RecoveryRejected · CollectorEventRejects → Slack(해결 알림 없음), 나머지 → Slack #alerts-gpu
 # 분류기용 원인 알람(pipeline=failover)은 Slack으로 보내지 않는다. Xid · Pod 종료는 분류기 웹훅으로, 사이트는 아직 받는 곳 없는 수신자로
 config:
   global:
@@ -76,6 +76,11 @@ config:
       - matchers: ['alertname =~ "RecoveryHold|RecoveryRejected"']
         receiver: slack-event
         group_by: [alertname, cluster, job_id, reason]
+      # 수집기 거부 사건(Grafana 관리 알림, GPU-407)도 "일어난 사건"이라 resolved 없이. 토픽별로 묶고 30분마다만 다시 알림
+      - matchers: ["alertname = CollectorEventRejects"]
+        receiver: slack-event
+        group_by: [alertname, topic]
+        repeat_interval: 30m
   receivers:
     - name: classifier
       webhook_configs:
@@ -94,7 +99,7 @@ config:
       slack_configs:
         - channel: "#alerts-gpu"
           send_resolved: false
-          title: '{{ if eq .CommonLabels.alertname "RecoveryRejected" }}자동 복구 거절{{ else }}자동 복구 보류{{ end }}'
+          title: '{{ if eq .CommonLabels.alertname "RecoveryRejected" }}자동 복구 거절{{ else if eq .CommonLabels.alertname "CollectorEventRejects" }}수집기 사건 거부{{ else }}자동 복구 보류{{ end }}'
           text: >-
             {{ range .Alerts }}• {{ .Annotations.summary }}{{ "\n" }}{{ end }}
     - name: deadman

@@ -97,6 +97,8 @@ datasources:
         url: http://alertmanager.monitoring.svc.cluster.local:9093
         jsonData:
           implementation: prometheus
+          # Grafana 관리 알림(아래 alerting:)도 이 Alertmanager로 보낸다 → CollectorEventRejects route(slack-event, 해결 알림 없음)를 탄다 (GPU-407)
+          handleGrafanaManagedAlerts: true
         editable: false
       - name: Loki
         uid: loki
@@ -127,3 +129,60 @@ datasources:
         secureJsonData:
           password: ${PG_RO_PASSWORD}
         editable: false
+
+# Grafana 관리 알림 (GPU-407). Mimir 룰로 못 보는 것(데이터 DB 안의 값)만 여기 둔다.
+# 발화하면 위 Alertmanager 데이터소스(handleGrafanaManagedAlerts)로 넘어가 slack-event 수신자(해결 알림 없음 · 토픽별 · 30분 반복)로 간다.
+alerting:
+  rules.yaml:
+    apiVersion: 1
+    groups:
+      - orgId: 1
+        name: data-collector
+        folder: 데이터
+        interval: 1m
+        rules:
+          # 수집기가 형식 오류로 거부한 Kafka 사건(data.event_rejects). 거부되면 사건이 DB에 안 들어가
+          # 장애 지표에서 빠지거나(gpu.fault · job.lifecycle) HOLD 화면이 "최신 상태 확인 불가"로만 보인다(recovery.state)
+          - uid: data-collector-event-rejects
+            title: CollectorEventRejects
+            condition: C
+            data:
+              - refId: A
+                relativeTimeRange: {from: 600, to: 0}
+                datasourceUid: postgres          # 데이터 DB, 계정 grafana_ro (data.event_rejects SELECT 있음)
+                model:
+                  refId: A
+                  editorMode: code
+                  format: table
+                  rawQuery: true
+                  # 토픽별 1줄 → 토픽마다 알림 1건 (라벨 topic)
+                  rawSql: >-
+                    SELECT topic, count(*)::float AS rejects
+                    FROM data.event_rejects
+                    WHERE received_at > now() - interval '5 minutes'
+                    GROUP BY topic
+              - refId: B
+                datasourceUid: __expr__
+                model: {refId: B, type: reduce, expression: A, reducer: last}
+              - refId: C
+                datasourceUid: __expr__
+                model:
+                  refId: C
+                  type: threshold
+                  expression: B
+                  conditions:
+                    - evaluator: {type: gt, params: [0]}
+            noDataState: OK                      # 거부 0건이면 행이 없다 = 정상
+            execErrState: OK                     # DB가 죽으면 PostgresDown이 이미 울린다 → DatasourceError 중복 방지
+            for: 0s
+            labels:
+              part: data
+              severity: warning
+            annotations:
+              # 차트가 alerting: 값을 Helm tpl로 먼저 풀므로 Grafana 템플릿은 {{ ` ` }}로 감싼다
+              summary: '수집기 거부 사건 {{ `{{ $labels.topic }}` }} {{ `{{ $values.B }}` }}건 (최근 5분) — 형식이 계약과 다름'
+              description: >-
+                data.event_rejects에 쌓임. 이유 확인:
+                SELECT topic, left(error, 160), count(*), max(received_at) FROM data.event_rejects
+                WHERE received_at > now() - interval '30 minutes' GROUP BY 1, 2 ORDER BY 3 DESC;
+                원문은 raw(bytea). 보낸 쪽(컨트롤러 · 분류기 · 감시기 등)의 필드 형식 변경을 먼저 본다 (데이터 김현수)
