@@ -97,7 +97,7 @@ datasources:
         url: http://alertmanager.monitoring.svc.cluster.local:9093
         jsonData:
           implementation: prometheus
-          # Grafana 관리 알림(아래 alerting:)도 이 Alertmanager로 보낸다 → 기존 route(기본 수신자 slack)를 그대로 탄다 (GPU-407)
+          # Grafana 관리 알림(아래 alerting:)도 이 Alertmanager로 보낸다 → CollectorEventRejects route(slack-event, 해결 알림 없음)를 탄다 (GPU-407)
           handleGrafanaManagedAlerts: true
         editable: false
       - name: Loki
@@ -131,7 +131,7 @@ datasources:
         editable: false
 
 # Grafana 관리 알림 (GPU-407). Mimir 룰로 못 보는 것(데이터 DB 안의 값)만 여기 둔다.
-# 발화하면 위 Alertmanager 데이터소스(handleGrafanaManagedAlerts)로 넘어가 기존 route(기본 수신자 slack)로 간다.
+# 발화하면 위 Alertmanager 데이터소스(handleGrafanaManagedAlerts)로 넘어가 slack-event 수신자(해결 알림 없음 · 토픽별 · 30분 반복)로 간다.
 alerting:
   rules.yaml:
     apiVersion: 1
@@ -173,13 +173,14 @@ alerting:
                   conditions:
                     - evaluator: {type: gt, params: [0]}
             noDataState: OK                      # 거부 0건이면 행이 없다 = 정상
-            execErrState: Error
+            execErrState: OK                     # DB가 죽으면 PostgresDown이 이미 울린다 → DatasourceError 중복 방지
             for: 0s
             labels:
               part: data
               severity: warning
             annotations:
-              summary: '수집기 거부 사건 {{ $labels.topic }} {{ $values.B }}건 (최근 5분) — 형식이 계약과 다름'
+              # 차트가 alerting: 값을 Helm tpl로 먼저 풀므로 Grafana 템플릿은 {{ ` ` }}로 감싼다
+              summary: '수집기 거부 사건 {{ `{{ $labels.topic }}` }} {{ `{{ $values.B }}` }}건 (최근 5분) — 형식이 계약과 다름'
               description: >-
                 data.event_rejects에 쌓임. 이유 확인:
                 SELECT topic, left(error, 160), count(*), max(received_at) FROM data.event_rejects
