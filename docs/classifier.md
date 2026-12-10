@@ -508,7 +508,7 @@ payload 공통 필드: `request_id` · `source_event_id` · `action`(`recheck_fa
 
 **정상화.** 룰 두 개(`failover.yml`): 기록 룰 `failover:site_unreachable`이 「지금 2분째 안 보이는 EKS」를 그때그때 남기고(회선이 돌아오면 Agent가 밀린 샘플을 채워 넣어, 나중에 `up`을 조회하면 빈칸이 없다), `FailoverSiteRecovered`(`signal: site_recovered`)가 「최근 10분 안에 끊겼고 지금 1분에 샘플 3개 이상」일 때 울린다. 분류기는 그 클러스터로 낸 사이트 사건(`site_evidence`를 실은 것)마다 정상화 사건 1건을 낸다: `site` · `none`, `site_evidence.state: recovered` · `recovers_event_id` · `job_running`.
 
-- 새 세대로 옮겨졌거나 의도된 종료(`job.fenced` · `job.cancelled`)가 온 작업은 내지 않고 잊는다.
+- 새 세대로 옮겨졌거나 의도된 종료(`job.fenced` · `job.cancelled`)가 온 작업은 내지 않고 잊는다. **단, VPN 단절(`management_path`)로 낸 `hold`의 정상화는 그 작업이 멈췄든 세대가 올랐든 항상 낸다**(2026-12-10, 한송이 요청): 컨트롤러가 VPN 단절 때 세대를 올려 학습을 멈추고 정상화를 받아 다시 시작할 수 있어(K8s `recovery-controller/docs/vpn-hold.md`), 멈췄다고 빼면 재개 신호가 사라진다. 사용자가 중단한 작업에도 나가므로 재개할지는 컨트롤러가 정한다. 실제 상태는 `job_running`에 싣는다.
 - 알람은 10분 울리지만 원본마다 한 번만 낸다(낸 것은 기억에서 지운다). 발행에 실패한 것은 남아 다음 재전송 때 다시 낸다.
 - 낸 사이트 사건의 기억은 재시작 때 `gpu.fault`에서 되살린다(7절, 최근 1시간). **1시간 넘게 끊긴 사이에 대장이 바뀌면 그 사건의 정상화는 나가지 않는다.**
 - 일부러 끈 EKS를 다시 켠 경우처럼 낸 사건이 없으면 버린다(`outcome="no_jobs"`).

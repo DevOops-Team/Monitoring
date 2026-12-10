@@ -1388,9 +1388,10 @@ def recovered(ts):
             "annotations": {"event_ts": ts.strftime("%Y-%m-%dT%H:%M:%SZ")}}
 
 
-def down_then_back(jobs=((JOB, GEN), (OTHER, 1)), running=((JOB, GEN),)):
-    """VPN 단절로 hold를 낸 뒤 지표가 돌아온 상태의 파이프라인. running = 돌아온 뒤 그 클러스터에서 도는 작업."""
-    fake, life, box = FakeProducer(), Lifecycle(), {"site": site_readings(up=0), "jobs": jobs}
+def down_then_back(jobs=((JOB, GEN), (OTHER, 1)), running=((JOB, GEN),), down=None):
+    """VPN 단절로 hold를 낸 뒤 지표가 돌아온 상태의 파이프라인. running = 돌아온 뒤 그 클러스터에서 도는 작업.
+    down = 끊겼을 때 읽은 근거(기본은 터널 0개 = VPN 단절)."""
+    fake, life, box = FakeProducer(), Lifecycle(), {"site": down or site_readings(up=0), "jobs": jobs}
     life.healthy = True
     pipe = p.Pipeline(Rules.load(), Publisher(fake, "abc1234"),
                       lambda s: Context(az="unknown", collector_healthy=s.signal != "site", jobs=box["jobs"], site=box["site"]), life)
@@ -1428,12 +1429,29 @@ def test_site_recovered_without_down_event_publishes_nothing():
     assert fake.sent == []
 
 
-def test_site_recovered_skips_moved_and_cancelled_jobs():
-    pipe, fake, life, _ = down_then_back()
+def test_site_recovered_skips_moved_and_cancelled_jobs_after_eks_failure():
+    pipe, fake, life, _ = down_then_back(down=site_readings(running=0))             # 터널은 살아 있고 인스턴스가 없다 = 대피를 낸 장애
+    assert [m["payload"]["site_evidence"]["cause"] for m in fake.sent] == ["eks", "eks"]
     life.apply(lifecycle_event("job.resumed", GEN + 1), at(300))                    # JOB은 새 세대로 옮겨졌다
     life.apply({**lifecycle_event("job.cancelled", 1), "job_id": OTHER}, at(300))   # OTHER는 사용자가 중단했다
     assert pipe.handle(recovered(at(570)), at(600)) == p.NO_JOBS
     assert (len(fake.sent), pipe.sites) == (2, {})
+
+
+def test_site_recovered_after_vpn_hold_is_sent_even_if_stopped_or_moved():
+    """VPN 단절로 낸 hold의 정상화는 항상 낸다. 컨트롤러가 VPN 단절 때 세대를 올려 학습을 멈추고(job.fenced)
+    정상화를 받아 다시 시작하므로, 멈췄다고 빼면 재개 신호가 사라진다. 재개할지는 컨트롤러가 정한다."""
+    pipe, fake, life, _ = down_then_back(running=())
+    downs = [m["payload"] for m in fake.sent]
+    assert [e["site_evidence"]["cause"] for e in downs] == ["management_path", "management_path"]
+    life.apply(lifecycle_event("job.fenced", GEN), at(300))                         # JOB은 그 세대가 펜싱으로 멈췄다
+    life.apply({**lifecycle_event("job.resumed", 2), "job_id": OTHER}, at(300))     # OTHER는 더 새 세대가 보인다
+    assert pipe.handle(recovered(at(570)), at(600)) == p.PUBLISHED
+    backs = [m["payload"] for m in fake.sent[2:]]
+    assert [(e["job_id"], e["generation"], e["suggested_action"]) for e in backs] == [(JOB, GEN, "none"), (OTHER, 1, "none")]
+    assert [e["site_evidence"]["recovers_event_id"] for e in backs] == [e["event_id"] for e in downs]
+    assert [e["site_evidence"]["job_running"] for e in backs] == [False, False]
+    assert pipe.sites == {}
 
 
 def test_site_recovered_other_cluster_is_untouched():
