@@ -114,7 +114,7 @@ EKS 지표가 2분 끊기면 분류기는 VPN이 끊긴 것인지 EKS가 죽은 
 - `source: site` · `category: site` · `suggested_action: none` · `collector_healthy: true`, `job_id` · `generation`은 원본 사건과 같다
 - `site_evidence`: `state: recovered` · `recovers_event_id`(원본 사건의 `event_id`) · `job_running`(그 작업 · 세대의 학습 Pod가 지금 Running인가, 못 읽으면 null) · 그때의 터널 · 인스턴스 값
 - `ts` = 지표가 다시 도착한 시각. `dedup_key`의 시각도 이 값이라 원본 사건과 키가 다르다
-- 원본 사건마다 한 번만 낸다. 이미 새 세대로 옮겨졌거나 의도된 종료(`job.fenced` · `job.cancelled`)가 온 작업에는 내지 않는다. **예외: 원본이 `cause: management_path`(VPN 단절 · `hold`)면 항상 낸다**(2026-12-10) — 그 작업이 멈췄거나(`job_running: false`) 세대가 올랐거나 사용자가 중단했어도 원본과 같은 `job_id` · `generation` · `recovers_event_id`로 나간다. 다시 시작할지는 받는 쪽이 현재 세대 · 취소 여부를 보고 정한다
+- 원본 사건마다 한 번만 낸다. 이미 새 세대로 옮겨졌거나 의도된 종료(`job.fenced` · `job.cancelled`)가 온 작업에는 내지 않는다. **예외: 원본이 `cause: management_path`(VPN 단절 · `hold`)면 그 세대가 펜싱(`job.fenced`)으로 멈췄어도 낸다**(2026-12-10) — 원본과 같은 `job_id` · `generation` · `recovers_event_id`, `job_running: false`. 사용자가 중단했거나(`job.cancelled`) 더 새 세대가 `job.lifecycle`에 보이는 작업에는 이 경우에도 내지 않는다
 - 정상화는 「수집 경로가 돌아왔다」는 사실만 말한다. 이 사건만으로 HOLD를 풀지, 다른 조건을 더 볼지는 컨트롤러가 정한다
 
 ## 3. suggested_action → 컨트롤러 동작
