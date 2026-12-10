@@ -426,7 +426,7 @@ Pod 2개가 서로 다른 노드에 뜨고, 쿠버네티스 Lease `classifier`�
 
 알람이 아니라 **요청**으로 움직이는 유일한 길이다. 운영자가 Admin 화면에서 HOLD 사건의 「증거 재조회」를 누르면 Backend가 요청 토픽에 봉투 1건을 내고(Backend #59), 분류기가 그 작업 · 세대의 실패를 다시 조사한다. 계약은 한송이와 2026-12-07에 맞췄다.
 
-**받는 것.** type `recovery.evidence_recheck_requested`이면서 `payload.action`이 `recheck_fault`인 것만. 배치 · init 재확인(`recheck_placement` · `recheck_init`)은 다른 서비스 몫이라 건드리지 않는다. Backend가 이 조치를 내는 HOLD 사유는 둘이다.
+**받는 것.** type `recovery.evidence_recheck_requested`이면서 `payload.action`이 `recheck_fault`인 것(이 절)과 `recheck_vpn`(9.1절). 배치 · init 재확인(`recheck_placement` · `recheck_init`)은 다른 서비스 몫이라 건드리지 않는다. Backend가 이 조치를 내는 HOLD 사유는 둘이다.
 
 | HOLD 사유 | 뜻 |
 |---|---|
@@ -478,6 +478,30 @@ payload 공통 필드: `request_id` · `source_event_id` · `action`(`recheck_fa
 - 시작할 때 요청 토픽의 최근 15분(요청 유효 시간)을 되읽는다. 대장이 바뀌는 사이에 온 요청을 놓치지 않으려는 것이다. 그 사이 이미 사건을 낸 요청은 `gpu.fault` 복원 때 사건의 `recheck_request_id`로 알아보고 다시 받지 않는다. 사건 없이 끝난 요청(근거 없음 등)은 한 번 더 조사하지만 사건은 나가지 않고, 결과만 같은 `event_id`로 한 번 더 나간다
 - 지표 `classifier_recheck_requests_total{outcome}`: `published` · `no_evidence` · `lookup_failed` · `execution_inactive` · `expired` · `duplicate` · `not_ours` · `invalid` · `result_failed`(결과를 못 보냄). 로그 `recheck`(요청마다) · `recheck.enabled` · `recheck.reader`
 
+### 9.1 VPN 상태 재확인 (`recheck_vpn`, 2026-12-10, GPU-220)
+
+VPN 단절로 HOLD된 원본의 자동 정상화(10절)가 빠졌을 때 운영자가 관리자 화면에서 누르는 보조 수단이다(한송이 12/10 요청, 형식은 우리가 정해 보냄). 자동 정상화는 그대로 두고, 버튼은 「복구 승인」이 아니라 재조회 요청이다. 재시작 · 1시간 넘은 단절로 분류기가 원본을 잊은 경우에도 쓸 수 있게 요청이 원본 정보를 담아 온다.
+
+**요청.** 위와 같은 토픽 · type, `payload.action: recheck_vpn`. 봉투의 `cluster` · `job_id` · `generation` = 원본 VPN 사건의 값(옛 세대), `payload.source_event_id` = 원본 `network` · `hold` 사건의 `event_id`(32자리 16진수가 아니면 `invalid`), `request_id` · `expires_at`은 위와 같다.
+
+**거르기.** 중복 · 만료는 위와 같다. 다른 점: `job.fenced`로는 막지 않는다(컨트롤러가 VPN 단절 때 세대를 올려 멈춘 실행의 재개 신호라서). `job.cancelled`가 왔거나 더 새 세대가 `job.lifecycle`에 보이면 `execution_inactive`.
+
+**조사** (`enrich.py` `site_now` · `rules.py` `site_back`). 지금 그 클러스터를 다시 본다. 정상 = 셋 다:
+
+1. 그 클러스터 Agent 지표가 최근 1분에 표본 3개 이상(정상화 알람 `FailoverSiteRecovered`와 같은 기준)
+2. AWS 근거가 60초 안의 것(`site_cause.max_evidence_age_seconds`)
+3. 터널 1개 이상 UP · 정상 인스턴스(running − impaired) 1개 이상
+
+| 상황 | 결과 |
+|---|---|
+| 셋 다 만족 | 정상화 사건을 내고 `published` |
+| 근거는 읽었는데 지표가 안 들어오거나 터널 · 인스턴스가 아직 이상 | `still_down` |
+| 지표 조회 실패 · 근거가 없거나 낡음 · `SITE_EVIDENCE` 꺼짐 · 사건을 못 냄 | `lookup_failed`(판단 못 함을 정상으로 치지 않는다) |
+
+**내는 사건** (`pipeline.py` `recover_site`). 10절의 정상화와 같은 모양(`site` · `site` · `none` · `collector_healthy: true`, `site_evidence.state: recovered`)에 `job_id` · `generation`은 요청 값, `recovers_event_id` = 요청의 `source_event_id`, `job_running` = 그 작업 · 세대의 학습 Pod가 지금 Running인가, `recheck_request_id` · `source_event_id`도 싣는다. 원본을 기억하지 않아도 내고, 자동 정상화가 이미 나갔어도 새 `event_id`로 낸다. **분류기는 원본이 실제 VPN HOLD였는지 확인하지 않는다** — 받는 쪽(컨트롤러)이 `recovers_event_id`로 검증한다.
+
+결과는 위 결과 토픽에 `payload.action: recheck_vpn`으로 나간다. `still_down` · `lookup_failed` 뒤에는 새 `request_id`로 다시 누르면 된다. 지표 `classifier_recheck_requests_total{outcome}`에 `still_down`이 더해진다.
+
 ## 10. 사이트 신호의 원인 구분과 정상화 (2026-12-08, GPU-220)
 
 **상태: 운영에서 켜져 있다(2026-12-09 14:38, Gitops `monitoring/onprem/classifier`).** 한송이 요청(12/08)으로 만들었고, 사건 계약(`docs/fault-event.md` 2.2절)은 한송이(12/09) · 김현수(12/08)가 확인했다. 실제 사이트 장애 · VPN 단절로는 아직 돌려 보지 못했다(아래 「확인 필요」). 코드 기본값은 꺼짐이고, 꺼져 있으면 사이트 사건은 3.3절 표 그대로다.
@@ -508,7 +532,7 @@ payload 공통 필드: `request_id` · `source_event_id` · `action`(`recheck_fa
 
 **정상화.** 룰 두 개(`failover.yml`): 기록 룰 `failover:site_unreachable`이 「지금 2분째 안 보이는 EKS」를 그때그때 남기고(회선이 돌아오면 Agent가 밀린 샘플을 채워 넣어, 나중에 `up`을 조회하면 빈칸이 없다), `FailoverSiteRecovered`(`signal: site_recovered`)가 「최근 10분 안에 끊겼고 지금 1분에 샘플 3개 이상」일 때 울린다. 분류기는 그 클러스터로 낸 사이트 사건(`site_evidence`를 실은 것)마다 정상화 사건 1건을 낸다: `site` · `none`, `site_evidence.state: recovered` · `recovers_event_id` · `job_running`.
 
-- 새 세대로 옮겨졌거나 의도된 종료(`job.fenced` · `job.cancelled`)가 온 작업은 내지 않고 잊는다.
+- 새 세대로 옮겨졌거나 의도된 종료(`job.fenced` · `job.cancelled`)가 온 작업은 내지 않고 잊는다. **단, VPN 단절(`management_path`)로 낸 `hold`는 펜싱(`job.fenced`)으로 멈춘 것만으로는 빼지 않는다**(2026-12-10, 한송이 요청): 컨트롤러가 VPN 단절 때 세대를 올려 학습을 멈추고 정상화를 받아 다시 시작할 수 있어(K8s `recovery-controller/docs/vpn-hold.md`), 멈췄다고 빼면 재개 신호가 사라진다. 이때 `job_running`은 false다. 사용자가 중단했거나(`job.cancelled`) 더 새 세대가 실제로 제출된 작업은 VPN 단절이어도 내지 않는다 — 여기서 세대는 `job.lifecycle`에서 본 것이라, 컨트롤러가 펜싱 표의 세대만 올린 상태는 「새 세대」가 아니다.
 - 알람은 10분 울리지만 원본마다 한 번만 낸다(낸 것은 기억에서 지운다). 발행에 실패한 것은 남아 다음 재전송 때 다시 낸다.
 - 낸 사이트 사건의 기억은 재시작 때 `gpu.fault`에서 되살린다(7절, 최근 1시간). **1시간 넘게 끊긴 사이에 대장이 바뀌면 그 사건의 정상화는 나가지 않는다.**
 - 일부러 끈 EKS를 다시 켠 경우처럼 낸 사건이 없으면 버린다(`outcome="no_jobs"`).

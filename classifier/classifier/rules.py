@@ -133,6 +133,16 @@ class Rules:
                 "vpn_tunnels_up": up, "vpn_tunnels_total": total, "instances_running": running, "instances_impaired": impaired,
                 "aws_observed_at": None if aws_at is None else iso(datetime.fromtimestamp(aws_at, timezone.utc))}
 
+    def site_back(self, r: dict[str, Any]) -> bool | None:
+        """VPN 상태 재확인(recheck.py): 지금 읽은 근거로 보아 그 사이트가 돌아왔는가. 근거가 없거나 낡았으면 None(판단 못 함).
+        돌아옴 = 터널 1개 이상 UP이고 정상 인스턴스가 1개 이상. 지표가 다시 들어오는지는 따로 본다(enrich.py site_now)."""
+        up, running, impaired, aws_at = (r[k] for k in (
+            "vpn_tunnels_up", "instances_running", "instances_impaired", "aws_observed_at"))
+        if aws_at is None or None in (up, running, impaired) or (
+                r["observed_at"].timestamp() - aws_at > self.table["site_cause"]["max_evidence_age_seconds"]):
+            return None
+        return up >= 1 and running - impaired >= 1
+
     def unmatched(self, s: Signal) -> Verdict:
         """표에 없는 신호가 모이는 자리. 모델을 붙일 때 이 함수만 바꾼다 (docs/classifier.md 5절)."""
         return _verdict(self.table["unmatched"], matched=False)

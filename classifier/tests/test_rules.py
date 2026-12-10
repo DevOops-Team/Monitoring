@@ -264,3 +264,16 @@ def test_site_verdict_by_cause(cause, expected):
     ex = json.loads((EXAMPLES / "12-network-vpn-hold.json").read_text(encoding="utf-8"))
     if cause == ex["site_evidence"]["cause"]:
         assert expected == (ex["category"], ex["suggested_action"], ex["confidence"])
+
+
+@pytest.mark.parametrize("r, expected", [
+    (readings(), True),                                     # 터널 UP · 정상 인스턴스 있음
+    (readings(up=0), False),                                # 터널이 아직 전부 DOWN
+    (readings(running=0), False),                           # 인스턴스가 없다
+    (readings(running=5, impaired=5), False),               # 전부 상태 검사 이상
+    (readings(age=61), None),                               # 근거가 낡았다 = 판단 못 함
+    (readings(age=None), None),
+    (readings(running=None), None),
+])
+def test_site_back(r, expected):
+    assert rules.site_back(r) is expected

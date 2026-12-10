@@ -100,8 +100,11 @@ def recheck_from_env(pipeline: p.Pipeline, enrich: Enricher | None, producer,
     inbox = recheck.Inbox(lifecycle)
     handler = recheck.Handler(inbox, recheck.Results(producer, result_topic),
                               recheck.investigator(enrich.failed_execution, pipeline.republish),
-                              lambda outcome: requests.labels(outcome).inc())
-    p.log("recheck.enabled", request_topic=request_topic, result_topic=result_topic)
+                              lambda outcome: requests.labels(outcome).inc(),
+                              # VPN 상태 재확인(GPU-220)은 사이트 근거(SITE_EVIDENCE)를 읽을 때만. 아니면 그 요청은 lookup_failed
+                              vpn=recheck.vpn_investigator(enrich.site_now, pipeline.rules.site_back, pipeline.recover_site)
+                              if enrich.site_evidence else None)
+    p.log("recheck.enabled", request_topic=request_topic, result_topic=result_topic, vpn=enrich.site_evidence)
     return request_topic, inbox, handler
 
 

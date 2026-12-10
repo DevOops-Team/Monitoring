@@ -259,16 +259,20 @@ class Pipeline:
     def _site_recovered(self, s: Signal, ctx: Context, now: datetime) -> str:
         """끊겼던 클러스터의 지표가 다시 온다. 그 클러스터로 낸 사이트 사건(self.sites)마다 정상화 사건 1건.
         이미 새 세대로 옮겨졌거나 의도된 종료가 온 작업은 내지 않고 잊는다(정상화할 것이 없다).
+        예외: VPN 단절(management_path)로 낸 hold는 펜싱(job.fenced)으로 멈춘 것만으로는 빼지 않는다. 컨트롤러가 VPN 단절 때
+        세대를 올려 학습을 멈추고 정상화를 받아 다시 시작할 수 있어, 멈췄다고 빼면 재개 신호가 사라진다(GPU-220).
+        사용자가 중단했거나 더 새 세대가 실제로 제출된 작업은 VPN 단절이어도 내지 않는다.
         알람은 10분 동안 다시 오지만, 낸 것은 기억에서 지워 한 번만 나간다. 못 낸 것은 남아 다음 재전송 때 다시 해 본다."""
         if ctx.site is None:        # 근거를 읽지 않는 설정(SITE_EVIDENCE 꺼짐)이면 정상화할 사건도 낸 적이 없다
             return NO_JOBS
         evidence = self.rules.site_evidence(ctx.site)
         del evidence["cause"]       # 원인은 끊김 사건의 것이다. 정상화에는 그때의 값만 싣는다
         outcomes = []
-        for (cluster, job, gen), (event_id, _, _) in list(self.sites.items()):
+        for (cluster, job, gen), (event_id, _, cause) in list(self.sites.items()):
             if cluster != s.cluster:
                 continue
-            if job and gen is not None and (self.lifecycle.intended(job, gen) or (self.lifecycle.latest(job) or 0) > gen):
+            stopped = self.lifecycle.cancelled if cause == "management_path" else self.lifecycle.intended
+            if job and gen is not None and (stopped(job, gen) or (self.lifecycle.latest(job) or 0) > gen):
                 del self.sites[(cluster, job, gen)]
                 continue
             running = None if job is None or ctx.jobs is None else (job, gen) in ctx.jobs
@@ -440,6 +444,23 @@ class Pipeline:
                                  rebalanced=ctx.rebalanced, code_error=ctx.code_error)
             if v is None or v.action == dedup.HOLD:
                 return dedup.HOLD, None
+            key = self.dedup.decide(dedup_target(s, ctx), dedup_code(s), s.ts, v.action).key
+            outcome, event = self._send(s, v, ctx, key, dedup.NEW, [], now, None, recheck)
+            return outcome, event["event_id"] if event else None
+
+    def recover_site(self, s: Signal, ctx: Context, now: datetime, recheck: tuple[str, str],
+                     job_id: str, generation: int) -> tuple[str, str | None]:
+        """VPN 상태 재확인(recheck.py)이 사이트가 돌아온 것을 확인했을 때, 요청이 가리킨 원본의 정상화 사건을 낸다.
+        (처리 결과, 낸 사건의 event_id). recheck = (요청 ID, 원본 사건 ID). recovers_event_id = 원본 사건 ID.
+        원본을 기억하지 않아도 낸다(재시작 · 1시간 넘은 단절로 잊었을 수 있다). 원본이 실제 VPN HOLD인지는 받는 쪽이 확인한다.
+        중복 제거를 건너뛴다: 자동 정상화가 이미 나갔어도 운영자가 다시 확인하라고 한 것이라 새 event_id로 낸다."""
+        evidence = self.rules.site_evidence(ctx.site)
+        del evidence["cause"]
+        running = None if ctx.jobs is None else (job_id, generation) in ctx.jobs
+        recovered = {**evidence, "state": "recovered", "recovers_event_id": recheck[1], "job_running": running}
+        ctx = replace(ctx, job_id=job_id, generation=generation, jobs=None, site_evidence=recovered)
+        with self._lock:
+            v = self.rules.judge(s, True)
             key = self.dedup.decide(dedup_target(s, ctx), dedup_code(s), s.ts, v.action).key
             outcome, event = self._send(s, v, ctx, key, dedup.NEW, [], now, None, recheck)
             return outcome, event["event_id"] if event else None

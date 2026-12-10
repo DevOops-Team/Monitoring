@@ -1,7 +1,9 @@
 """HOLD 증거 재조회 요청 받기 (docs/classifier.md 9절, GPU-365).
 
 운영자가 Admin 화면에서 HOLD 사건의 「증거 재조회」를 누르면 Backend가 요청 토픽에 봉투 1건을 낸다.
-분류기 몫은 action=recheck_fault뿐이다(배치 · init 재확인은 다른 서비스가 받는다).
+분류기 몫은 action=recheck_fault와 recheck_vpn이다(배치 · init 재확인은 다른 서비스가 받는다).
+recheck_vpn(2026-12-10, GPU-220) = VPN 상태 재확인: VPN 단절로 HOLD된 원본의 정상화가 빠졌을 때 운영자가 누른다.
+지금 사이트가 돌아왔는지 다시 보고, 돌아왔으면 그 원본의 정상화 사건을 낸다(9.1절).
 여기서는 「이 요청을 조사할 것인가」를 정하고(Inbox), 조사 결과를 결과 토픽에 낸다(Results). Handler가 둘을 잇는다.
 새 장애 사건은 여기서 내지 않는다. 조사(investigate)를 맡은 쪽이 기존 gpu.fault 경로로 낸다.
 """
@@ -22,6 +24,7 @@ from .signals import Signal
 
 REQUEST_TYPE = "recovery.evidence_recheck_requested"
 ACTION = "recheck_fault"
+VPN = "recheck_vpn"
 
 ACCEPTED = "accepted"           # 조사한다
 NOT_OURS = "not_ours"           # 다른 type · 다른 action. 다른 서비스 몫
@@ -35,7 +38,8 @@ RESULT_TYPE = "recovery.evidence_recheck_result"
 PUBLISHED = "published"         # 장애가 확인돼 새 gpu.fault를 냈다. new_event_id가 붙는다
 NO_EVIDENCE = "no_evidence"     # 조회는 됐는데 그 실행에서 장애 근거를 못 찾았다
 LOOKUP_FAILED = "lookup_failed"     # Mimir · Loki 조회가 실패해 판단하지 못했다
-RESULT_CODES = (PUBLISHED, NO_EVIDENCE, LOOKUP_FAILED, INACTIVE)
+STILL_DOWN = "still_down"       # recheck_vpn: 조회는 됐는데 사이트가 아직 돌아오지 않았다(NO_EVIDENCE 자리)
+RESULT_CODES = (PUBLISHED, NO_EVIDENCE, LOOKUP_FAILED, INACTIVE, STILL_DOWN)
 
 
 class LookupFailed(Exception):
@@ -51,6 +55,8 @@ TTL = timedelta(minutes=15)
 # 조회식(PromQL · LogQL)에 들어가는 값이라 모양을 좁게 받는다
 _NAME = re.compile(r"^[A-Za-z0-9]([-A-Za-z0-9_.]{0,251}[A-Za-z0-9])?$")
 _ID = re.compile(r"^[A-Za-z0-9][-A-Za-z0-9_.:]{0,199}$")
+# recheck_vpn의 원본 = 분류기가 낸 gpu.fault 사건. 정상화의 recovers_event_id가 되므로 스키마의 event_id 모양과 같다
+_FAULT_ID = re.compile(r"^[0-9a-f]{32}$")
 
 
 @dataclass(frozen=True)
@@ -63,25 +69,28 @@ class Request:
     expires_at: datetime
     reason_code: str | None = None      # old_placement_mismatch | unclassified_job_failure
     node: str | None = None             # 원본 사건에 있었을 때만 온다
+    action: str = ACTION                # recheck_fault | recheck_vpn
 
 
 def parse(envelope: dict[str, Any]) -> Request | None:
     """분류기 몫이 아니면 None. 분류기 몫인데 모양이 틀리면 ValueError."""
     payload = envelope.get("payload")
-    if envelope.get("type") != REQUEST_TYPE or not isinstance(payload, dict) or payload.get("action") != ACTION:
+    if envelope.get("type") != REQUEST_TYPE or not isinstance(payload, dict) or payload.get("action") not in (ACTION, VPN):
         return None
     generation, expires = envelope.get("generation"), payload.get("expires_at")
     if type(generation) is not int or generation < 0:
         raise ValueError("generation: 정수가 아님")
     if type(expires) not in (int, float):
         raise ValueError("expires_at: 숫자가 아님")
+    if payload["action"] == VPN:
+        _match(_FAULT_ID, payload, "source_event_id")
     node = payload.get("node")
     return Request(
         request_id=_match(_ID, payload, "request_id"), source_event_id=_match(_ID, payload, "source_event_id"),
         cluster=_match(_NAME, envelope, "cluster"), job_id=_match(_NAME, envelope, "job_id"), generation=generation,
         expires_at=datetime.fromtimestamp(expires, timezone.utc),
         reason_code=payload.get("reason_code") if isinstance(payload.get("reason_code"), str) else None,
-        node=None if node is None else _match(_NAME, payload, "node"))
+        node=None if node is None else _match(_NAME, payload, "node"), action=payload["action"])
 
 
 def _match(pattern: re.Pattern[str], source: dict[str, Any], name: str) -> str:
@@ -132,8 +141,10 @@ class Inbox:
                 return DUPLICATE, r
             self._seen[key] = r.expires_at
         # job.lifecycle을 못 읽고 있으면 여기서 못 거른다. 그래도 조사는 한다: 새 사건이 나가도 복구 여부는 컨트롤러가 다시 확인한다
+        # VPN 상태 재확인은 펜싱(job.fenced)으로는 막지 않는다: 컨트롤러가 VPN 단절 때 세대를 올려 멈춘 실행의 재개 신호다
+        stopped = self.lifecycle.cancelled if r.action == VPN else self.lifecycle.intended
         latest = self.lifecycle.latest(r.job_id)
-        if self.lifecycle.intended(r.job_id, r.generation) or (latest is not None and latest > r.generation):
+        if stopped(r.job_id, r.generation) or (latest is not None and latest > r.generation):
             return INACTIVE, r
         return ACCEPTED, r
 
@@ -145,7 +156,7 @@ def result(r: Request, code: str, now: datetime, new_event_id: str | None = None
     """
     if code not in RESULT_CODES or (code == PUBLISHED) != (new_event_id is not None):
         raise ValueError(f"result_code {code}: new_event_id는 published일 때만, 그리고 반드시 붙는다")
-    payload = {"request_id": r.request_id, "source_event_id": r.source_event_id, "action": ACTION, "result_code": code}
+    payload = {"request_id": r.request_id, "source_event_id": r.source_event_id, "action": r.action, "result_code": code}
     if new_event_id is not None:
         payload["new_event_id"] = new_event_id
     return {
@@ -198,14 +209,41 @@ def investigator(find: Callable[[str, str, int], "tuple[Signal, Context] | None"
     return investigate
 
 
+def vpn_investigator(look: Callable[[str], "tuple[Signal, Context, bool]"],
+                     back: Callable[[dict[str, Any]], "bool | None"],
+                     publish: Callable[[Signal, Context, datetime, "tuple[str, str]", str, int],
+                                       "tuple[str, str | None]"]) -> Investigate:
+    """VPN 상태 재확인 = 지금 그 클러스터를 다시 보고(enrich.py site_now · rules.py site_back),
+    지표가 다시 들어오고 터널 · 인스턴스가 정상이면 요청이 가리킨 원본의 정상화 사건을 낸다(pipeline.py recover_site).
+    None = 조회는 됐는데 아직 돌아오지 않았다(still_down). 근거를 못 읽었거나 낡았으면 LookupFailed: 판단 못 함을 정상으로 치지 않는다."""
+    def investigate(r: Request, now: datetime) -> str | None:
+        try:
+            s, ctx, arriving = look(r.cluster)
+        except Exception as e:
+            raise LookupFailed(f"조회 실패: {e!r}") from e
+        healthy = back(ctx.site) if ctx.site is not None else None
+        if healthy is None:
+            raise LookupFailed("터널 · 인스턴스 근거가 없거나 낡았다")
+        if not (arriving and healthy):
+            return None
+        outcome, event_id = publish(s, ctx, now, (r.request_id, r.source_event_id), r.job_id, r.generation)
+        if event_id is None:
+            raise LookupFailed(f"정상화 사건을 내지 못함: {outcome}")
+        return event_id
+
+    return investigate
+
+
 class Handler:
-    """요청 토픽의 봉투 1건 → 걸러서 → 조사 → 결과 토픽. 토픽을 읽는 스레드가 부른다."""
+    """요청 토픽의 봉투 1건 → 걸러서 → 조사 → 결과 토픽. 토픽을 읽는 스레드가 부른다.
+    vpn = recheck_vpn 조사. 없으면(사이트 근거를 읽지 않는 설정) 그 요청은 판단 못 함(lookup_failed)으로 답한다."""
 
     def __init__(self, inbox: Inbox, results: Results, investigate: Investigate,
-                 count: Callable[[str], None] = lambda outcome: None):
+                 count: Callable[[str], None] = lambda outcome: None, vpn: Investigate | None = None):
         self.inbox = inbox
         self.results = results
         self.investigate = investigate
+        self.vpn = vpn
         self.count = count      # 처리 결과별 횟수를 올린다(지표)
 
     def handle(self, envelope: dict[str, Any], now: datetime) -> str:
@@ -214,8 +252,14 @@ class Handler:
         new_event_id = None
         if outcome == ACCEPTED:
             try:
-                new_event_id = self.investigate(r, now) or None
-                outcome = PUBLISHED if new_event_id else NO_EVIDENCE
+                if r.action == VPN:
+                    if self.vpn is None:
+                        raise LookupFailed("사이트 근거를 읽지 않는 설정(SITE_EVIDENCE 꺼짐)")
+                    new_event_id = self.vpn(r, now) or None
+                    outcome = PUBLISHED if new_event_id else STILL_DOWN
+                else:
+                    new_event_id = self.investigate(r, now) or None
+                    outcome = PUBLISHED if new_event_id else NO_EVIDENCE
             except LookupFailed as e:
                 outcome = LOOKUP_FAILED
                 log("recheck.lookup_failed", request_id=r.request_id, reason=str(e))
@@ -223,7 +267,7 @@ class Handler:
                 outcome = LOOKUP_FAILED
                 logger.exception("recheck failed")
         if r is not None:
-            log("recheck", outcome=outcome, request_id=r.request_id, source_event_id=r.source_event_id,
+            log("recheck", outcome=outcome, action=r.action, request_id=r.request_id, source_event_id=r.source_event_id,
                 cluster=r.cluster, job_id=r.job_id, generation=r.generation, reason_code=r.reason_code,
                 new_event_id=new_event_id)
         self.count(outcome)

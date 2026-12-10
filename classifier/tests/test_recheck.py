@@ -298,3 +298,102 @@ def test_restored_request_is_forgotten_after_the_ttl():
     box.accept(envelope(request_id="later", expires_at=int((NOW + timedelta(hours=1)).timestamp())),
                NOW + timedelta(minutes=15))
     assert list(box._seen) == [("fault-example-01", "later")]
+
+
+# --- VPN 상태 재확인 (recheck_vpn, GPU-220) ---
+
+ORIGIN = "eae88a994277ac9a378231b1039d31ae"     # VPN 단절로 낸 network · hold 사건
+VPN_ENVELOPE = envelope(action="recheck_vpn", request_id="vpn-req-1", source_event_id=ORIGIN)
+
+
+def test_vpn_request_is_ours():
+    outcome, r = inbox(("job.submitted", 2)).accept(VPN_ENVELOPE, NOW)
+    assert outcome == recheck.ACCEPTED and r.action == recheck.VPN and r.source_event_id == ORIGIN
+
+
+def test_vpn_request_origin_must_be_a_fault_event_id():
+    """정상화의 recovers_event_id가 되므로 gpu.fault event_id 모양(32자리 16진수)만 받는다. job.failed ID 등은 거른다."""
+    assert inbox().accept(envelope(action="recheck_vpn", source_event_id="fault-example-01"), NOW) == (recheck.INVALID, None)
+
+
+def test_vpn_request_is_not_stopped_by_fencing():
+    """컨트롤러가 VPN 단절 때 세대를 올려 멈춘 실행(job.fenced)의 재개 신호를 내야 한다."""
+    assert inbox(("job.submitted", 2), ("job.fenced", 2)).accept(VPN_ENVELOPE, NOW)[0] == recheck.ACCEPTED
+
+
+@pytest.mark.parametrize("events", [[("job.submitted", 2), ("job.cancelled", 2)], [("job.submitted", 3)]])
+def test_vpn_request_for_cancelled_or_moved_job_is_inactive(events):
+    assert inbox(*events).accept(VPN_ENVELOPE, NOW)[0] == recheck.INACTIVE
+
+
+def test_fault_request_is_still_stopped_by_fencing():
+    assert inbox(("job.submitted", 2), ("job.fenced", 2)).accept(ENVELOPE, NOW)[0] == recheck.INACTIVE
+
+
+def vpn_handler(vpn):
+    producer, counts = FakeProducer(), []
+    h = recheck.Handler(inbox(), recheck.Results(producer, "results"), _raise(AssertionError("장애 재조회를 부르면 안 된다")),
+                        counts.append, vpn=vpn)
+    return h, producer, counts
+
+
+def test_handler_vpn_published():
+    h, producer, counts = vpn_handler(lambda r, now: "4bf92f3577b34da6a3ce929d0e0e4736")
+    assert h.handle(VPN_ENVELOPE, NOW) == recheck.PUBLISHED and counts == ["published"]
+    env = producer.sent[0][2]
+    assert env["event_id"] == f"hold-recheck-result/{ORIGIN}/vpn-req-1"
+    assert env["payload"] == {"request_id": "vpn-req-1", "source_event_id": ORIGIN, "action": "recheck_vpn",
+                              "result_code": "published", "new_event_id": "4bf92f3577b34da6a3ce929d0e0e4736"}
+
+
+def test_handler_vpn_still_down():
+    h, producer, _ = vpn_handler(lambda r, now: None)
+    assert h.handle(VPN_ENVELOPE, NOW) == recheck.STILL_DOWN and result_codes(producer) == ["still_down"]
+
+
+def test_handler_vpn_without_site_evidence_cannot_judge():
+    h, producer, _ = vpn_handler(None)
+    assert h.handle(VPN_ENVELOPE, NOW) == recheck.LOOKUP_FAILED and result_codes(producer) == ["lookup_failed"]
+
+
+class Ctx:
+    def __init__(self, site):
+        self.site = site
+
+
+VPN_REQUEST = recheck.parse(VPN_ENVELOPE)
+
+
+def vpn_investigate(arriving=True, healthy=True, site=None, publish=None):
+    sent = []
+    look = lambda cluster: ("signal", Ctx({"vpn_tunnels_up": 2} if site is None else site), arriving)
+    return recheck.vpn_investigator(look, lambda s: healthy,
+                                    publish or (lambda *a: sent.append(a) or ("published", "newid"))), sent
+
+
+def test_vpn_investigator_publishes_for_the_requested_origin():
+    investigate, sent = vpn_investigate()
+    assert investigate(VPN_REQUEST, NOW) == "newid"
+    assert sent[0][2:] == (NOW, ("vpn-req-1", ORIGIN), "abc12345", 2)
+
+
+@pytest.mark.parametrize("arriving, healthy", [(False, True), (True, False), (False, False)])
+def test_vpn_investigator_still_down(arriving, healthy):
+    investigate, sent = vpn_investigate(arriving, healthy)
+    assert investigate(VPN_REQUEST, NOW) is None and sent == []
+
+
+def test_vpn_investigator_cannot_judge_without_fresh_evidence():
+    investigate, sent = vpn_investigate(healthy=None)     # 근거가 없거나 낡았다
+    with pytest.raises(recheck.LookupFailed):
+        investigate(VPN_REQUEST, NOW)
+    assert sent == []
+
+
+def test_vpn_investigator_lookup_and_publish_failures():
+    broken = recheck.vpn_investigator(_raise(RuntimeError("mimir down")), lambda s: True, _raise(AssertionError()))
+    with pytest.raises(recheck.LookupFailed):
+        broken(VPN_REQUEST, NOW)
+    investigate, _ = vpn_investigate(publish=lambda *a: ("publish_failed", None))
+    with pytest.raises(recheck.LookupFailed):
+        investigate(VPN_REQUEST, NOW)
