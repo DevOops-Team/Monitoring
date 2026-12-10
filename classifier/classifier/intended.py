@@ -19,6 +19,7 @@ class Lifecycle:
         self.healthy = False    # job.lifecycle을 읽고 있는가. 읽는 쪽(kafka reader)이 바꾼다
         self._lock = threading.Lock()
         self._intended: set[tuple[str, int]] = set()
+        self._cancelled: set[tuple[str, int]] = set()    # 그중 사용자가 중단한 것(job.cancelled)
         self._latest: dict[str, int] = {}
         self._seen_at: dict[str, datetime] = {}
         self._progress: dict[str, tuple[int, int, int | None]] = {}    # 작업 → 가장 새 (세대, step, total_steps)
@@ -33,6 +34,8 @@ class Lifecycle:
             self._seen_at[job_id] = now
             if type_ in INTENDED_TYPES:
                 self._intended.add((job_id, generation))
+            if type_ == "job.cancelled":
+                self._cancelled.add((job_id, generation))
             if type_ == "job.progress":
                 self._apply_progress(job_id, generation, envelope.get("payload"))
 
@@ -60,6 +63,11 @@ class Lifecycle:
         with self._lock:
             return (job_id, generation) in self._intended
 
+    def cancelled(self, job_id: str, generation: int) -> bool:
+        """사용자가 중단했는가. 펜싱(job.fenced)은 아니다 — 펜싱은 복구가 옛 세대를 멈춘 것일 수 있다."""
+        with self._lock:
+            return (job_id, generation) in self._cancelled
+
     def latest(self, job_id: str) -> int | None:
         with self._lock:
             return self._latest.get(job_id)
@@ -70,3 +78,4 @@ class Lifecycle:
                 del self._seen_at[job_id], self._latest[job_id]
                 self._progress.pop(job_id, None)
                 self._intended = {k for k in self._intended if k[0] != job_id}
+                self._cancelled = {k for k in self._cancelled if k[0] != job_id}
