@@ -60,6 +60,9 @@ STEP_NORMAL_BEFORE = timedelta(minutes=1)
 # 그보다 오래된 실행은 중단 · 펜싱됐는지도 알 수 없다
 RECHECK_LOOKBACK = "24h"
 RECHECK_ALERT = "HoldRecheck"       # 재조회로 만든 신호의 알람 이름 자리. 실제 알람 룰은 아니다
+VPN_RECHECK_ALERT = "VpnRecheck"    # VPN 상태 재확인으로 만든 신호의 알람 이름 자리. 실제 알람 룰은 아니다
+# VPN 상태 재확인이 「지표가 다시 들어온다」고 보는 기준. 정상화 알람 FailoverSiteRecovered와 같다(최근 1분 표본 3개 이상)
+SITE_BACK_SAMPLES = 3
 SITE_EVIDENCE_JOB = "site-evidence-exporter"    # 근거 지표의 출처를 고정한다(Agent scrape 잡 이름). 바꾸면 같이
 MANAGER_CLUSTER = "onprem-manager"  # JobSet이 있는 곳. 룰 FailoverJobFailed와 같은 값
 # 「느린 step 시간」을 재는 창 = 느려진 시각부터 지금까지(이 범위 안에서). 고정 5분으로 재면 알람이 3분 만에 올 때
@@ -210,6 +213,17 @@ class Enricher:
         s = Signal(signal="job_failed", source="pod", alert=RECHECK_ALERT, cluster=cluster, ts=ts, job_id=job_id,
                    generation=generation, log_line=f"hold recheck: job-{job_id} generation {generation} failed")
         return s, self._job_failed(s, at=ts + LOG_AFTER)
+
+    def site_now(self, cluster: str) -> tuple[Signal, Context, bool]:
+        """VPN 상태 재확인용(docs/classifier.md 9.1절, GPU-220). (정상화 신호, 지금의 보강 값, 지표가 다시 들어오는가).
+        들어옴 = 그 클러스터 Agent 지표가 최근 1분에 표본 3개 이상(정상화 알람과 같은 기준). 이 조회가 실패하면 예외(판단 못 함).
+        보강 값 = 지금의 터널 · 인스턴스 값(못 읽은 값은 None)과, 들어올 때만 지금 그 클러스터에서 도는 작업."""
+        now = self.clock()
+        s = Signal(signal="site_recovered", source="site", alert=VPN_RECHECK_ALERT, cluster=cluster, ts=now)
+        rows = self.query(f'min(count_over_time(up{{job="prometheus-agent", cluster="{_q(cluster)}"}}[1m]))', now)
+        back = bool(rows) and rows[0]["__value__"] >= SITE_BACK_SAMPLES
+        return s, Context(az=UNKNOWN_AZ, collector_healthy=True, jobs=self._cluster_jobs(s, alive=True) if back else None,
+                          site=self._site_readings(s)), back
 
     def nodes_not_ready(self, cluster: str, job_id: str, generation: int) -> tuple[str, ...] | None:
         """그 작업 · 세대의 Pod가 최근 10분 안에 있던 노드 가운데 지금 Ready가 아닌(NotReady · Unknown · 삭제) 노드. 조회 실패는 None.

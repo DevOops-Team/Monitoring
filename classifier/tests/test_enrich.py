@@ -707,3 +707,24 @@ def test_site_recovered_reads_jobs_running_now():
     assert (ctx.jobs, ctx.collector_healthy, ctx.site["vpn_tunnels_up"]) == ((("3f9a1c2e", 3),), True, 2)
     expr = next(e for e, _ in mimir.calls if "kube_pod_labels" in e)
     assert "last_over_time" not in expr        # 지금 도는 것만. 끊기기 전의 Pod를 5분 창으로 끌어오지 않는다
+
+
+def test_site_now_reads_agent_samples_jobs_and_readings():
+    mimir = FakeMimir(count_over_time=[{"__value__": 4.0}], kube_pod_labels=[POD], site_evidence_=evidence_rows(up=2.0))
+    s, ctx, back = Enricher(mimir, clock=lambda: TS, site_evidence=True).site_now("eks-a")
+    assert back and (s.signal, s.source, s.cluster, s.ts) == ("site_recovered", "site", "eks-a", TS)
+    assert (ctx.jobs, ctx.collector_healthy, ctx.site["vpn_tunnels_up"]) == ((("3f9a1c2e", 3),), True, 2)
+    expr = mimir.calls[0][0]
+    assert 'job="prometheus-agent"' in expr and 'cluster="eks-a"' in expr and "[1m]" in expr
+
+
+@pytest.mark.parametrize("samples", [[{"__value__": 2.0}], []])
+def test_site_now_not_arriving(samples):
+    mimir = FakeMimir(count_over_time=samples, kube_pod_labels=[POD], site_evidence_=evidence_rows(up=2.0))
+    _, ctx, back = Enricher(mimir, clock=lambda: TS, site_evidence=True).site_now("eks-a")
+    assert not back and ctx.jobs is None and ctx.site["vpn_tunnels_up"] == 2
+
+
+def test_site_now_agent_query_failure_raises():
+    with pytest.raises(RuntimeError):
+        Enricher(FakeMimir(count_over_time=RuntimeError("mimir down")), clock=lambda: TS).site_now("eks-a")
