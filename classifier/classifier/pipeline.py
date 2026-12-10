@@ -448,6 +448,23 @@ class Pipeline:
             outcome, event = self._send(s, v, ctx, key, dedup.NEW, [], now, None, recheck)
             return outcome, event["event_id"] if event else None
 
+    def recover_site(self, s: Signal, ctx: Context, now: datetime, recheck: tuple[str, str],
+                     job_id: str, generation: int) -> tuple[str, str | None]:
+        """VPN 상태 재확인(recheck.py)이 사이트가 돌아온 것을 확인했을 때, 요청이 가리킨 원본의 정상화 사건을 낸다.
+        (처리 결과, 낸 사건의 event_id). recheck = (요청 ID, 원본 사건 ID). recovers_event_id = 원본 사건 ID.
+        원본을 기억하지 않아도 낸다(재시작 · 1시간 넘은 단절로 잊었을 수 있다). 원본이 실제 VPN HOLD인지는 받는 쪽이 확인한다.
+        중복 제거를 건너뛴다: 자동 정상화가 이미 나갔어도 운영자가 다시 확인하라고 한 것이라 새 event_id로 낸다."""
+        evidence = self.rules.site_evidence(ctx.site)
+        del evidence["cause"]
+        running = None if ctx.jobs is None else (job_id, generation) in ctx.jobs
+        recovered = {**evidence, "state": "recovered", "recovers_event_id": recheck[1], "job_running": running}
+        ctx = replace(ctx, job_id=job_id, generation=generation, jobs=None, site_evidence=recovered)
+        with self._lock:
+            v = self.rules.judge(s, True)
+            key = self.dedup.decide(dedup_target(s, ctx), dedup_code(s), s.ts, v.action).key
+            outcome, event = self._send(s, v, ctx, key, dedup.NEW, [], now, None, recheck)
+            return outcome, event["event_id"] if event else None
+
     def _send(self, s: Signal, v: Verdict, ctx: Context, key: str, kind: str, absorbed: list[Pending],
               now: datetime, received: datetime | None,
               recheck: tuple[str, str] | None = None) -> tuple[str, dict[str, Any] | None]:

@@ -1500,3 +1500,37 @@ def test_site_memory_survives_restart():
     for env in fake.sent:
         third.restore(env)
     assert third.sites == {}
+
+
+# --- VPN 상태 재확인으로 내는 정상화 (GPU-220) ---
+
+def vpn_recheck_signal(t):
+    from classifier.signals import Signal
+    return Signal(signal="site_recovered", source="site", alert="VpnRecheck", cluster="eks-a", ts=at(t))
+
+
+def test_recover_site_publishes_again_for_the_requested_origin():
+    pipe, fake, _, _ = down_then_back(jobs=((JOB, GEN),))
+    assert pipe.handle(recovered(at(570)), at(600)) == p.PUBLISHED      # 자동 정상화는 이미 나갔다
+    down, auto = (m["payload"] for m in fake.sent)
+    ctx = Context(az="unknown", collector_healthy=True, jobs=((JOB, GEN),), site=site_readings(up=2, now=660))
+    outcome, event_id = pipe.recover_site(vpn_recheck_signal(660), ctx, at(660), ("vpn-req-1", down["event_id"]), JOB, GEN)
+    assert outcome == p.PUBLISHED and len(fake.sent) == 3
+    e = fake.sent[2]["payload"]
+    assert e["event_id"] == event_id != auto["event_id"]
+    assert (e["job_id"], e["generation"], e["source"], e["category"], e["suggested_action"], e["collector_healthy"]) == (
+        JOB, GEN, "site", "site", "none", True)
+    assert e["site_evidence"]["recovers_event_id"] == down["event_id"] and e["site_evidence"]["state"] == "recovered"
+    assert e["site_evidence"]["job_running"] is True and "cause" not in e["site_evidence"]
+    assert (e["recheck_request_id"], e["source_event_id"]) == ("vpn-req-1", down["event_id"])
+
+
+def test_recover_site_without_memory_of_the_origin():
+    """재시작 · 1시간 넘은 단절로 원본을 잊었어도 요청이 가리킨 원본으로 낸다. 멈춘 실행이면 job_running false."""
+    pipe, fake, _ = evidence_pipe()
+    ctx = Context(az="unknown", collector_healthy=True, jobs=(), site=site_readings(up=2, now=660))
+    outcome, _ = pipe.recover_site(vpn_recheck_signal(660), ctx, at(660), ("vpn-req-2", "0123456789abcdef0123456789abcdef"), JOB, GEN)
+    e = fake.sent[0]["payload"]
+    assert outcome == p.PUBLISHED
+    assert (e["job_id"], e["site_evidence"]["recovers_event_id"], e["site_evidence"]["job_running"]) == (
+        JOB, "0123456789abcdef0123456789abcdef", False)
