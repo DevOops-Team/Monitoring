@@ -1574,6 +1574,19 @@ def test_site_down_with_moved_event_ts_still_escalates_to_evacuate():
     assert [m["payload"]["suggested_action"] for m in fake.sent] == ["hold", "fence_evacuate"]
 
 
+def test_site_eks_hold_while_lifecycle_unknown_still_escalates_with_moved_event_ts():
+    """EKS 장애인데 처음엔 job.lifecycle을 못 읽어 hold로 냈다. 원인은 그대로(eks)여도 읽게 되면 대피를 내야 한다(보안 검토 지적).
+    다시 내지 않는 것은 늘 hold인 VPN 단절만이다."""
+    pipe, fake, box = evidence_pipe()
+    pipe.lifecycle.healthy = False
+    box["site"] = site_readings(running=0)
+    assert pipe.handle(site(), at(150)) == p.PUBLISHED
+    pipe.lifecycle.healthy = True
+    box["site"] = site_readings(running=0, now=700)
+    assert pipe.handle(site(at(525)), at(700)) == p.PUBLISHED
+    assert [m["payload"]["suggested_action"] for m in fake.sent] == ["hold", "fence_evacuate"]
+
+
 def test_site_recovered_after_eks_failure_does_not_wait_for_tunnel():
     """EKS 장애(터널은 살아 있었다)로 낸 사건의 정상화는 터널 값을 기다리지 않는다(컨트롤러가 터널 값을 보는 것은 VPN 단절뿐)."""
     pipe, fake, _, box = down_then_back(jobs=((JOB, GEN),), down=site_readings(running=0))
