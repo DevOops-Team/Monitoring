@@ -244,9 +244,10 @@ class Pipeline:
         """작업마다 사건 1건. 조회가 실패하면 job_id 없는 1건(컨트롤러가 HOLD → 사람이 본다).
         근거를 읽었으면(SITE_EVIDENCE) 원인을 정해 싣는다. 알람이 울리는 동안 재전송마다 다시 읽으므로 원인이 달라질 수 있다:
         조치가 달라지면 재판정으로 나간다(중복 제거). 「모르겠다」는 hold라서 먼저 낸 판정을 뒤집지 않는다.
-        아직 정상화하지 않은 끊김(self.sites)이 있는 작업 · 세대에 같은 원인의 끊김은 다시 내지 않는다: 회선이 붙으며 Agent가
-        밀린 표본을 채우는 동안 알람이 계속 울리고 event_ts(마지막 표본 시각)만 밀려 새 키가 된다(12/11 14:48:20 → 14:57:05).
-        또 내면 기억이 둘째 사건으로 바뀌어 정상화가 그것만 닫고 첫 HOLD가 남는다. 원인이 바뀌면(VPN 단절 → EKS 장애) 낸다."""
+        아직 정상화하지 않은 VPN 단절(self.sites, management_path)이 있는 작업 · 세대에 VPN 단절은 다시 내지 않는다: 회선이 붙으며
+        Agent가 밀린 표본을 채우는 동안 알람이 계속 울리고 event_ts(마지막 표본 시각)만 밀려 새 키가 된다(12/11 14:48:20 → 14:57:05).
+        또 내면 기억이 둘째 사건으로 바뀌어 정상화가 그것만 닫고 첫 HOLD가 남는다. VPN 단절은 늘 hold라 막아도 잃는 판정이 없다.
+        다른 원인은 막지 않는다: EKS 장애도 처음엔 job.lifecycle을 못 읽어 hold로 냈다가 대피로 바뀌어야 할 수 있다."""
         if ctx.site is not None:
             ctx = replace(ctx, site_evidence=self.rules.site_evidence(ctx.site))
         if ctx.jobs is None:
@@ -262,7 +263,7 @@ class Pipeline:
         outcomes = []
         for job, gen in jobs:
             known = self.sites.get((s.cluster, job, gen))
-            if cause is not None and known is not None and known[2] == cause:
+            if cause == "management_path" and known is not None and known[2] == cause:
                 log("site.still_down", cluster=s.cluster, job_id=job, generation=gen, event_id=known[0], cause=cause)
                 outcomes.append(DUPLICATE)
                 continue
