@@ -1551,6 +1551,29 @@ def test_site_recovered_soon_after_down_does_not_take_its_key():
     assert back["dedup_key"] == f"eks-a/{JOB}|site_recovered|{int(at(30).timestamp())}" != down["dedup_key"]
 
 
+def test_site_down_with_moved_event_ts_keeps_the_first_event():
+    """12/11 15:00 실측: 터널이 붙으며 Agent가 밀린 표본을 채우는 동안 알람이 계속 울리고 event_ts(마지막 표본 시각)만
+    14:48:20 → 14:57:05로 밀렸다. 새 키라 같은 단절의 hold가 또 나가 기억을 덮어썼고, 정상화가 둘째 것만 닫아 첫 HOLD가 남았다.
+    → 아직 정상화하지 않은 같은 원인의 끊김이 있으면 다시 내지 않는다."""
+    pipe, fake, box = evidence_pipe()
+    box["site"] = site_readings(up=0)
+    assert pipe.handle(site(), at(150)) == p.PUBLISHED
+    first = fake.sent[0]["payload"]
+    box["site"] = site_readings(up=0, now=700)
+    assert pipe.handle(site(at(525)), at(700)) == p.DUPLICATE
+    assert len(fake.sent) == 1 and pipe.sites[("eks-a", JOB, GEN)][0] == first["event_id"]
+
+
+def test_site_down_with_moved_event_ts_still_escalates_to_evacuate():
+    """같은 단절이라도 원인이 바뀌면(VPN 단절 중 인스턴스도 죽음) 대피는 낸다."""
+    pipe, fake, box = evidence_pipe()
+    box["site"] = site_readings(up=0)
+    assert pipe.handle(site(), at(150)) == p.PUBLISHED
+    box["site"] = site_readings(up=2, running=0, now=700)
+    assert pipe.handle(site(at(525)), at(700)) == p.PUBLISHED
+    assert [m["payload"]["suggested_action"] for m in fake.sent] == ["hold", "fence_evacuate"]
+
+
 def test_site_recovered_after_eks_failure_does_not_wait_for_tunnel():
     """EKS 장애(터널은 살아 있었다)로 낸 사건의 정상화는 터널 값을 기다리지 않는다(컨트롤러가 터널 값을 보는 것은 VPN 단절뿐)."""
     pipe, fake, _, box = down_then_back(jobs=((JOB, GEN),), down=site_readings(running=0))
