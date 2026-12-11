@@ -1444,7 +1444,7 @@ def test_site_recovered_is_one_event_per_down_event():
         "instances_running": 5, "instances_impaired": 0, "aws_observed_at": "2026-11-18T14:11:51Z",
         "recovers_event_id": downs[0]["event_id"], "job_running": True}
     assert backs[1]["site_evidence"]["job_running"] is False        # 돌아와 보니 그 작업의 Pod가 없다
-    assert backs[0]["dedup_key"] == f"eks-a/{JOB}|site|{int(at(570).timestamp())}" != downs[0]["dedup_key"]
+    assert backs[0]["dedup_key"] == f"eks-a/{JOB}|site_recovered|{int(at(570).timestamp())}" != downs[0]["dedup_key"]
     assert pipe.sites == {}
     assert pipe.handle(recovered(at(630)), at(660)) == p.NO_JOBS    # 알람은 10분 울리지만 한 번만 낸다
     assert len(fake.sent) == 4
@@ -1526,6 +1526,29 @@ def test_site_recovered_after_vpn_hold_waits_for_aws_tunnel_up():
     box["site"] = site_readings(up=2, now=720)
     assert pipe.handle(recovered(at(570)), at(720)) == p.PUBLISHED
     assert fake.sent[-1]["payload"]["site_evidence"]["vpn_tunnels_up"] == 2 and pipe.sites == {}
+
+
+def test_site_down_again_right_after_recovery_is_published():
+    """12/11 실측: 정상화(event_ts 14:01:50) 직후 터널이 다시 끊겨 새 끊김 알람의 event_ts가 14:02:35(45초 차).
+    정상화와 끊김이 같은 키(대상|site|시각)를 써서 새 hold가 ±45초 창의 중복으로 걸러졌고, 기억에도 안 남아 정상화도 못 냈다.
+    → 정상화는 코드를 site_recovered로 따로 둔다."""
+    pipe, fake, _, box = down_then_back(jobs=((JOB, GEN),))
+    assert pipe.handle(recovered(at(570)), at(600)) == p.PUBLISHED
+    box["site"] = site_readings(up=0, now=660)
+    assert pipe.handle(site(at(615)), at(660)) == p.PUBLISHED
+    again = fake.sent[-1]["payload"]
+    assert (again["suggested_action"], again["site_evidence"]["cause"]) == ("hold", "management_path")
+    assert set(pipe.sites) == {("eks-a", JOB, GEN)}                         # 다시 붙으면 이 사건의 정상화가 나간다
+
+
+def test_site_recovered_soon_after_down_does_not_take_its_key():
+    """끊김 뒤 45초 안에 정상화가 오면, 같은 키를 쓰던 때는 정상화가 끊김의 키를 이어받았다(재판정으로 보임)."""
+    pipe, fake, _, box = down_then_back(jobs=((JOB, GEN),))
+    down = fake.sent[0]["payload"]
+    box["site"] = site_readings(up=2, now=200)
+    assert pipe.handle(recovered(at(30)), at(200)) == p.PUBLISHED
+    back = fake.sent[-1]["payload"]
+    assert back["dedup_key"] == f"eks-a/{JOB}|site_recovered|{int(at(30).timestamp())}" != down["dedup_key"]
 
 
 def test_site_recovered_after_eks_failure_does_not_wait_for_tunnel():

@@ -62,7 +62,7 @@
 
 **키 만들기 (분류기)**
 
-- 대상 = `gpu_uuid` (spot · node는 `node`, site는 `cluster/job_id` — 작업마다 다른 사건이라서. `job_id`가 null이면 `cluster`. 학습 작업 실패 · 학습 멈춤은 `cluster/job_id/g<세대>`), 코드 = `raw.xid` (없으면 `source`. 학습 멈춤만 `stall` — `source`가 작업 실패와 같은 `pod`라 키가 겹치지 않게). 예 `eks-a/3f9a1c2e|site|1795010531` · `eks-a/3f9a1c2e/g3|pod|1795010531` · `eks-a/3f9a1c2e/g3|stall|1795010531`
+- 대상 = `gpu_uuid` (spot · node는 `node`, site는 `cluster/job_id` — 작업마다 다른 사건이라서. `job_id`가 null이면 `cluster`. 학습 작업 실패 · 학습 멈춤은 `cluster/job_id/g<세대>`), 코드 = `raw.xid` (없으면 `source`. 학습 멈춤만 `stall` — `source`가 작업 실패와 같은 `pod`라 키가 겹치지 않게. 사이트 정상화(`site` · `none`)는 `site_recovered` — 끊김 사건과 키가 겹치면 45초 안에 다시 끊긴 사건이 중복으로 걸러진다(2026-12-11)). 예 `eks-a/3f9a1c2e|site|1795010531` · `eks-a/3f9a1c2e|site_recovered|1795010891` · `eks-a/3f9a1c2e/g3|pod|1795010531` · `eks-a/3f9a1c2e/g3|stall|1795010531`
 - 같은 대상+코드 이벤트가 이미 본 사건의 기준 시각 **±45초** 안의 `ts`면 같은 사건 → 그 사건의 키를 그대로 쓴다
 - 아니면 새 사건 → 이 이벤트의 `ts`(epoch 초)가 기준 시각
 - 비교는 도착 시각이 아니라 `ts`(신호 발생 시각)로 한다. 로그 경로가 몇 시간 뒤 살아나 밀린 줄이 와도 같은 사건으로 묶인다
