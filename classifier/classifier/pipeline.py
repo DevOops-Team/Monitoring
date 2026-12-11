@@ -53,7 +53,7 @@ PUBLISH_FAILED = "publish_failed"   # Kafka 전달 실패. 웹훅이 503을 돌�
 DEFERRED = "deferred"               # Pod 종료. 30초 뒤 판정(그 작업의 노드가 죽는 중이면 노드 사건을 더 기다린다)
 INTENDED = "intended"               # Pod 종료. 펜싱 · 사용자 중단
 STALE = "stale_generation"          # Pod 종료. 옛 세대의 뒤늦은 종료
-ABSORBED = "absorbed"               # Pod 종료. 같은 작업 · 세대의 원인 사건에 묶임
+ABSORBED = "absorbed"               # Pod 종료 · 스팟 예고. 같은 작업 · 세대의 원인 사건(스팟은 먼저 낸 다른 노드의 예고)에 묶임
 NO_JOBS = "no_jobs"                 # 사이트 · 사이트 정상화 · 노드 소실 · 스팟 예고. 그 클러스터(노드)에 돌던 작업이 없다(또는 전부 펜싱 · 중단 · 옛 세대)
 
 
@@ -96,6 +96,8 @@ class Pipeline:
         # (cluster, job_id, generation) → 원인 근거(site_evidence)를 실어 낸 사이트 사건의 (event_id, 신호 시각, cause)
         # 정상화(_site_recovered)를 내면 지운다 → 남아 있는 것 = 아직 정상화를 안 보낸 사건
         self.sites: dict[tuple[str, str | None, int | None], tuple[str, datetime, str]] = {}
+        # (job_id, generation) → 스팟 예고로 처음 사건을 낸 (노드, 신호 시각). 같은 작업의 다른 노드 예고는 같은 회수다(_node_lost)
+        self.spots: dict[tuple[str, int], tuple[str, datetime]] = {}
         self._lock = threading.Lock()       # 웹훅은 스레드 풀, 대기 처리는 타이머 스레드에서 돈다
 
         self.registry = CollectorRegistry()
@@ -154,6 +156,8 @@ class Pipeline:
                 del self.stragglers[key]
             for key in [k for k, (_, ts, _) in self.sites.items() if ts < now - intended.KEEP]:
                 del self.sites[key]
+            for key in [k for k, (_, ts) in self.spots.items() if ts < now - timedelta(seconds=dedup.KEEP_SECONDS)]:
+                del self.spots[key]
 
     def restore(self, envelope: dict[str, Any]) -> None:
         """시작할 때 Kafka gpu.fault에서 읽은, 전에 낸 이벤트 1건을 기억에 되돌린다 (7절)."""
@@ -176,6 +180,8 @@ class Pipeline:
                     self.stragglers[key] = (max(at, last[0]) if last else at,
                                             STRAGGLER_AGAIN_MAX if e["suggested_action"] == "hold"
                                             else last[1] + 1 if last else 0)
+                if e["source"] == "spot" and e["job_id"] and e["generation"] is not None and e["node"]:
+                    self.spots.setdefault((e["job_id"], e["generation"]), (e["node"], ts))   # 토픽은 낸 순서 → 첫 건이 남는다
                 # 멈춤 사건은 source가 pod지만 종료가 아니라 원인이다(_stall). dedup_key의 코드로 구분한다
                 if e["source"] != "pod" or e["dedup_key"].split("|")[1] == STALL_CODE:
                     self._remember_cause(e["job_id"], e["generation"], e["suggested_action"], ts)
@@ -288,7 +294,9 @@ class Pipeline:
     def _node_lost(self, s: Signal, ctx: Context, now: datetime) -> str:
         """노드 소실 · 스팟 회수 예고. 그 노드에서 돌던 작업의 사건 1건. 작업이 없던 노드면 내지 않는다.
         조회가 실패했거나 작업이 여럿이면 job_id 없는 1건(컨트롤러가 HOLD → 사람이 본다).
-        같은 작업의 다른 노드도 사라지면 노드마다 1건씩 나가고, 둘째 건부터는 컨트롤러가 이미 복구 중이라 닫는다."""
+        노드 소실은 같은 작업의 다른 노드도 사라지면 노드마다 1건씩 나간다(11/24 결정. 둘째 건부터는 컨트롤러가 HOLD `other`로 기록한다).
+        스팟 예고는 작업 · 세대마다 1건: 회수는 여러 노드에 한꺼번에 오고(12/10 eks-b 4대 → 사건 4건 → HOLD 4건),
+        회수 대상 노드는 AWS가 cordon하므로 첫 건만 내도 새 세대가 그 노드로 가지 않는다. 첫 노드의 재전송은 그대로 중복 제거로 간다."""
         if ctx.jobs is None or len(ctx.jobs) > 1:
             return self._emit(s, replace(ctx, jobs=None), now)
         if not ctx.jobs:
@@ -299,8 +307,15 @@ class Pipeline:
             return INTENDED
         if gen is not None and (self.lifecycle.latest(job) or 0) > gen:
             return STALE
+        first = self.spots.get((job, gen)) if s.signal == "spot" else None
+        if first and first[0] != s.node:
+            log("spot.grouped", cluster=s.cluster, node=s.node, job_id=job, generation=gen, first_node=first[0])
+            return ABSORBED
         # job.lifecycle을 못 읽으면 위 거르기가 비어 있다 → 취소된 작업을 되살리지 않게 hold (Pod 종료와 같은 기준)
-        return self._emit(s, replace(ctx, job_id=job, generation=gen, jobs=None), now, hold=not self.lifecycle.healthy)
+        outcome = self._emit(s, replace(ctx, job_id=job, generation=gen, jobs=None), now, hold=not self.lifecycle.healthy)
+        if s.signal == "spot" and gen is not None and outcome in (PUBLISHED, DUPLICATE):
+            self.spots.setdefault((job, gen), (s.node, s.ts))
+        return outcome
 
     def _straggler(self, s: Signal, ctx: Context, now: datetime) -> str:
         """작업 · 세대 · 노드마다 1건. 이득을 계산해 낸 뒤에는 남은 스텝이 줄어 판정이 달라져도 다시 내지 않는다

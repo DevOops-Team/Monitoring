@@ -489,6 +489,8 @@ relocator가 스트래글러로 격리한 노드의 GPU가 지금도 느린지 �
 주입은 세 가지다(④ 노드 종료 · ⑤ 클러스터는 절차 초안만 있다). ① trainer 강제 종료(학습 Pod 장애, 룰부터 전부 실제 경로) ② 한송이 시나리오 Xid 79 → 48(분류기에 시험 알람을 직접 넣음, 룰은 건너뜀) ③ `dcgmi`로 DCGM 엔진에 Xid를 넣음(GPU 고장, 룰부터 실제 경로).
 ③은 dcgm-exporter 사이드카가 GPU를 잡았을 때만 한다(「EKS가 뜬 날 확인 순서」 4번). 순서는 ① → ② → ③.
 
+**EKS 주입 Pod는 원본 YAML로 올라가지 않는다(2026-12-10부터).** 개인 권한을 `DevOopsGpuFaultOperator`로 좁히면서(기현) `monitoring`의 `net-block` · `gpu-clock` · `xid-test`만, GPU 노드 선택(`devoops/gpu=true`) · `automountServiceAccountToken: false` · `activeDeadlineSeconds: 7200`을 더한 모양만 허용한다. 아래의 `sed … | kubectl apply`는 거부된다 → 기현이 준 틀(lab `fault-injection/eks-fault-pods-20261210/`, `python3 -I prepare_fault_pod.py net-block --node <노드> | kubectl apply -f -`)로 올린다. kubeconfig는 주입용 `~/.kube/eks-<a|b>-fault.yaml`(AWS 프로필 `devoops-fault`). 클러스터를 다시 만들면 EKS 접근 등록이 빠진다(기현에게 다시 요청).
+
 **주입 전에 복구 컨트롤러의 모드를 확인한다**(Gitops `onprem/controllers/recovery-controller/overlays/onprem/config.json`의 `mode` · `execution_enabled`). 실행 모드면 주입할 때 실제로 복구(새 세대 제출 · 노드 격리)가 일어나므로 주입마다 한송이에게 먼저 알리고 순서를 맞춘다. 격리 해제는 한송이가 한다. observe면 `gpu.fault` 발행까지만 보이고 아래 표의 복구 줄(T4 · T5)은 나오지 않는다(11/23이 그랬다).
 
 **준비** (위 「EKS가 뜬 날 확인 순서」 1 ~ 10이 끝난 뒤)
