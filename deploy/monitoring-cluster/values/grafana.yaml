@@ -29,6 +29,28 @@ persistence:
 deploymentStrategy:
   type: Recreate                 # PVC가 ReadWriteOnce라 새 Pod와 옛 Pod가 동시에 잡을 수 없음
 
+# Grafana 관리 알림(아래 alerting:)을 외부 Alertmanager로 보낸다 (GPU-407).
+# 데이터소스의 handleGrafanaManagedAlerts만으로는 안 간다: "보낼 곳"(alertmanagersChoice)이 저장돼 있지 않으면
+# internal로 동작해 Grafana 내부 AM에만 머문다(12/11 확인, 로그 "Sending alerts to local notifier").
+# 이 값은 파일 프로비저닝이 없고 API(DB 저장)로만 바뀐다 → 뜰 때마다 external로 맞춘다.
+# 실패해도 Pod는 살린다(알림만 안 감). 확인: GET /api/v1/ngalert → "alertmanagersChoice":"external"
+lifecycleHooks:
+  postStart:
+    exec:
+      command:
+        - sh
+        - -c
+        - |
+          for i in $(seq 60); do
+            curl -sf -o /dev/null http://localhost:3000/api/health && break
+            sleep 2
+          done
+          curl -s -o /dev/null -u "$GF_SECURITY_ADMIN_USER:$GF_SECURITY_ADMIN_PASSWORD" \
+            -H 'Content-Type: application/json' -X POST \
+            -d '{"alertmanagersChoice":"external"}' \
+            http://localhost:3000/api/v1/ngalert/admin_config
+          exit 0
+
 # 클러스터 밖 주소 http://172.30.0.35:3000
 service:
   type: LoadBalancer
