@@ -13,6 +13,7 @@ DCGM_XID_METRIC = "DCGM_FI_DEV_XID_ERRORS"
 STRAGGLER_METRIC = "train_rank_compute_seconds_ratio"      # 그 랭크 계산 시간 ÷ 랭크 중앙값 (알람 annotation ratio)
 STALL_METRIC = "train_current_step"     # 멈춤 사건의 근거 지표. 값은 싣지 않는다(알람이 주지 않는다)
 STALL_CODE = "stall"                    # 멈춤 사건의 dedup_key 코드
+SITE_RECOVERED_CODE = "site_recovered"  # 사이트 정상화 사건의 dedup_key 코드
 
 
 @dataclass(frozen=True)
@@ -58,9 +59,13 @@ def dedup_target(s: Signal, ctx: Context) -> str:
 
 
 def dedup_code(s: Signal) -> str:
-    """코드 = xid, 없으면 source. 멈춤은 source가 pod라 작업 실패와 대상 · 코드가 같아진다 → 따로 stall."""
+    """코드 = xid, 없으면 source. 멈춤은 source가 pod라 작업 실패와 대상 · 코드가 같아진다 → 따로 stall.
+    사이트 정상화도 source가 site라 끊김과 같아진다 → 따로 site_recovered. 같으면 ±45초 창 안의 다음 끊김(hold)이
+    정상화의 중복으로 걸러진다(12/11 터널 재끊김에서 사건이 안 나감)."""
     if s.signal == "stall":
         return STALL_CODE
+    if s.signal == "site_recovered":
+        return SITE_RECOVERED_CODE
     return str(s.xid) if s.xid is not None else s.source
 
 
