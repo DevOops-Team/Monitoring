@@ -1056,6 +1056,37 @@ def test_spot_notice_skips_fenced_and_stale_jobs():
     assert fake.sent == []
 
 
+def test_spot_notices_of_one_job_on_several_nodes_publish_one_event():
+    """12/10 eks-b 실제 회수: 한 작업의 노드 4대가 15초 사이에 예고 → 노드마다 사건 4건 →
+    컨트롤러가 첫 건만 복구하고 3건은 HOLD `other`, 작업 실패는 후보가 4건이라 `ambiguous_job_failure` → Slack 4번.
+    같은 작업 · 세대는 첫 노드의 사건 1건만 낸다. 첫 노드의 재전송은 그대로 중복 제거로 간다."""
+    pipe, fake, _ = node_pipe(((JOB, GEN),))
+    assert pipe.handle(spot_notice("node-0"), at(30)) == p.PUBLISHED
+    for node in ("node-1", "node-2", "node-3"):
+        assert pipe.handle(spot_notice(node, ts=at(10)), at(45)) == p.ABSORBED
+    assert pipe.handle(spot_notice("node-0"), at(90)) == p.DUPLICATE
+    assert [m["payload"]["node"] for m in fake.sent] == ["node-0"]
+
+
+def test_spot_notice_of_the_next_generation_is_a_new_event():
+    pipe, fake, _ = node_pipe(((JOB, GEN),))
+    assert pipe.handle(spot_notice("node-0"), at(30)) == p.PUBLISHED
+    pipe.enrich = lambda s: Context(az="us-east-2a", collector_healthy=True, jobs=((JOB, GEN + 1),))
+    assert pipe.handle(spot_notice("node-5", ts=at(600)), at(630)) == p.PUBLISHED
+    assert [(m["payload"]["node"], m["payload"]["generation"]) for m in fake.sent] == [
+        ("node-0", GEN), ("node-5", GEN + 1)]
+
+
+def test_restore_remembers_spot_event_so_other_nodes_stay_grouped():
+    """대장이 바뀐 뒤에 온 같은 작업 · 세대의 다른 노드 예고도 새 사건으로 내지 않는다."""
+    pipe, fake, life = node_pipe(((JOB, GEN),))
+    pipe.handle(spot_notice("node-0"), at(30))
+    fresh = p.Pipeline(pipe.rules, pipe.publisher, pipe.enrich, life)
+    fresh.restore(fake.sent[0])
+    assert fresh.handle(spot_notice("node-1", ts=at(10)), at(45)) == p.ABSORBED
+    assert len(fake.sent) == 1
+
+
 # --- 모델의 답으로 조치를 정한다 (ADR-45, GPU-191, docs/classifier.md 5.4절) ---
 
 class FakeModel:
