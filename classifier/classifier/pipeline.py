@@ -268,12 +268,15 @@ class Pipeline:
         예외: VPN 단절(management_path)로 낸 hold는 펜싱(job.fenced)으로 멈춘 것만으로는 빼지 않는다. 컨트롤러가 VPN 단절 때
         세대를 올려 학습을 멈추고 정상화를 받아 다시 시작할 수 있어, 멈췄다고 빼면 재개 신호가 사라진다(GPU-220).
         사용자가 중단했거나 더 새 세대가 실제로 제출된 작업은 VPN 단절이어도 내지 않는다.
-        알람은 10분 동안 다시 오지만, 낸 것은 기억에서 지워 한 번만 나간다. 못 낸 것은 남아 다음 재전송 때 다시 해 본다."""
+        VPN 단절로 낸 hold는 AWS가 터널 UP을 보일 때까지 내지 않는다: 컨트롤러는 터널 UP을 실은 정상화만 받는데(K8s vpn_hold.py),
+        AWS 반영이 지표보다 약 80초 늦어 지표가 돌아온 즉시 내면 터널 0이 실린다(12/11 실측 → vpn_recovery_evidence_invalid).
+        알람은 10분 동안 다시 오지만, 낸 것은 기억에서 지워 한 번만 나간다. 못 낸 것 · 기다리는 것은 남아 다음 재전송 때 다시 해 본다."""
         if ctx.site is None:        # 근거를 읽지 않는 설정(SITE_EVIDENCE 꺼짐)이면 정상화할 사건도 낸 적이 없다
             return NO_JOBS
         evidence = self.rules.site_evidence(ctx.site)
         del evidence["cause"]       # 원인은 끊김 사건의 것이다. 정상화에는 그때의 값만 싣는다
-        outcomes = []
+        tunnel_up = self.rules.site_back(ctx.site)      # 버튼(VPN 상태 재확인)과 같은 기준. 근거가 낡았으면 None
+        outcomes, waiting = [], []
         for (cluster, job, gen), (event_id, _, cause) in list(self.sites.items()):
             if cluster != s.cluster:
                 continue
@@ -281,11 +284,17 @@ class Pipeline:
             if job and gen is not None and (stopped(job, gen) or (self.lifecycle.latest(job) or 0) > gen):
                 del self.sites[(cluster, job, gen)]
                 continue
+            if cause == "management_path" and not tunnel_up:
+                waiting.append(job)
+                continue
             running = None if job is None or ctx.jobs is None else (job, gen) in ctx.jobs
             recovered = {**evidence, "state": "recovered", "recovers_event_id": event_id, "job_running": running}
             outcomes.append(self._emit(s, replace(ctx, job_id=job, generation=gen, jobs=None, site_evidence=recovered), now))
+        if waiting:
+            log("site_recovered.waiting_tunnel", cluster=s.cluster, jobs=waiting,
+                vpn_tunnels_up=evidence["vpn_tunnels_up"], aws_observed_at=evidence["aws_observed_at"])
         if not outcomes:
-            return NO_JOBS
+            return DEFERRED if waiting else NO_JOBS
         for outcome in (PUBLISH_FAILED, PUBLISHED):
             if outcome in outcomes:
                 return outcome

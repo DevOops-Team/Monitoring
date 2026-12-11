@@ -1514,6 +1514,27 @@ def test_site_recovered_retries_what_failed_to_publish():
     assert len(fake.sent) == 2 and pipe.sites == {}
 
 
+def test_site_recovered_after_vpn_hold_waits_for_aws_tunnel_up():
+    """12/11 실측: 지표는 14:01:50에 돌아왔는데 AWS는 14:03:14에야 터널 UP(약 80초 늦음). 터널 0을 실은 정상화는
+    컨트롤러가 vpn_recovery_evidence_invalid로 버린다 → VPN 단절로 낸 hold는 AWS가 터널 UP을 보일 때까지 기억해 두고 재전송 때 낸다."""
+    pipe, fake, _, box = down_then_back(jobs=((JOB, GEN),))
+    box["site"] = site_readings(up=0, now=600)
+    assert pipe.handle(recovered(at(570)), at(600)) == p.DEFERRED
+    box["site"] = site_readings(up=2, age=200, now=660)                      # 근거가 낡았으면 판단 못 함 → 기다린다
+    assert pipe.handle(recovered(at(570)), at(660)) == p.DEFERRED
+    assert len(fake.sent) == 1 and set(pipe.sites) == {("eks-a", JOB, GEN)}
+    box["site"] = site_readings(up=2, now=720)
+    assert pipe.handle(recovered(at(570)), at(720)) == p.PUBLISHED
+    assert fake.sent[-1]["payload"]["site_evidence"]["vpn_tunnels_up"] == 2 and pipe.sites == {}
+
+
+def test_site_recovered_after_eks_failure_does_not_wait_for_tunnel():
+    """EKS 장애(터널은 살아 있었다)로 낸 사건의 정상화는 터널 값을 기다리지 않는다(컨트롤러가 터널 값을 보는 것은 VPN 단절뿐)."""
+    pipe, fake, _, box = down_then_back(jobs=((JOB, GEN),), down=site_readings(running=0))
+    box["site"] = site_readings(up=0, now=600)
+    assert pipe.handle(recovered(at(570)), at(600)) == p.PUBLISHED
+
+
 def test_site_memory_survives_restart():
     """재시작한 분류기가 gpu.fault에서 끊김 사건을 되살려 정상화를 낸다. 이미 정상화까지 나간 사건은 되살리지 않는다."""
     pipe, fake, _, box = down_then_back()
