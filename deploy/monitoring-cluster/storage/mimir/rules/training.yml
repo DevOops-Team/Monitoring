@@ -62,6 +62,23 @@ groups:
           summary: '랭크 사이 통신 의심: job {{ $labels.job_id }} · 세대 {{ $labels.generation }} ({{ $labels.cluster }}) — step이 멈췄는데 GPU는 돌고 노드 송신이 거의 없다'
           standard: MON-STD-36
 
+      # 학습이 train이 아닌 단계(eval · export · busy)에 30분째 머문다 (MON-STD-39, GPU-418). 사람용(Slack)이고 분류기 입력이 아니다.
+      # 이 단계들에서는 step이 안 오르는 게 정상이라 FailoverTrainingStalled(failover.yml)가 보지 않는다 → 그 단계에서 진짜로 멈추면 자동 복구가 없다.
+      # 그 빈자리를 사람이 보게 한다. 단계는 학습 코드가 알린다(train_stage, Data v1.28.0): 한 랭크라도 그 단계면 값 1
+      #  · 30분 = 가설(사용자 결정 12/11). 평가 · 내보내기가 30분을 넘는 학습이면 오탐이다 → 실제 값이 쌓이면 다시 정한다
+      #  · 단계가 바뀌면(eval → export) 다시 30분을 센다
+      - alert: TrainingStageLong
+        expr: >
+          max by (cluster, job_id, generation, stage) (
+            train_stage{job="annotated-pods", namespace="training", container="trainer", stage=~"eval|export|busy"}
+          ) == 1
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: '학습이 {{ $labels.stage }} 단계에 30분째 머문다: job {{ $labels.job_id }} · 세대 {{ $labels.generation }} ({{ $labels.cluster }}) — 이 단계에서는 학습 멈춤 자동 복구가 동작하지 않는다'
+          standard: MON-STD-39
+
   # 기록한다(GPU-191). 알람은 위 TrainingNetworkSuspect가 이 기록을 본다. 「조용히 멈춘 학습」 = 죽지는 않았는데 랭크들이 서로를 기다리며 멈춘 상태.
   # 통신이 막히면 학습 로그에 아무 줄도 안 찍히고, 약 10분 뒤 NCCL이 시간 초과로 스스로 죽어야 복구가 시작된다.
   # 그 10분을 줄이는 신호로 쓰려고, 먼저 이 조건이 실제로 언제 걸리는지 시계열로 남긴다(값 1 = 걸림).

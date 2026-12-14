@@ -214,6 +214,9 @@ groups:
       # 조건(전부): ① 최근 90초 창의 표본(15초 수집이면 6개)이 전부 같은 값이고 그 상태가 for 15초 → 마지막으로 오른 뒤 90초에 울린다 ② step > 0
       #   ③ 그 창에 모든 랭크의 표본이 5개 이상 들어왔다 — 사이트 장애 · 노드 종료로 지표가 끊긴 것은 멈춤이 아니다
       #   ④ 멈추기 전 5분 동안 step이 3번 이상 올랐다 — 첫 step 근처의 느린 구간은 뺀다. 이 조건 때문에 멈춘 지 약 6분 30초가 지나면 꺼진다
+      #   ⑤ 그 90초 내내 모든 랭크가 train 단계였다(GPU-418) — eval · export · busy처럼 step이 안 오르는 게 정상인 단계는 멈춤이 아니다.
+      #     12/11 시험: 학습 중간에 150초 쉬는 코드가 멀쩡한 학습을 재시작시켰다. 단계는 학습 코드가 직접 알린다(train_stage, Data v1.28.0).
+      #     단계 지표가 없는 작업(옛 trainer 이미지)은 이 조건이 성립하지 않아 울리지 않는다 → 그 작업은 Pod 종료 알람(약 10분 뒤)으로 잡힌다
       # 근거: 11/23 ~ 12/08 이력(작업 · 세대 199개)에 대입하면 통신 주입 구간에서만 걸린다(docs/classifier.md 3.4절)
       # 스트래글러처럼 「상태」다: 멈춘 동안 계속 울리고 분류기가 작업 · 세대마다 1건만 낸다.
       # event_ts = 멈추기 시작한 시각(마지막으로 오른 표본) = pending이 된 시각(ALERTS_FOR_STATE) − 75초. 울리는 내내 같은 값이다
@@ -227,6 +230,8 @@ groups:
           (min by (cluster, job_id, generation) (count_over_time(train_current_step{job="annotated-pods", namespace="training", container="trainer"}[90s])) >= 5)
           and on (cluster, job_id, generation)
           (max by (cluster, job_id, generation) (changes(train_current_step{job="annotated-pods", namespace="training", container="trainer"}[5m] offset 90s)) >= 3)
+          and on (cluster, job_id, generation)
+          (min by (cluster, job_id, generation) (min_over_time(train_stage{job="annotated-pods", namespace="training", container="trainer", stage="train"}[90s])) == 1)
         for: 15s
         labels:
           pipeline: failover
