@@ -203,6 +203,14 @@ def test_oom_wins_over_evicted():
     assert rules.judge(signal(**JOB_FAILED), True, oom=True, evicted="pod").action == "refuse"
 
 
+def test_node_wide_oom_is_infra_restart_even_when_the_reason_is_oomkilled():
+    # 노드 전체 메모리가 바닥나 커널이 죽였다: 한도 안에서 쓴 학습의 탓이 아니다 → 거절하지 않고 다시 띄운다 (GPU-222)
+    v = rules.judge(signal(signal="pod_exit", source="pod", pod="p", reason="OOMKilled"), True, node_oom=True)
+    assert (v.category, v.action, v.confidence) == ("infra", "restart_in_place", 0.8)
+    assert rules.judge(signal(**JOB_FAILED), True, node_oom=True).action == "restart_in_place"
+    assert rules.judge(signal(xid=79), True, node_oom=True).action == "isolate_migrate"     # 다른 신호는 안 건드린다
+
+
 def test_evicted_does_not_touch_other_signals():
     assert rules.judge(signal(xid=79), True, evicted="pod").action == "isolate_migrate"
 

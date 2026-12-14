@@ -312,7 +312,7 @@ def test_job_failed_with_a_kernel_oom_line_of_its_pod_is_oom():
     assert at is None and "[10m]" in expr and "kube_pod_info" in expr
     assert 'label_devoops_job_id="3f9a1c2e"' in expr and 'label_devoops_generation="3"' in expr
     (_, _, _), (query, start, end) = logs.calls      # GPU 메모리 부족 줄 → 커널 줄. 찾았으면 실패 줄은 안 본다
-    assert query == ('{k8s_cluster_name="eks-a", service_name="kernel"} |= "oom-kill:constraint=CONSTRAINT_MEMCG"'
+    assert query == ('{k8s_cluster_name="eks-a", service_name="kernel"} |~ "oom-kill:constraint=CONSTRAINT_(MEMCG|NONE)"'
                      ' |~ "pod(6dfe8f6f_e560_4c2c_b501_199a04788bf6|a64d9d59_e1c0_450a_8352_676c7d01b292)"')
     assert start < TS < end
     assert all("kube_pod_status_reason" not in e for e, _ in mimir.calls)       # 메모리 부족이 먼저다
@@ -336,8 +336,35 @@ def test_kernel_log_is_not_searched_when_cuda_oom_was_found_or_for_pod_exit():
     mimir = FakeMimir(**UIDS)
     assert Enricher(mimir, logs)(signal(**JOB_FAILED)).log_line == OOM_LINE
     assert all("by (uid)" not in e for e, _ in mimir.calls)
-    logs = FakeLogs(None, kernel=({"k8s_node_name": "n7"}, KERNEL_LINE))    # Pod 종료는 종료 사유(OOMKilled)로 안다
+    logs = FakeLogs(None, kernel=({"k8s_node_name": "n7"}, KERNEL_LINE))    # 사유가 OOMKilled가 아닌 Pod 종료는 커널 로그를 안 본다
     assert Enricher(FakeMimir(**UIDS, kube_pod_labels=[POD], up=UP), logs)(signal(**POD_EXIT)).oom is False
+
+
+# ---------- 노드 전체 메모리 부족: 그 Pod가 죽었어도 한도를 넘은 것이 아니다 → 거절하지 않는다 (GPU-222, 12/14) ----------
+# TODO(EKS 주입): 커널 형식을 보고 쓴 표본이다. 실제 줄로 바꾼다
+NODE_OOM_LINE = ("oom-kill:constraint=CONSTRAINT_NONE,nodemask=(null),cpuset=cri-containerd-a3ee.scope,mems_allowed=0,global_oom,"
+                 "task_memcg=/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod6dfe8f6f_e560_4c2c_b501_199a04788bf6.slice/"
+                 "cri-containerd-a3ee.scope,task=python3.11,pid=84511,uid=1000")
+OOM_KILLED = {**POD_EXIT, "reason": "OOMKilled"}
+
+
+def test_oomkilled_pod_exit_with_a_node_wide_kernel_line_is_node_oom():
+    logs = FakeLogs(None, kernel=({"k8s_node_name": "n7"}, NODE_OOM_LINE))
+    ctx = Enricher(FakeMimir(**UIDS, kube_pod_labels=[POD], up=UP), logs)(signal(**OOM_KILLED))
+    assert (ctx.node_oom, ctx.oom, ctx.log_line, ctx.job_id) == (True, False, NODE_OOM_LINE, "3f9a1c2e")
+
+
+@pytest.mark.parametrize("kernel", [({"k8s_node_name": "n7"}, KERNEL_LINE), None, TimeoutError("timed out")])
+def test_oomkilled_pod_exit_without_a_node_wide_line_stays_as_before(kernel):
+    ctx = Enricher(FakeMimir(**UIDS, kube_pod_labels=[POD], up=UP), FakeLogs(None, kernel=kernel))(signal(**OOM_KILLED))
+    assert (ctx.node_oom, ctx.oom, ctx.log_line) == (False, False, None)     # 판정은 종료 사유로 한다(rules.py → refuse)
+
+
+def test_job_failed_with_a_node_wide_kernel_line_is_node_oom_not_oom():
+    logs = FakeLogs(({"k8s_node_name": "n3"}, FAILED_LINE), kernel=({"k8s_node_name": "n7"}, NODE_OOM_LINE))
+    mimir = FakeMimir(**UIDS, kube_pod_status_reason=EVICTED, up=UP[:2])
+    ctx = Enricher(mimir, logs)(signal(**JOB_FAILED))
+    assert (ctx.node_oom, ctx.oom, ctx.node, ctx.log_line, ctx.evicted) == (True, False, "n7", NODE_OOM_LINE, None)
 
 
 def straggler():

@@ -52,6 +52,10 @@ straggler: {min_duration_seconds: 180, migration_cost_seconds: 300, safety_facto
 # 학습이 메모리 부족으로 끝남(컨테이너 OOMKilled · trainer 로그의 CUDA out of memory).
 # 다시 띄워도 같은 자리에서 죽으므로 재시도 없이 실패로 확정한다(GPU-222, 한송이 합의 11/26)
 oom: {category: app, action: refuse, confidence: 0.9}
+# 노드 전체 메모리가 바닥나 커널이 그 Pod를 죽임(커널 줄 CONSTRAINT_NONE + 그 Pod UID, enrich.py). 종료 사유는 똑같이 OOMKilled일 수 있다.
+# 학습 컨테이너 한도 14Gi · 노드가 Pod에 줄 수 있는 메모리 14.76Gi(12/14 Mimir)라 한도 안에서 써도 노드가 먼저 바닥날 수 있다
+# → 사용자 탓이 아니므로 거절하지 않고 다시 띄운다. 또 죽으면 컨트롤러의 연속 복구 한도에서 멈춘다. 실제로 본 적은 없다(미검증)
+oom_node: {category: infra, action: restart_in_place, confidence: 0.8}
 
 # 모델의 답으로 바꾸는 판정(ADR-45, GPU-191, 2026-12-08 사용자 결정: 전부 연결). rules.py modelled()가 읽는다.
 # replaces = 표가 이렇게 낸 종료 사건만 바꾼다(원인을 모르고 재시작으로 낸 것). confidence는 모델의 값을 쓴다
