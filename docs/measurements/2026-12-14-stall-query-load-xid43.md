@@ -1,6 +1,6 @@
-# 통신 버리기 감지 시간 · 조회 부하 중 장애 · GPU 1대당 부하 · 실제 Xid 43 (2026-12-14, GPU-421 · GPU-284)
+# 통신 버리기 감지 시간 · 조회 부하 중 장애 · GPU 1대당 부하 · 실제 Xid 43 · `dcgmi` Xid 79 (2026-12-14, GPU-421 · GPU-284 · GPU-390)
 
-- 측정: 2026-12-14 09:48 ~ 10:01(1절, EKS 없이) · 12:59 ~ 14:22 KST(2 ~ 5절). EKS는 `eks-a` 하나(12:03에 새로 만듦, CPU `t3.large` 1 + GPU `g4dn.xlarge` 5대 = 학습 4 · 예비 1). `eks-b` · `eks-c`는 꺼짐
+- 측정: 2026-12-14 09:48 ~ 10:01(1절, EKS 없이) · 12:59 ~ 15:06 KST(2 ~ 6절). EKS는 `eks-a` 하나(12:03에 새로 만듦, CPU `t3.large` 1 + GPU `g4dn.xlarge` 5대 = 학습 4 · 예비 1). `eks-b` · `eks-c`는 꺼짐
 - 운영 버전: 분류기 1.78.6 ×2(`stall` · 모델 조치 · 사이트 원인 구분 켜짐) · 복구 컨트롤러 2.39.7(`mode: execute`) · 디스패처 2.39.1 · Backend 1.37.0
 - 작업은 master1 투입기(실험 `taerim-29` ~ `taerim-31`), 모두 2랭크 · 데이터셋 `smollm2-wikitext2:2`. 시험 동안 같은 클러스터에 찬경의 `63ea2c9d`(2장)가 계속 돌았고, 5절 때는 다른 사람의 1장짜리 작업(`hold-test-…` · `hold-positive-…`)이 오갔다
 - 시각 출처: 분류기 로그(`event.published` · `model.verdict` · `enrich.failed`), Mimir `ALERTS`(5초 간격 조회라 그만큼 늦게 잡힌다) · `train_current_step`(5초 step 범위 조회), Loki(커널 · trainer 줄), 복구 기록(DynamoDB `devoops-prod-recovery`), k6 요약
@@ -131,9 +131,37 @@ NVRM: Xid (PCI:0000:00:1e): 43, pid=51791, name=python3.11, channel 0x00000010
 - **이번 재개 시간은 제자리 재시작 값이 아니다**: 세대 1 Pod가 내려간 사이 다른 사람의 1장짜리 작업(`8607b8df`, `hold-positive-20261214-02`)이 `ip-172-28-73-60`에 배치돼, 한 랭크가 예비 노드로 갔다. 11/30의 약 2분 13초와 그대로 비교하지 않는다. 깨끗한 값은 다른 시험이 없을 때 한 번 더
 - 세대 2는 같은 `train.py`로 step 202에서 약 250까지 정상 진행했고(지표 최대 243 · 247, Backend 표시 250), 거기서 내가 중단했다. 장치는 세대 1에서만 켜지므로 세대 2에서는 동작하지 않는다
 
-## 6. 남은 것
+## 6. `dcgmi` Xid 79 주입 → 노드 격리 · 예비 노드로 이전 (README ③, ADR-54 노드 장애)
+
+14:52에 기현이 주입 역할(solky 세션)에 dcgm-exporter Pod 삭제와 `nv-hostengine` 컨테이너 한정 `exec`를 넣었다(eks-a만). 본체 컨테이너 `exec`는 ValidatingAdmissionPolicy `devoops-solky-dcgm-access`가 거부한다. **권한은 그때 있던 Pod 이름 5개에 묶여 있다** — 없는 이름은 거부되므로 Pod가 다시 만들어지면(주입값을 지우려고 삭제 · 노드 교체 · EKS 재생성) 갱신이 필요하다. `nv-hostengine`은 native sidecar라 `containers`가 아니라 `initContainers`(`restartPolicy: Always`)에 있다.
+
+대상 `8feb60df`(`taerim-32`, 랭크 0 `ip-172-28-73-60` · 랭크 1 `ip-172-28-68-159`). 랭크 1 노드는 5절의 실제 Xid 43이 엔진에 남아 있어, 랭크 0 노드의 `dcgm-exporter-b7g9w`에 넣었다.
+
+```bash
+kubectl -n monitoring exec dcgm-exporter-b7g9w -c nv-hostengine -- dcgmi test --inject --gpuid 0 -f 230 -v 79
+```
+
+| 시각 | T0 기준 | 일어난 일 |
+|---|---|---|
+| 15:02:35 | 0 | 주입(step 253 · 252). 엔진 캐시 반영 15:02:38 |
+| 15:03:04.9 | **+ 30초** | 사건 `hw` · `isolate_migrate`(`20dc0c659a25cf29a77da7a3cc792c67`, `dedup_key` `GPU-91656390-…\|79\|…`, 작업 · 노드 채워짐) |
+| 15:03:09 | + 34초 | `FailoverXidDcgm` firing으로 보임(조회 간격 5초) |
+| 15:03:40 | + 65초 | 세대 1 마지막 진행(step 300) |
+| 15:03:45 | + 70초 | 노드 `ip-172-28-73-60`에 `devoops/faulty` · 스케줄 차단, 세대 1 Pod 종료 시작 |
+| 15:04:36 | + 121초 | 세대 2 Pod 생성: 랭크 0 예비 `ip-172-28-68-122` · 랭크 1 `ip-172-28-68-159`. `FailoverGpuNodeLost` firing(격리 노드, 사건 없음) |
+| 15:05:03 | + 148초 | 세대 2 Pod Running |
+| 15:05:30 | **+ 175초** | 세대 2 첫 지표(step 206, 승인 체크포인트 200) |
+| 15:05:45 | + 190초 | 세대 2 첫 진행(206 → 217) |
+| 15:05:47 | + 192초 | 컨트롤러 `RECOVERED`(`QUARANTINE_AND_RETRY`, `routing_reason` `gpu_or_driver_migration`) |
+
+- 사건은 1건이다. 격리된 노드는 검사 없이 인스턴스가 종료됐고(하드웨어 판정), 새 학습 노드 `ip-172-28-75-208`이 15:05쯤 Ready가 됐다. 주입값은 노드와 함께 사라져 따로 지우지 않았다
+- 가짜 주입이라 GPU는 멀쩡하다 → 세대 1이 격리 직전까지 step 300까지 더 돌았고, 재개는 승인된 200부터라 약 100 step을 잃었다
+- 그사이 `EksGpuNodeQuarantinedLong` · `EksGpuNodesShort` · `RecoveryHeartbeatStale`이 pending까지 갔다(firing 여부는 끝까지 보지 않았다)
+- 5절과 달리 다른 사람의 작업이 끼지 않았다. ADR-54 1회차 노드 기준값(감지 중앙값 38초 · 재개 중앙값 267초)과 나란히 놓을 수 있는 1건
+
+## 7. 남은 것
 
 - GPU-421의 나머지: GPU 노드 10대 동시 종료(eks-a · eks-b 필요) · `docs/classifier.md` 8절 「조회를 잠금 밖으로」 항목 정리
 - 5절을 다른 시험이 없을 때 한 번 더(제자리 재시작 값)
-- `dcgmi` 가짜 Xid(79 등, 노드 장애)는 주입 역할로 dcgm-exporter Pod `exec` · 삭제가 안 돼 못 한다 → 기현에게 권한 요청
+- `dcgmi` 주입 권한이 Pod 이름에 묶여 있다(6절) → 라벨로 묶을 수 있는지 기현 답 대기. `eks-b` · `eks-c`는 켜진 뒤 적용
 - `data.injections`: 2 · 3절은 #100 `net-drop` · #101 `net-reject`(ADR-54 4종 집계에서 빠짐), 5절은 `kind` 이름을 현수와 맞춘 뒤
