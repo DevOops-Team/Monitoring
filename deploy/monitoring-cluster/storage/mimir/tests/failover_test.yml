@@ -757,6 +757,10 @@ tests:
         values: '0+10x20 200x60'
       - series: 'train_current_step{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-21", pod="job-3f9a1c2e-g0001-workers-0-1", job_id="3f9a1c2e", generation="1", rank="1"}'
         values: '0+10x20 200x60'
+      - series: 'train_stage{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-20", pod="job-3f9a1c2e-g0001-workers-0-0", job_id="3f9a1c2e", generation="1", rank="0", stage="train"}'
+        values: '1x80'
+      - series: 'train_stage{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-21", pod="job-3f9a1c2e-g0001-workers-0-1", job_id="3f9a1c2e", generation="1", rank="1", stage="train"}'
+        values: '1x80'
     alert_rule_test:
       - eval_time: 6m15s
         alertname: FailoverTrainingStalled
@@ -853,5 +857,81 @@ tests:
         alertname: FailoverTrainingStalled
         exp_alerts: []
       - eval_time: 7m
+        alertname: FailoverTrainingStalled
+        exp_alerts: []
+
+  # 31) eval처럼 step이 안 오르는 게 정상인 단계(GPU-418): 5분에 두 랭크가 train을 벗어나 3분 쉰다. 26)과 step은 같아도 울리지 않는다
+  - name: train 단계가 아니면 멈춰도 울리지 않는다
+    interval: 15s
+    input_series:
+      - series: 'train_current_step{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-20", pod="job-3f9a1c2e-g0001-workers-0-0", job_id="3f9a1c2e", generation="1", rank="0"}'
+        values: '0+10x20 200x60'
+      - series: 'train_current_step{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-21", pod="job-3f9a1c2e-g0001-workers-0-1", job_id="3f9a1c2e", generation="1", rank="1"}'
+        values: '0+10x20 200x60'
+      - series: 'train_stage{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-20", pod="job-3f9a1c2e-g0001-workers-0-0", job_id="3f9a1c2e", generation="1", rank="0", stage="train"}'
+        values: '1x20 0x60'
+      - series: 'train_stage{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-21", pod="job-3f9a1c2e-g0001-workers-0-1", job_id="3f9a1c2e", generation="1", rank="1", stage="train"}'
+        values: '1x20 0x60'
+    alert_rule_test:
+      - eval_time: 6m30s
+        alertname: FailoverTrainingStalled
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: FailoverTrainingStalled
+        exp_alerts: []
+
+  # 32) 한 랭크만 train을 벗어나도(랭크 0이 평가를 맡는 경우) 멈춤이 아니다
+  - name: 한 랭크라도 train 단계가 아니면 울리지 않는다
+    interval: 15s
+    input_series:
+      - series: 'train_current_step{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-20", pod="job-3f9a1c2e-g0001-workers-0-0", job_id="3f9a1c2e", generation="1", rank="0"}'
+        values: '0+10x20 200x60'
+      - series: 'train_current_step{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-21", pod="job-3f9a1c2e-g0001-workers-0-1", job_id="3f9a1c2e", generation="1", rank="1"}'
+        values: '0+10x20 200x60'
+      - series: 'train_stage{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-20", pod="job-3f9a1c2e-g0001-workers-0-0", job_id="3f9a1c2e", generation="1", rank="0", stage="train"}'
+        values: '1x20 0x60'
+      - series: 'train_stage{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-21", pod="job-3f9a1c2e-g0001-workers-0-1", job_id="3f9a1c2e", generation="1", rank="1", stage="train"}'
+        values: '1x80'
+    alert_rule_test:
+      - eval_time: 6m30s
+        alertname: FailoverTrainingStalled
+        exp_alerts: []
+
+  # 33) train으로 돌아온 뒤에도 계속 멈춰 있으면(6분 45초에 복귀) 돌아온 지 약 2분 뒤에 울린다.
+  #     event_ts는 「pending − 75초」라 step이 멈춘 5분이 아니라 train으로 돌아온 뒤의 시각(7분 15초)이 된다
+  - name: train 단계로 돌아온 뒤에도 멈춰 있으면 울린다
+    interval: 15s
+    input_series:
+      - series: 'train_current_step{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-20", pod="job-3f9a1c2e-g0001-workers-0-0", job_id="3f9a1c2e", generation="1", rank="0"}'
+        values: '0+10x20 200x60'
+      - series: 'train_current_step{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-21", pod="job-3f9a1c2e-g0001-workers-0-1", job_id="3f9a1c2e", generation="1", rank="1"}'
+        values: '0+10x20 200x60'
+      - series: 'train_stage{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-20", pod="job-3f9a1c2e-g0001-workers-0-0", job_id="3f9a1c2e", generation="1", rank="0", stage="train"}'
+        values: '1x20 0x7 1x60'
+      - series: 'train_stage{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-21", pod="job-3f9a1c2e-g0001-workers-0-1", job_id="3f9a1c2e", generation="1", rank="1", stage="train"}'
+        values: '1x20 0x7 1x60'
+    alert_rule_test:
+      - eval_time: 8m30s
+        alertname: FailoverTrainingStalled
+        exp_alerts: []
+      - eval_time: 9m15s
+        alertname: FailoverTrainingStalled
+        exp_alerts:
+          - exp_labels: {pipeline: failover, signal: stall, cluster: eks-a, job_id: 3f9a1c2e, generation: "1"}
+            exp_annotations:
+              event_ts: '1970-01-01T00:07:15Z'
+              log_line: 'train_current_step: no progress for 90s while trainer is running'
+              summary: '학습 멈춤: eks-a 3f9a1c2e 세대 1 — step이 90초째 안 오른다'
+
+  # 34) 단계 지표가 없는 작업(옛 trainer 이미지)은 울리지 않는다 — Pod 종료 알람으로 잡힌다
+  - name: 단계 지표가 없으면 울리지 않는다
+    interval: 15s
+    input_series:
+      - series: 'train_current_step{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-20", pod="job-3f9a1c2e-g0001-workers-0-0", job_id="3f9a1c2e", generation="1", rank="0"}'
+        values: '0+10x20 200x60'
+      - series: 'train_current_step{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", node="ip-10-0-1-21", pod="job-3f9a1c2e-g0001-workers-0-1", job_id="3f9a1c2e", generation="1", rank="1"}'
+        values: '0+10x20 200x60'
+    alert_rule_test:
+      - eval_time: 6m30s
         alertname: FailoverTrainingStalled
         exp_alerts: []
