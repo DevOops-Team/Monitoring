@@ -418,7 +418,7 @@ class Pipeline:
     def _emit(self, s: Signal, ctx: Context, now: datetime, hold: bool = False,
               received: datetime | None = None) -> str:
         v = self.rules.judge(s, ctx.collector_healthy, oom=ctx.oom, worth=ctx.worth, evicted=ctx.evicted,
-                             rebalanced=ctx.rebalanced, code_error=ctx.code_error,
+                             rebalanced=ctx.rebalanced, code_error=ctx.code_error, node_oom=ctx.node_oom,
                              site_cause=(ctx.site_evidence or {}).get("cause"))
         if hold:
             v = self.rules.hold(v)
@@ -477,7 +477,7 @@ class Pipeline:
         hold로는 내지 않는다: 확인하지 못했다는 사건을 다시 보내도 HOLD가 그대로다 → (HOLD, None)."""
         with self._lock:
             v = self.rules.judge(s, ctx.collector_healthy, oom=ctx.oom, worth=ctx.worth, evicted=ctx.evicted,
-                                 rebalanced=ctx.rebalanced, code_error=ctx.code_error)
+                                 rebalanced=ctx.rebalanced, code_error=ctx.code_error, node_oom=ctx.node_oom)
             if v is None or v.action == dedup.HOLD:
                 return dedup.HOLD, None
             key = self.dedup.decide(dedup_target(s, ctx), dedup_code(s), s.ts, v.action).key

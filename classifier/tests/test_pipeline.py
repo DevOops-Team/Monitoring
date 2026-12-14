@@ -639,6 +639,17 @@ def test_container_oom_is_published_as_refuse(env):
     assert (payload["category"], payload["suggested_action"]) == ("app", "refuse")
 
 
+def test_node_wide_oom_is_published_as_infra_restart_with_the_kernel_line(env):
+    """종료 사유가 OOMKilled여도 노드 전체 메모리 부족이면 거절하지 않는다 (GPU-222)."""
+    pipe, fake, _ = env
+    line = "oom-kill:constraint=CONSTRAINT_NONE,nodemask=(null),mems_allowed=0,global_oom,task_memcg=/kubepods.slice/x"
+    found = pipe.enrich
+    pipe.enrich = lambda s: replace(found(s), node_oom=True, log_line=line)
+    assert pipe.handle(oom_killed(), at(45)) == p.PUBLISHED
+    payload = fake.sent[0]["payload"]
+    assert (payload["category"], payload["suggested_action"], payload["raw"]["log_line"]) == ("infra", "restart_in_place", line)
+
+
 def test_cuda_oom_from_the_log_is_published_as_refuse_with_the_line(env):
     pipe, fake, _ = env
     found = pipe.enrich

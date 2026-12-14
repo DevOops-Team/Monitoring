@@ -30,6 +30,8 @@ class Context:
     node: str | None = None
     log_line: str | None = None     # Pod 종료 · 작업 실패에서 메모리 부족 줄 · 학습 코드의 예외 줄을 찾았으면 그 줄
     oom: bool = False               # trainer 로그(GPU) · 커널 로그(컨테이너 한도)에서 메모리 부족을 확인했다 → refuse (rules.py)
+    # 커널 로그에서 그 Pod가 노드 전체 메모리 부족으로 죽은 줄을 찾았다. 한도를 넘은 것이 아니다 → 거절하지 않는다 (rules.py, GPU-222)
+    node_oom: bool = False
     code_error: bool = False        # trainer 로그의 예외 줄로 학습 코드 문제를 확인했다 → refuse (enrich.py _code_error, GPU-356)
     # job_failed 전용: 그 작업의 Pod가 쫓겨났다(Evicted). "pod" = 그 Pod의 한도 초과, "node" = 그 노드가 디스크 · 메모리 압박(또는 모름)
     evicted: str | None = None
