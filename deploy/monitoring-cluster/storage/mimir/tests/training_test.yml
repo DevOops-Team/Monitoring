@@ -203,3 +203,40 @@ tests:
       - eval_time: 9m
         alertname: TrainingNetworkSuspect
         exp_alerts: []
+
+  # --- TrainingStageLong (MON-STD-39) ---
+  - name: eval 단계가 30분 이어지면 울린다
+    interval: 1m
+    input_series:
+      - series: 'train_stage{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", job_id="job-a", generation="1", rank="0", stage="eval"}'
+        values: '0x5 1x40'
+      - series: 'train_stage{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", job_id="job-a", generation="1", rank="1", stage="eval"}'
+        values: '0x45'
+      - series: 'train_stage{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", job_id="job-a", generation="1", rank="0", stage="train"}'
+        values: '1x5 0x40'
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: TrainingStageLong
+        exp_alerts: []
+      - eval_time: 37m
+        alertname: TrainingStageLong
+        exp_alerts:
+          - exp_labels: {severity: warning, cluster: eks-a, job_id: job-a, generation: "1", stage: eval}
+            exp_annotations:
+              summary: '학습이 eval 단계에 30분째 머문다: job job-a · 세대 1 (eks-a) — 이 단계에서는 학습 멈춤 자동 복구가 동작하지 않는다'
+              standard: MON-STD-39
+
+  - name: 20분짜리 eval이나 train 단계는 울리지 않는다
+    interval: 1m
+    input_series:
+      - series: 'train_stage{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", job_id="job-a", generation="1", rank="0", stage="eval"}'
+        values: '0x5 1x20 0x40'
+      - series: 'train_stage{job="annotated-pods", namespace="training", container="trainer", cluster="eks-a", job_id="job-a", generation="1", rank="0", stage="train"}'
+        values: '1x5 0x20 1x40'
+    alert_rule_test:
+      - eval_time: 24m
+        alertname: TrainingStageLong
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: TrainingStageLong
+        exp_alerts: []

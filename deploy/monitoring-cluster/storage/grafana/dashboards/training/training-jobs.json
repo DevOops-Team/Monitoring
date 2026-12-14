@@ -539,7 +539,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (cluster, job_id, generation) (train_stage{cluster=~\"$cluster\", job_id=~\"$job_id\", generation=~\"$generation\", stage=\"init\"} or train_stage{cluster=~\"$cluster\", job_id=~\"$job_id\", generation=~\"$generation\", stage=\"train\"} * 2 or train_stage{cluster=~\"$cluster\", job_id=~\"$job_id\", generation=~\"$generation\", stage=\"checkpoint\"} * 3 or train_stage{cluster=~\"$cluster\", job_id=~\"$job_id\", generation=~\"$generation\", stage=\"finalize\"} * 4)",
+          "expr": "max by (cluster, job_id, generation) (train_stage{cluster=~\"$cluster\", job_id=~\"$job_id\", generation=~\"$generation\", stage=\"init\"} or train_stage{cluster=~\"$cluster\", job_id=~\"$job_id\", generation=~\"$generation\", stage=\"train\"} * 2 or train_stage{cluster=~\"$cluster\", job_id=~\"$job_id\", generation=~\"$generation\", stage=\"checkpoint\"} * 3 or train_stage{cluster=~\"$cluster\", job_id=~\"$job_id\", generation=~\"$generation\", stage=\"finalize\"} * 4 or train_stage{cluster=~\"$cluster\", job_id=~\"$job_id\", generation=~\"$generation\", stage=\"eval\"} * 5 or train_stage{cluster=~\"$cluster\", job_id=~\"$job_id\", generation=~\"$generation\", stage=\"export\"} * 6 or train_stage{cluster=~\"$cluster\", job_id=~\"$job_id\", generation=~\"$generation\", stage=\"busy\"} * 7)",
           "instant": true,
           "format": "table"
         },
@@ -644,6 +644,21 @@
                         "text": "마무리",
                         "color": "#B877D9",
                         "index": 4
+                      },
+                      "5": {
+                        "text": "평가",
+                        "color": "#F2CC0C",
+                        "index": 5
+                      },
+                      "6": {
+                        "text": "내보내기",
+                        "color": "#8AB8FF",
+                        "index": 6
+                      },
+                      "7": {
+                        "text": "바쁨",
+                        "color": "#FF7383",
+                        "index": 7
                       }
                     }
                   }
@@ -690,7 +705,7 @@
     {
       "type": "state-timeline",
       "title": "단계",
-      "description": "준비(init) → 학습(train) ↔ 저장(checkpoint) → 마무리(finalize). 저장이 길어지면 그동안 step이 멈춘다",
+      "description": "준비(init) → 학습(train) ↔ 저장(checkpoint) → 마무리(finalize). 평가(eval) · 내보내기(export) · 바쁨(busy)은 step이 안 오르는 게 정상인 단계다(학습 멈춤 자동 복구가 보지 않는다, 30분 넘으면 TrainingStageLong). 저장이 길어지면 그동안 step이 멈춘다",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -702,7 +717,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (cluster, job_id, generation) (train_stage{cluster=~\"$cluster\", job_id=~\"$job_id\", generation=~\"$generation\", stage=\"init\"} or train_stage{cluster=~\"$cluster\", job_id=~\"$job_id\", generation=~\"$generation\", stage=\"train\"} * 2 or train_stage{cluster=~\"$cluster\", job_id=~\"$job_id\", generation=~\"$generation\", stage=\"checkpoint\"} * 3 or train_stage{cluster=~\"$cluster\", job_id=~\"$job_id\", generation=~\"$generation\", stage=\"finalize\"} * 4)",
+          "expr": "max by (cluster, job_id, generation) (train_stage{cluster=~\"$cluster\", job_id=~\"$job_id\", generation=~\"$generation\", stage=\"init\"} or train_stage{cluster=~\"$cluster\", job_id=~\"$job_id\", generation=~\"$generation\", stage=\"train\"} * 2 or train_stage{cluster=~\"$cluster\", job_id=~\"$job_id\", generation=~\"$generation\", stage=\"checkpoint\"} * 3 or train_stage{cluster=~\"$cluster\", job_id=~\"$job_id\", generation=~\"$generation\", stage=\"finalize\"} * 4 or train_stage{cluster=~\"$cluster\", job_id=~\"$job_id\", generation=~\"$generation\", stage=\"eval\"} * 5 or train_stage{cluster=~\"$cluster\", job_id=~\"$job_id\", generation=~\"$generation\", stage=\"export\"} * 6 or train_stage{cluster=~\"$cluster\", job_id=~\"$job_id\", generation=~\"$generation\", stage=\"busy\"} * 7)",
           "legendFormat": "{{job_id}} g{{generation}}"
         }
       ],
@@ -736,6 +751,21 @@
                   "text": "마무리",
                   "color": "#B877D9",
                   "index": 4
+                },
+                "5": {
+                  "text": "평가",
+                  "color": "#F2CC0C",
+                  "index": 5
+                },
+                "6": {
+                  "text": "내보내기",
+                  "color": "#8AB8FF",
+                  "index": 6
+                },
+                "7": {
+                  "text": "바쁨",
+                  "color": "#FF7383",
+                  "index": 7
                 }
               }
             }
