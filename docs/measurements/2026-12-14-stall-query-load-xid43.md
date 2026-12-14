@@ -1,6 +1,6 @@
-# 통신 버리기 감지 시간 · 조회 부하 중 장애 · GPU 1대당 부하 · 실제 Xid 43 · `dcgmi` Xid 79 (2026-12-14, GPU-421 · GPU-284 · GPU-390)
+# 통신 버리기 감지 시간 · 조회 부하 중 장애 · GPU 1대당 부하 · 실제 Xid 43 · `dcgmi` Xid 79 · 스트래글러 (2026-12-14, GPU-421 · GPU-284 · GPU-390)
 
-- 측정: 2026-12-14 09:48 ~ 10:01(1절, EKS 없이) · 12:59 ~ 15:06 KST(2 ~ 6절). EKS는 `eks-a` 하나(12:03에 새로 만듦, CPU `t3.large` 1 + GPU `g4dn.xlarge` 5대 = 학습 4 · 예비 1). `eks-b` · `eks-c`는 꺼짐
+- 측정: 2026-12-14 09:48 ~ 10:01(1절, EKS 없이) · 12:59 ~ 15:38 KST(2 ~ 7절). EKS는 `eks-a` 하나(12:03에 새로 만듦, CPU `t3.large` 1 + GPU `g4dn.xlarge` 5대 = 학습 4 · 예비 1). `eks-b` · `eks-c`는 꺼짐
 - 운영 버전: 분류기 1.78.6 ×2(`stall` · 모델 조치 · 사이트 원인 구분 켜짐) · 복구 컨트롤러 2.39.7(`mode: execute`) · 디스패처 2.39.1 · Backend 1.37.0
 - 작업은 master1 투입기(실험 `taerim-29` ~ `taerim-31`), 모두 2랭크 · 데이터셋 `smollm2-wikitext2:2`. 시험 동안 같은 클러스터에 찬경의 `63ea2c9d`(2장)가 계속 돌았고, 5절 때는 다른 사람의 1장짜리 작업(`hold-test-…` · `hold-positive-…`)이 오갔다
 - 시각 출처: 분류기 로그(`event.published` · `model.verdict` · `enrich.failed`), Mimir `ALERTS`(5초 간격 조회라 그만큼 늦게 잡힌다) · `train_current_step`(5초 step 범위 조회), Loki(커널 · trainer 줄), 복구 기록(DynamoDB `devoops-prod-recovery`), k6 요약
@@ -159,9 +159,34 @@ kubectl -n monitoring exec dcgm-exporter-b7g9w -c nv-hostengine -- dcgmi test --
 - 그사이 `EksGpuNodeQuarantinedLong` · `EksGpuNodesShort` · `RecoveryHeartbeatStale`이 pending까지 갔다(firing 여부는 끝까지 보지 않았다)
 - 5절과 달리 다른 사람의 작업이 끼지 않았다. ADR-54 1회차 노드 기준값(감지 중앙값 38초 · 재개 중앙값 267초)과 나란히 놓을 수 있는 1건
 
-## 7. 남은 것
+## 7. 스트래글러 — GPU 클럭 제한 (README ⑦, ADR-54 스트래글러 1/5)
+
+찬경이 `63ea2c9d`를 잠시 내려 줘서 학습 GPU 4장을 다 썼다. 대상 `59ceea25`(`taerim-34`, 4랭크: 랭크 0 `ip-172-28-78-132` · 랭크 1 `ip-172-28-75-208` · 랭크 2 `ip-172-28-73-228` · 랭크 3 `ip-172-28-68-159`). 첫 step 15:23:07, 정상 구간 6분 49초(랭크 계산 시간 1.34 ~ 1.42초) 뒤 랭크 2 노드에서 `nvidia-smi -lgc 300,300`(기현 틀 `gpu-clock`, 1200 → 300 MHz).
+
+| 시각 | T0 기준 | 일어난 일 |
+|---|---|---|
+| 15:29:56 | 0 | 클럭 제한 |
+| 15:32:25 | + 2분 29초 | 랭크 2 비율 5.78(나머지 0.98 ~ 1.01). 계산 시간 지표가 25 step마다 갱신돼 늦게 오른다 |
+| 15:32:43 | + 2분 47초 | `FailoverStraggler` pending |
+| 15:35:34.9 | **+ 5분 39초** | 사건 `straggler` · `evacuate_preemptive`(`ac48901d6af4d8a7c9b94b4b1c12890d`, `straggler_evidence` 지속 180초 · 예상 이득 5,077초 · `cause_node` 랭크 2 노드) |
+| 15:35:42 | + 5분 46초 | 클럭 해제(`-rgc`) |
+| 15:36:06 | + 6분 10초 | 세대 1 마지막 진행(step 320) |
+| 15:36:14 | + 6분 18초 | 랭크 2 노드에 `devoops/faulty` · 스케줄 차단, 세대 1 Pod 종료 |
+| 15:37:14 | + 7분 18초 | 세대 2 Pod 생성: 예비 `ip-172-28-68-122` + 학습 노드 3대 |
+| 15:37:23쯤 | + 7분 27초 | 격리 노드 복귀(`gpu-check` `pass`, 초당 32.75회 · 기준 20) |
+| 15:37:56 | **+ 8분 00초** | 세대 2 첫 지표(step 305, 승인 체크포인트 300) |
+| 15:38:08 | + 8분 12초 | 컨트롤러 `RECOVERED`(`QUARANTINE_AND_RETRY`, `routing_reason` `straggler_policy_required`) |
+
+- 사건은 1건이다. 세대 1이 내려가며 `FailoverPodExit`가 랭크마다 울렸지만 분류기 로그에 그 작업의 발행은 위 1건뿐
+- 감지 5분 39초는 알려진 범위(약 3분 25초 ~ 6분 30초) 안이다. 12/10은 3분 52초였다 — 차이는 느려진 시점이 25 step 갱신 주기의 어디에 걸리느냐다
+- 발행 → 세대 2 첫 step 2분 22초(12/10은 4분 46초). 잃은 step 약 15개
+- 디스패처 2.39.1(GPU-415: 원래 클러스터에 「일반 + 예비 합쳐 작업 전체가 들어가는지」) 뒤 첫 스트래글러 이전이고, 같은 클러스터의 예비 노드로 갔다
+- ADR-54 1회차 스트래글러 기준값(감지 중앙값 323초 · 재개 중앙값 654초)과 나란히: 339초 · 480초
+
+## 8. 남은 것
 
 - GPU-421의 나머지: GPU 노드 10대 동시 종료(eks-a · eks-b 필요) · `docs/classifier.md` 8절 「조회를 잠금 밖으로」 항목 정리
 - 5절을 다른 시험이 없을 때 한 번 더(제자리 재시작 값)
 - `dcgmi` 주입 권한이 Pod 이름에 묶여 있다(6절) → 라벨로 묶을 수 있는지 기현 답 대기. `eks-b` · `eks-c`는 켜진 뒤 적용
-- `data.injections`: 2 · 3절은 #100 `net-drop` · #101 `net-reject`(ADR-54 4종 집계에서 빠짐), 5절은 `kind` 이름을 현수와 맞춘 뒤
+- 스트래글러 4건 더(ADR-54, 12/20까지)
+- `data.injections`: 2 · 3절은 #100 `net-drop` · #101 `net-reject`(ADR-54 4종 집계에서 빠짐), 5절은 `xid43_train`(Pod 평균에서 빼고 따로 표시 — 현수), 6절 `xid_inject`, 7절 `gpu_clock_limit`
