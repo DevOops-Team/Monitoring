@@ -38,9 +38,9 @@ OOM_LINE = "CUDA out of memory"
 # 컨테이너가 메모리 한도를 넘어 커널이 죽였을 때 그 노드 커널 로그에 남는 줄. cgroup 경로에 Pod UID가 있다(12/01 주입 ⑥ 원문):
 #   oom-kill:constraint=CONSTRAINT_MEMCG,…,oom_memcg=/kubepods.slice/…/kubepods-burstable-pod6dfe8f6f_e560_….slice/cri-containerd-….scope,…
 # 바로 뒤에 찍히는 「Memory cgroup out of memory: Killed process …」 줄에는 Pod를 가리키는 값이 없어 쓰지 않는다
-# CONSTRAINT_NONE = 한도가 아니라 노드 전체 메모리가 바닥나 죽인 것. 같은 조회로 찾고 줄 내용으로 가른다(GPU-222, 12/14).
+KERNEL_OOM_LINE = "oom-kill:constraint=CONSTRAINT_MEMCG"
+# CONSTRAINT_NONE = 한도가 아니라 노드 전체 메모리가 바닥나 죽인 것. 한도 줄이 없을 때만 따로 찾는다(GPU-222, 12/14).
 # TODO(EKS 주입): 이 줄에도 Pod UID(task_memcg=…pod<uid>…)가 찍히는지 실제 줄로 확인. 안 찍히면 못 찾고 지금처럼 판정한다
-KERNEL_OOM_LINE = "oom-kill:constraint=CONSTRAINT_(MEMCG|NONE)"
 KERNEL_NODE_OOM_LINE = "oom-kill:constraint=CONSTRAINT_NONE"
 # 파이썬 트레이스백의 마지막 줄(예외 종류: 문구). torchrun이 붙이는 「[rank0]: 」 머리말을 허용한다. 「raise …」 줄은 들여쓰기 때문에 안 걸린다.
 # Loki(RE2)와 파이썬이 같은 식을 쓴다. 12/04 실제 줄: 「[rank0]: RuntimeError: Failed to find C compiler. …」 (GPU-356)
@@ -160,9 +160,8 @@ class Enricher:
             oom = self._trainer_line(s, job_id, generation, OOM_LINE)
             code = None if oom else self._code_error(s, job_id, generation)
         elif s.signal == "pod_exit" and job_id is not None and generation is not None:
-            node_oom = self._kernel_oom(s, job_id, generation)
-            if node_oom and KERNEL_NODE_OOM_LINE not in node_oom[1]:
-                node_oom = None
+            kernel = self._kernel_oom(s, job_id, generation)
+            node_oom = kernel[:2] if kernel and kernel[2] else None
         return Context(
             az=self._az(s),
             collector_healthy=self._collector_healthy(s),
@@ -178,8 +177,11 @@ class Enricher:
     def _job_failed(self, s: Signal, at: datetime | None = None) -> Context:
         """작업 · 세대는 신호에 있다. 노드는 로그에서 찾고, 수집 경로는 클러스터 것만 본다.
         at = 「지금」 대신 쓸 시각. 알람은 실패 직후에 와서 지금 기준으로 묻지만, 재조회는 지난 일을 그때 기준으로 물어야 한다."""
-        oom = self._trainer_line(s, s.job_id, s.generation, OOM_LINE) or self._kernel_oom(s, s.job_id, s.generation, at)
-        node_oom = oom is not None and KERNEL_NODE_OOM_LINE in oom[1]
+        # 노드 전체 부족은 커널 로그로만 정한다: trainer 로그는 학습 코드가 찍는 줄이라 거절을 피하는 데 쓰일 수 있다
+        cuda = self._trainer_line(s, s.job_id, s.generation, OOM_LINE)
+        kernel = None if cuda else self._kernel_oom(s, s.job_id, s.generation, at)
+        node_oom = kernel is not None and kernel[2]
+        oom = cuda or (kernel[:2] if kernel else None)
         code = None if oom else self._code_error(s, s.job_id, s.generation, at)    # 메모리 부족이 먼저다(rules.py)
         # 원인 줄(메모리 부족 · 예외)을 찾았으면 그 줄과 그 Pod의 노드를 싣고, 실패 줄(결과)은 안 본다
         node, line = oom or code or self._trainer_line(s, s.job_id, s.generation, FAILED_LINE) or (None, None)
@@ -275,9 +277,10 @@ class Enricher:
         return (nodes[0] if len(nodes) == 1 else None), ("node" if under else "pod")
 
     def _kernel_oom(self, s: Signal, job_id: str, generation: int,
-                    at: datetime | None = None) -> tuple[str | None, str] | None:
-        """그 작업 · 세대의 Pod가 메모리 부족으로 커널에 죽었으면 (그 노드, 커널 로그 줄). 없거나 조회 실패면 None.
-        한도를 넘은 것(CONSTRAINT_MEMCG)과 노드 전체 부족(CONSTRAINT_NONE)을 같이 찾는다. 어느 쪽인지는 부르는 쪽이 줄로 가른다.
+                    at: datetime | None = None) -> tuple[str | None, str, bool] | None:
+        """그 작업 · 세대의 Pod가 메모리 부족으로 커널에 죽었으면 (그 노드, 커널 로그 줄, 노드 전체 부족인가). 없거나 조회 실패면 None.
+        한도를 넘은 줄(CONSTRAINT_MEMCG)을 먼저 찾고, 없을 때만 노드 전체 부족 줄(CONSTRAINT_NONE)을 찾는다: 둘 다 있으면 한도 초과다(거절).
+        한도 줄 조회가 실패하면 노드 전체 줄도 안 본다(한도 초과가 아니라고 할 수 없다).
         죽은 Pod가 Pod 종료 알람보다 먼저 지워지면 종료 사유(OOMKilled)를 못 보고 trainer 로그에도 줄이 없다(12/01 주입 ⑥ 2회).
         노드와 시각만으로 찾지 않고 Pod UID로 고른다: 같은 노드의 다른 컨테이너가 죽은 것까지 이 작업 탓이 되면 재시도 없이 거절된다.
         Pod 안의 어느 컨테이너인지는 이 줄로 알 수 없다(사이드카가 한도를 넘어도 같은 판정)."""
@@ -291,16 +294,17 @@ class Enricher:
         uids = sorted({u.replace("-", "_") for r in rows or [] if POD_UID.fullmatch(u := r.get("uid", ""))})
         if not uids:
             return None
-        query = (f'{{k8s_cluster_name="{c}", service_name="kernel"}} |~ "{KERNEL_OOM_LINE}"'
-                 f' |~ "pod({"|".join(uids)})"')
-        try:
-            found = self.logs(query, s.ts - LOG_BEFORE, s.ts + LOG_AFTER)
-        except Exception as e:
-            log("enrich.failed", what="kernel_oom", reason=str(e), cluster=s.cluster, job_id=job_id)
-            return None
-        if found is None:
-            return None
-        return found[0].get("k8s_node_name") or None, found[1]
+        for needle, node_wide in ((KERNEL_OOM_LINE, False), (KERNEL_NODE_OOM_LINE, True)):
+            query = (f'{{k8s_cluster_name="{c}", service_name="kernel"}} |= "{needle}"'
+                     f' |~ "pod({"|".join(uids)})"')
+            try:
+                found = self.logs(query, s.ts - LOG_BEFORE, s.ts + LOG_AFTER)
+            except Exception as e:
+                log("enrich.failed", what="kernel_oom", reason=str(e), cluster=s.cluster, job_id=job_id)
+                return None
+            if found is not None:
+                return found[0].get("k8s_node_name") or None, found[1], node_wide
+        return None
 
     def _rebalanced(self, s: Signal, at: datetime | None = None) -> list[str]:
         """그 작업 · 세대의 Pod가 최근 10분 안에 있던 노드 가운데, 재조정 권고를 받았고 cordon된 노드. 없거나 조회 실패면 빈 목록.

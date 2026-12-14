@@ -202,12 +202,14 @@ OOM_LINE = "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 G
 
 class FakeLogs:
     """answer = 실패 줄 조회의 답, oom = 메모리 부족 줄 조회의 답, kernel = 커널 로그 조회의 답, exc = 예외 줄 조회의 답."""
-    def __init__(self, answer, oom=None, kernel=None, exc=None):
+    def __init__(self, answer, oom=None, kernel=None, exc=None, node_oom=None):
         self.answer, self.oom, self.kernel, self.exc, self.calls = answer, oom, kernel, exc, []
+        self.node_oom = node_oom
 
     def __call__(self, query, start, end):
         self.calls.append((query, start, end))
         answer = (self.oom if "CUDA out of memory" in query else
+                  self.node_oom if "CONSTRAINT_NONE" in query else
                   self.kernel if 'service_name="kernel"' in query else
                   self.exc if "|~ `" in query else self.answer)
         if isinstance(answer, Exception):
@@ -312,7 +314,7 @@ def test_job_failed_with_a_kernel_oom_line_of_its_pod_is_oom():
     assert at is None and "[10m]" in expr and "kube_pod_info" in expr
     assert 'label_devoops_job_id="3f9a1c2e"' in expr and 'label_devoops_generation="3"' in expr
     (_, _, _), (query, start, end) = logs.calls      # GPU 메모리 부족 줄 → 커널 줄. 찾았으면 실패 줄은 안 본다
-    assert query == ('{k8s_cluster_name="eks-a", service_name="kernel"} |~ "oom-kill:constraint=CONSTRAINT_(MEMCG|NONE)"'
+    assert query == ('{k8s_cluster_name="eks-a", service_name="kernel"} |= "oom-kill:constraint=CONSTRAINT_MEMCG"'
                      ' |~ "pod(6dfe8f6f_e560_4c2c_b501_199a04788bf6|a64d9d59_e1c0_450a_8352_676c7d01b292)"')
     assert start < TS < end
     assert all("kube_pod_status_reason" not in e for e, _ in mimir.calls)       # 메모리 부족이 먼저다
@@ -349,19 +351,25 @@ OOM_KILLED = {**POD_EXIT, "reason": "OOMKilled"}
 
 
 def test_oomkilled_pod_exit_with_a_node_wide_kernel_line_is_node_oom():
-    logs = FakeLogs(None, kernel=({"k8s_node_name": "n7"}, NODE_OOM_LINE))
+    logs = FakeLogs(None, node_oom=({"k8s_node_name": "n7"}, NODE_OOM_LINE))
     ctx = Enricher(FakeMimir(**UIDS, kube_pod_labels=[POD], up=UP), logs)(signal(**OOM_KILLED))
     assert (ctx.node_oom, ctx.oom, ctx.log_line, ctx.job_id) == (True, False, NODE_OOM_LINE, "3f9a1c2e")
 
 
-@pytest.mark.parametrize("kernel", [({"k8s_node_name": "n7"}, KERNEL_LINE), None, TimeoutError("timed out")])
-def test_oomkilled_pod_exit_without_a_node_wide_line_stays_as_before(kernel):
-    ctx = Enricher(FakeMimir(**UIDS, kube_pod_labels=[POD], up=UP), FakeLogs(None, kernel=kernel))(signal(**OOM_KILLED))
+@pytest.mark.parametrize("kernel, node_oom", [
+    (None, None),
+    (({"k8s_node_name": "n7"}, KERNEL_LINE), ({"k8s_node_name": "n7"}, NODE_OOM_LINE)),     # 둘 다 있으면 한도 초과다
+    (TimeoutError("timed out"), ({"k8s_node_name": "n7"}, NODE_OOM_LINE)),      # 한도 줄을 못 물어봤으면 노드 전체 줄도 안 믿는다
+    (None, TimeoutError("timed out")),
+])
+def test_oomkilled_pod_exit_without_a_node_wide_line_stays_as_before(kernel, node_oom):
+    logs = FakeLogs(None, kernel=kernel, node_oom=node_oom)
+    ctx = Enricher(FakeMimir(**UIDS, kube_pod_labels=[POD], up=UP), logs)(signal(**OOM_KILLED))
     assert (ctx.node_oom, ctx.oom, ctx.log_line) == (False, False, None)     # 판정은 종료 사유로 한다(rules.py → refuse)
 
 
 def test_job_failed_with_a_node_wide_kernel_line_is_node_oom_not_oom():
-    logs = FakeLogs(({"k8s_node_name": "n3"}, FAILED_LINE), kernel=({"k8s_node_name": "n7"}, NODE_OOM_LINE))
+    logs = FakeLogs(({"k8s_node_name": "n3"}, FAILED_LINE), node_oom=({"k8s_node_name": "n7"}, NODE_OOM_LINE))
     mimir = FakeMimir(**UIDS, kube_pod_status_reason=EVICTED, up=UP[:2])
     ctx = Enricher(mimir, logs)(signal(**JOB_FAILED))
     assert (ctx.node_oom, ctx.oom, ctx.node, ctx.log_line, ctx.evicted) == (True, False, "n7", NODE_OOM_LINE, None)
@@ -755,3 +763,16 @@ def test_site_now_not_arriving(samples):
 def test_site_now_agent_query_failure_raises():
     with pytest.raises(RuntimeError):
         Enricher(FakeMimir(count_over_time=RuntimeError("mimir down")), clock=lambda: TS).site_now("eks-a")
+
+
+def test_job_failed_with_both_kernel_lines_is_container_oom():
+    logs = FakeLogs(None, kernel=({"k8s_node_name": "n7"}, KERNEL_LINE), node_oom=({"k8s_node_name": "n7"}, NODE_OOM_LINE))
+    ctx = Enricher(FakeMimir(**UIDS, up=UP[:2]), logs)(signal(**JOB_FAILED))
+    assert (ctx.oom, ctx.node_oom, ctx.log_line) == (True, False, KERNEL_LINE)
+
+
+def test_node_wide_text_in_the_trainer_log_does_not_escape_refuse():
+    # trainer 로그는 학습 코드가 찍는다. 거기에 커널 줄 모양을 섞어 찍어도 노드 전체 부족으로 보지 않는다
+    forged = OOM_LINE + " oom-kill:constraint=CONSTRAINT_NONE,global_oom"
+    ctx = Enricher(FakeMimir(**UIDS, up=UP[:2]), FakeLogs(None, oom=({"k8s_node_name": "n3"}, forged)))(signal(**JOB_FAILED))
+    assert (ctx.oom, ctx.node_oom) == (True, False)
