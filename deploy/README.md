@@ -741,10 +741,11 @@ kubectl -n monitoring delete pod gpu-clock      # Pod도 끝날 때 -rgc를 하�
 ### ⑧ 실제 Xid 내기 — 커널 로그 경로 확인 (11/30 첫 실행 — 통과, GPU-218)
 
 ③의 `dcgmi` 주입은 커널 로그를 안 남겨 커널 로그 경로 룰(`FailoverXidKernel`, `deploy/monitoring-cluster/storage/loki/rules/xid.yml`)을 시험하지 못한다. 이 Pod는 GPU에서 범위 밖 인덱스를 읽어 드라이버가 **진짜 Xid**(T4에서 43)를 보고하게 한다. 하드웨어는 안 건드리고, 죽는 것은 시험 프로세스뿐이다.
-두 경로가 다 울리고 분류기까지 간다(43 = `restart_in_place`). 두 가지로 할 수 있다.
+두 경로가 다 울리고 분류기까지 간다(43 = `restart_in_place`). 세 가지로 할 수 있다.
 
 - **빈 노드에서(Pod)**: GPU를 1장 요청하므로 학습이 안 도는 GPU 노드에서 한다. 작업이 없어 사건의 `job_id`가 비고, **컨트롤러가 HOLD + `RecoveryHold` Slack을 낸다**(미리 알린다). 감지 경로만 본다
-- **학습 중인 GPU에서(exec)**: 학습 Pod의 trainer 컨테이너 안에서 같은 코드를 돌린다. 사건에 작업 · 세대가 실려 **실제로 재시작된다**(작업당 복구 3회 중 1회를 쓴다). 복구까지 본다
+- **학습 중인 GPU에서(exec)**: 학습 Pod의 trainer 컨테이너 안에서 같은 코드를 돌린다. 사건에 작업 · 세대가 실려 **실제로 재시작된다**(작업당 복구 3회 중 1회를 쓴다). 복구까지 본다. **12/10부터 개인 권한(조회 · 주입 역할)으로는 학습 Pod `exec`가 안 된다** → 아래 방법을 쓴다
+- **학습 코드에 장치를 넣어서(`train.py`, 12/14)**: `exec` 없이 같은 결과를 낸다. 정상 `train.py`의 `loss_fn`에 「세대 1 · 랭크 1 · N번째 step에서 한 번」만 범위 밖 인덱스를 읽게 해서 투입기 `--train-py`로 제출한다. 터지기 전에는 체크포인트까지 정상으로 저장하고, 재시작한 세대에서는 장치가 꺼져 끝까지 돈다. 조건을 빼면 안 되는 이유: 횟수만 세면 재시작한 세대도 같은 자리에서 죽어 3회 뒤 HOLD로 끝나고, 랭크를 안 가리면 Xid가 노드마다 나서 사건이 여러 건이 된다
 
 ```bash
 NODE=<학습 Pod가 없는 GPU 노드>
@@ -757,6 +758,29 @@ kubectl -n training exec <학습 Pod> -c trainer -- python -u -c '
 import torch
 torch.zeros(1, device="cuda")
 torch.zeros(4, device="cuda")[torch.tensor([10], device="cuda")]; torch.cuda.synchronize()'
+```
+
+학습 코드에 넣는 장치(모델 묶음의 `code/train.py`에서 `loss_fn`만 바꾼다. `GENERATION` · `JOB_COMPLETION_INDEX`는 trainer 컨테이너의 환경 변수다):
+
+```python
+XID_AT = int(os.environ.get("XID_AT", "250"))      # 체크포인트가 100 step마다면 250 = step 200이 승인된 뒤
+XID_ON = os.environ.get("GENERATION") == "1" and os.environ.get("JOB_COMPLETION_INDEX", os.environ.get("RANK")) == "1"
+_calls = 0
+
+def loss_fn(model, batch):
+    global _calls
+    _calls += 1
+    if XID_ON and _calls == XID_AT:
+        import torch
+        print(f"xid43 inject at call {_calls}", flush=True)      # 이 줄의 시각 = T0 (커널 Xid 줄과 같은 초)
+        torch.zeros(4, device=batch.device)[torch.tensor([10], device=batch.device)]
+        torch.cuda.synchronize()
+    return model(input_ids=batch, labels=batch).loss
+```
+
+```bash
+# master1에서: 모델 묶음 · 데이터 · 고친 train.py를 올려 두고 제출한다(끝나면 폴더를 지운다)
+python3 submit.py one.csv --model-dir <폴더>/model --data <폴더>/data/wikitext-2-train.jsonl --train-py <폴더>/train-xid43.py --exp-id <실험> --no-kafka --no-wait
 ```
 
 볼 것
@@ -774,6 +798,7 @@ torch.zeros(4, device="cuda")[torch.tensor([10], device="cuda")]; torch.cuda.syn
 줄은 `NVRM: Xid (PCI:0000:00:1e): 43, pid=…, name=python, channel 0x…`로 룰의 정규식과 맞는다(줄 맨 앞 고정은 아직 안 했다). Xid 1번에 NVRM 줄 3개 · Xid 줄 1개 · 알람 1개.
 `FailoverXidKernel`이 Xid 줄 11초 뒤 발화해 `gpu.fault`가 나갔고(빈 노드 11.2초 · 학습 중 7.6초), 약 8초 뒤에 온 `FailoverXidDcgm`은 `duplicate`로 걸러져 사건은 1건이다.
 학습 중인 GPU에서는 `restart_in_place` → 세대 +1 → 승인 step부터 재개했다(Xid → 복구 완료 판정 약 2분 13초). 값과 원문은 `docs/measurements/2026-11-30-fault-injection.md` 8절.
+**12/14 결과**(`train.py` 장치, eks-a 2랭크): Xid 줄 15초 뒤 `gpu.fault` 1건(`app` · `restart_in_place`). 사용자 코드 오류 `refuse` 판정(GPU-356)과 모델 조치(GPU-191)가 들어간 뒤 첫 실행인데 Xid 경로가 이겼고, 뒤따른 Pod 종료 · 작업 실패 · dcgm 알람은 그 사건에 묶였다. 세대 2 첫 step은 245초 — 재시작 사이 다른 작업이 원래 노드를 가져가 한 랭크가 예비 노드로 간 값이라 제자리 재시작 값으로 쓰지 않는다. `docs/measurements/2026-12-14-stall-query-load-xid43.md` 5절.
 
 ### ⑨ 스팟 회수 예고 (FIS 주입은 안 함 — 12/01 실제 회수로 확인, GPU-219 완료)
 
