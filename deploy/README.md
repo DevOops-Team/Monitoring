@@ -682,6 +682,7 @@ date '+%T'; aws ec2 terminate-instances --instance-ids $IDS $R
 |---|---|---|
 | GPU OOM | 배치 크기를 T4 16GB에 안 들어가게 키워 제출 | trainer 로그의 `out of memory` 줄 원문(Loki `{k8s_namespace_name="training", k8s_container_name="trainer"} \|~ "(?i)out of memory"`) · `FailoverPodExit`의 `reason`(`Error`일 것) · 사건이 `refuse`이고 `raw.log_line`이 그 줄인지 |
 | 컨테이너 OOM | trainer 메모리 한도를 낮춰 제출 | `FailoverPodExit`의 `reason`(`OOMKilled`일 것 — 아니면 `refuse`가 안 나간다) · 사건이 `refuse`인지 · trainer 로그에 남는 줄(`exitcode: -9`뿐인지) · 노드 커널 로그에 `out of memory` 줄이 Loki로 오는지(`{k8s_cluster_name="eks-a", service_name="kernel"} \|~ "(?i)out of memory"`) |
+| 노드 전체 메모리 부족 (미실행, 12/14 추가) | 방법 미정: 학습이 한도(14Gi) 안에서 쓰는데 노드(Pod에 줄 수 있는 메모리 14.76Gi)가 먼저 바닥나게 해야 한다 | 노드 커널 로그의 `oom-kill:constraint=CONSTRAINT_NONE` 줄 원문과 거기에 그 Pod의 UID가 있는지 · `FailoverPodExit`의 `reason` · 사건이 `infra` · `restart_in_place`인지(`refuse`면 줄을 못 찾은 것이다) |
 
 둘 다 볼 것: 죽은 Pod가 15초 안에 지워져 `FailoverJobFailed`로만 잡히는지(그러면 종료 사유가 사건에 없다 → 컨테이너 OOM은 `restart_in_place`로 나가고, GPU OOM은 로그로 찾아 `refuse`).
 

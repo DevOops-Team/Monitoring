@@ -43,16 +43,17 @@ class Rules:
 
     def judge(self, s: Signal, collector_healthy: bool, oom: bool = False, worth: bool = True,
               evicted: str | None = None, rebalanced: bool = False, code_error: bool = False,
-              site_cause: str | None = None) -> Verdict | None:
+              site_cause: str | None = None, node_oom: bool = False) -> Verdict | None:
         """None = 이벤트를 만들지 않는다. oom = 신호 밖(trainer 로그)에서 메모리 부족을 확인했다.
         code_error = trainer 로그의 예외 줄로 학습 코드 문제를 확인했다. enrich.py가 찾는다.
         worth = 스트래글러를 옮길 만하다(straggler_evidence). 아니면 category는 두고 hold.
         evicted = 그 작업의 Pod가 쫓겨났다("pod" = 그 Pod의 한도 초과, "node" = 노드 압박). enrich.py가 찾는다.
         rebalanced = 그 작업의 노드를 노드그룹이 재조정 권고로 비우는 중이었다. enrich.py가 찾는다.
-        site_cause = 사이트 신호의 원인(site_evidence()가 정한 값). 없으면(꺼져 있으면) 지금까지의 사이트 판정."""
+        site_cause = 사이트 신호의 원인(site_evidence()가 정한 값). 없으면(꺼져 있으면) 지금까지의 사이트 판정.
+        node_oom = 그 Pod가 한도가 아니라 노드 전체 메모리 부족으로 죽었다. 종료 사유(OOMKilled)보다 먼저 본다. enrich.py가 찾는다."""
         if self.ignored(s):
             return None
-        v = self._match(s, oom, evicted, rebalanced, code_error, site_cause) or self.unmatched(s)
+        v = self._match(s, oom, evicted, rebalanced, code_error, site_cause, node_oom) or self.unmatched(s)
         if s.signal == "straggler" and not worth:
             v = replace(v, action="hold")
         if not collector_healthy and s.signal not in SITE_SIGNALS:    # 사이트 신호는 수집 경로가 죽는 것이 당연하다
@@ -80,7 +81,8 @@ class Rules:
         return replace(v, action=down["action"], confidence=float(down["confidence"]))
 
     def _match(self, s: Signal, oom: bool = False, evicted: str | None = None,
-               rebalanced: bool = False, code_error: bool = False, site_cause: str | None = None) -> Verdict | None:
+               rebalanced: bool = False, code_error: bool = False, site_cause: str | None = None,
+               node_oom: bool = False) -> Verdict | None:
         if s.signal == "site" and site_cause in self.table["site_cause"]["verdicts"]:
             return _verdict(self.table["site_cause"]["verdicts"][site_cause])
         if s.signal == "xid":
@@ -88,6 +90,8 @@ class Rules:
                 if s.xid in row["xids"]:
                     return _verdict(row)
             return None
+        if s.signal in EXIT_SIGNALS and node_oom:
+            return _verdict(self.table["oom_node"])
         if s.signal in EXIT_SIGNALS and (oom or s.reason == "OOMKilled"):
             return _verdict(self.table["oom"])
         if s.signal in EXIT_SIGNALS and code_error:
