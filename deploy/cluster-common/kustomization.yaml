@@ -12,6 +12,7 @@ resources:
   - prometheus-agent/deployment.yaml
   - fluent-bit
   - node-exporter/daemonset.yaml
+  - otel-gateway/rbac.yaml
   - otel-gateway/deployment.yaml
 configMapGenerator:
   # 이름 끝에 해시가 붙어 설정이 바뀌면 Pod가 다시 뜬다

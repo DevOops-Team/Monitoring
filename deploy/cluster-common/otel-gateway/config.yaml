@@ -1,4 +1,4 @@
-# OTel Collector 게이트웨이. 받는 것: Fluent Bit 로그(OTLP/HTTP) · 앱 span(SDK → OTLP gRPC/HTTP).
+# OTel Collector 게이트웨이. 받는 것: Fluent Bit 로그(OTLP/HTTP) · 앱 span(SDK → OTLP gRPC/HTTP) · 쿠버네티스 이벤트(API 서버 watch).
 # 보내는 것: 로그 → Loki OTLP, 트레이스 → Tempo OTLP. 둘 다 저장소가 죽어 있으면 file_storage(hostPath) 영속 큐에 쌓고 무한 재시도.
 # 어느 클러스터에서나 같은 파일: 클러스터 이름은 env(CLUSTER_NAME · SITE, overlay가 정함)
 extensions:
@@ -14,6 +14,11 @@ receivers:
     protocols:
       grpc: {endpoint: 0.0.0.0:4317}
       http: {endpoint: 0.0.0.0:4318}
+  # 쿠버네티스 이벤트(스케줄 · 이미지 받기 · 네트워크 붙이기 실패 · 노드 상태 등). API 서버에는 약 1시간만 남아 뒤에 볼 수 없다(GPU-421).
+  # 게이트웨이가 뜬 뒤에 생긴 이벤트만 보낸다(다시 뜰 때 옛 이벤트를 또 보내지 않는다). 게이트웨이가 1개라 중복이 없다.
+  # 본문 = 이벤트 메시지, 이유(k8s.event.reason) · 대상(k8s.object.kind · name) · 네임스페이스는 속성으로 붙는다. 권한은 rbac.yaml
+  k8s_events:
+    auth_type: serviceAccount
 
 processors:
   # 메모리 상한 안에서만 받는다(넘치면 거절 → Fluent Bit · SDK가 재시도). 컨테이너 limit 256Mi 기준
@@ -26,6 +31,10 @@ processors:
     attributes:
       - {key: k8s.cluster.name, value: "${env:CLUSTER_NAME}", action: upsert}
       - {key: site, value: "${env:SITE}", action: upsert}
+  # 이벤트는 service_name="k8s-events" 하나로 모은다(안 정하면 Loki가 unknown_service로 넣는다)
+  resource/k8s-events:
+    attributes:
+      - {key: service.name, value: k8s-events, action: upsert}
   # Fluent Bit이 로그 속성으로 보낸 kubernetes 맵 · journald 필드를 OTel 리소스 속성(k8s.namespace.name 등)으로 올린다.
   # Loki가 라벨로 쓰는 것은 리소스 속성 중 기본 목록(service.name · k8s.namespace.name · k8s.pod.name · k8s.container.name …)뿐이라서
   transform/fluent-bit:
@@ -45,6 +54,11 @@ processors:
           # 노드 서비스(etcd · kubelet · containerd). 유닛 이름은 _SYSTEMD_UNIT 구조화 메타데이터로 남는다
           - set(resource.attributes["k8s.node.name"], attributes["_HOSTNAME"]) where attributes["_SYSTEMD_UNIT"] != nil and attributes["_TRANSPORT"] != "kernel"
           - set(resource.attributes["service.name"], "journal") where attributes["_SYSTEMD_UNIT"] != nil and attributes["_TRANSPORT"] != "kernel"
+          # EKS 네트워크 플러그인 파일 로그(Fluent Bit host.cni 입력). 파일 이름은 log_file 구조화 메타데이터로 남는다
+          - set(resource.attributes["k8s.node.name"], attributes["node_name"]) where attributes["log_source"] == "aws-cni"
+          - set(resource.attributes["service.name"], "aws-cni") where attributes["log_source"] == "aws-cni"
+          - delete_key(attributes, "node_name") where attributes["log_source"] == "aws-cni"
+          - delete_key(attributes, "log_source") where attributes["log_source"] == "aws-cni"
   batch:
     timeout: 5s
     send_batch_size: 1024
@@ -87,6 +101,10 @@ service:
     logs:
       receivers: [otlp]
       processors: [memory_limiter, transform/fluent-bit, resource, batch]
+      exporters: [otlp_http/loki]
+    logs/k8s-events:
+      receivers: [k8s_events]
+      processors: [memory_limiter, resource/k8s-events, resource, batch]
       exporters: [otlp_http/loki]
     traces:
       receivers: [otlp]

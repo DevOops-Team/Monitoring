@@ -1,0 +1,27 @@
+# 게이트웨이가 쿠버네티스 이벤트를 읽기 위한 최소 권한(읽기만, GPU-421). config.yaml의 k8s_events 수신기가 쓴다
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: otel-gateway
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: otel-gateway
+rules:
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: otel-gateway
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: otel-gateway
+subjects:
+  - kind: ServiceAccount
+    name: otel-gateway
+    namespace: monitoring

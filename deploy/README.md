@@ -333,6 +333,8 @@ curl -sG "http://$V:3100/loki/api/v1/label/k8s_namespace_name/values" --data-url
 curl -sG "http://$V:9009/prometheus/api/v1/query" --data-urlencode 'query=otelcol_exporter_queue_size{cluster="onprem-manager"}'   # 0이 정상, 쌓이면 저장소 쪽 문제
 ```
 
+네트워크 플러그인 · CoreDNS 지표(12/15 추가, GPU-421): job `coredns`(`kube-system`의 `k8s-app=kube-dns` Pod `:9153`, 어느 클러스터든. Pod당 약 200 샘플)와 job `aws-node`(EKS만, 노드마다 `:61678`, `awscni_*`). 확인은 `up{cluster="eks-a", job=~"aws-node|coredns"}` — `aws-node`가 0이면 그 노드의 61678이 보안 그룹에 막혀 있는지 본다
+
 ### Kueue 지표 수집 (11/17)
 
 Agent의 `kueue` 잡(`monitoring-cluster/storage/prometheus-agent/prometheus.yml`)이 `kueue-system`의 Kueue 컨트롤러 Pod `:8443/metrics`를 긁는다. base에 있어서 Kueue가 있는 클러스터면 그대로 붙고, 없으면 타깃이 0개다.
@@ -396,6 +398,10 @@ curl -sG "http://$V:9009/prometheus/api/v1/query" --data-urlencode 'query=up{clu
 ```
 
 노드 서비스 로그(11/20 추가, GPU-139): etcd(Kubespray가 Pod가 아니라 systemd로 띄움) · kubelet · containerd는 `/var/log/containers`에 없어 Pod 로그로는 안 잡힌다. 세 클러스터 모두 저널에서 이 셋만 골라 `service_name="journal"`로 보낸다(Proxmox 호스트와 같은 값, 유닛은 `_SYSTEMD_UNIT`). EKS는 etcd가 AWS 관리라 kubelet · containerd만. 실행 명령줄(`_CMDLINE` · `_EXE`)은 보내지 않는다. 관리 클러스터 · EKS 조회는 `{k8s_cluster_name="onprem-manager", service_name="journal"} | _SYSTEMD_UNIT="etcd.service"`
+
+EKS 네트워크 플러그인 파일 로그(12/15 추가, GPU-421): `aws-node`의 상세 로그는 컨테이너 로그가 아니라 노드 파일 `/var/log/aws-routed-eni/ipamd.log`(IP · ENI 할당) · `plugin.log`(Pod 네트워크 붙이기)에 있다. 둘을 `service_name="aws-cni"`로 보낸다. 조회는 `{k8s_cluster_name="eks-a", service_name="aws-cni"} | k8s_node_name="ip-…" | log_file=~".*plugin.log"`. 줄 시각은 Fluent Bit이 읽은 시각이라 노드가 뜬 직후 구간은 본문 JSON의 `ts`로 본다
+
+쿠버네티스 이벤트(12/15 추가, GPU-421): API 서버에는 약 1시간만 남으므로 게이트웨이가 watch로 받아 `service_name="k8s-events"`로 Loki에 보낸다(관리 클러스터 · EKS. 모니터링 클러스터는 게이트웨이가 없어 안 한다). 본문 = 이벤트 메시지, 나머지는 structured metadata(`k8s_event_reason` · `k8s_object_kind` · `k8s_object_name` · `k8s_namespace_name` · `severity_text`). 조회는 `{k8s_cluster_name="eks-a", service_name="k8s-events"} | k8s_object_name=~"job-<id>.*"`, 경고만 볼 때는 `| severity_text="Warning"`. 게이트웨이가 뜬 뒤에 생긴 이벤트만 오므로 게이트웨이가 죽어 있던 동안의 이벤트는 빠진다
 
 겪은 것 (11/10, kind):
 

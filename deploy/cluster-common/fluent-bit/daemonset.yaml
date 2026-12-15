@@ -26,6 +26,10 @@ spec:
         - name: fluent-bit
           image: fluent/fluent-bit:5.1.1
           args: [-c, /fluent-bit/etc/conf/fluent-bit.yaml]
+          env:
+            # fluent-bit.yaml의 ${NODE_NAME}: 노드 파일 로그(aws-cni)에 노드 이름을 붙인다
+            - name: NODE_NAME
+              valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
           ports:
             - {name: http, containerPort: 2020}   # 상태 · 자체 지표(/api/v2/metrics/prometheus)
           livenessProbe:

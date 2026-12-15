@@ -1,4 +1,4 @@
-# Fluent Bit 설정(YAML 형식). 입력 3개(컨테이너 · 커널 · 노드 서비스) → kubernetes 필터 → OTLP 출력(게이트웨이). 어느 클러스터에서나 같은 파일
+# Fluent Bit 설정(YAML 형식). 입력 4개(컨테이너 · 커널 · 노드 서비스 · EKS 네트워크 플러그인 파일) → kubernetes 필터 → OTLP 출력(게이트웨이). 어느 클러스터에서나 같은 파일
 service:
   flush: 1
   log_level: warn                  # info면 OTLP 출력이 매초 'HTTP status=200'을 찍어 자기 로그가 Loki를 채운다
@@ -26,6 +26,10 @@ pipeline:
       multiline.parser: cri
       db: /var/lib/monitoring-agents/fluent-bit/tail-containers.db   # 책갈피: 파일마다 읽은 위치
       db.sync: normal
+      # 책갈피에 없는 파일은 처음부터 읽는다. 기본값(끝에서부터)이면 노드가 뜰 때 Fluent Bit보다 먼저 찍힌 줄이 빠진다
+      # (12/15 새 EKS 노드에서 node-exporter 57줄 · kube-proxy 107줄 · aws-node 6줄이 Loki에 0줄, GPU-421).
+      # 책갈피(db)에 있는 파일은 읽던 자리부터 이어 읽으므로 돌고 있는 노드에서 다시 쏟아지지 않는다
+      read_from_head: on
       skip_long_lines: on
       refresh_interval: 10
       mem_buf_limit: 16MB
@@ -62,6 +66,32 @@ pipeline:
           - name: content_modifier
             action: delete
             key: _EXE
+    # EKS 네트워크 플러그인(aws-node)이 노드 파일에 쓰는 상세 로그(GPU-421). 컨테이너 로그(stdout)에는 요약만 나온다:
+    # ipamd.log = IP · ENI 할당, plugin.log = Pod가 뜰 때 네트워크를 붙이는 과정. 이 파일이 없는 클러스터(온프레)에서는 0건일 뿐이다.
+    # 본문 키를 MESSAGE로 해 아래 host.* 출력을 그대로 쓴다. 파일에는 노드 이름이 없어 여기서 붙이고(게이트웨이가 리소스 속성으로 올림),
+    # 어느 파일인지는 log_file에 남는다. 줄 시각은 읽은 시각이다(원래 시각은 본문 JSON의 ts)
+    - name: tail
+      tag: host.cni
+      path: /var/log/aws-routed-eni/ipamd.log,/var/log/aws-routed-eni/plugin.log
+      key: MESSAGE
+      path_key: log_file
+      db: /var/lib/monitoring-agents/fluent-bit/tail-cni.db
+      db.sync: normal
+      read_from_head: on
+      skip_long_lines: on
+      refresh_interval: 10
+      mem_buf_limit: 8MB
+      storage.type: filesystem
+      processors:
+        logs:
+          - name: content_modifier
+            action: insert
+            key: log_source
+            value: aws-cni
+          - name: content_modifier
+            action: insert
+            key: node_name
+            value: ${NODE_NAME}
 
   filters:
     # Pod 메타데이터(namespace_name · pod_name · container_name · host)를 record의 kubernetes 키에 붙인다.
