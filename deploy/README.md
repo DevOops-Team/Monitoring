@@ -333,6 +333,8 @@ curl -sG "http://$V:3100/loki/api/v1/label/k8s_namespace_name/values" --data-url
 curl -sG "http://$V:9009/prometheus/api/v1/query" --data-urlencode 'query=otelcol_exporter_queue_size{cluster="onprem-manager"}'   # 0이 정상, 쌓이면 저장소 쪽 문제
 ```
 
+네트워크 플러그인 · CoreDNS 지표(12/15 추가, GPU-421): job `coredns`(`kube-system`의 `k8s-app=kube-dns` Pod `:9153`, 어느 클러스터든. Pod당 약 200 샘플)와 job `aws-node`(EKS만, 노드마다 `:61678`, `awscni_*`). 확인은 `up{cluster="eks-a", job=~"aws-node|coredns"}` — `aws-node`가 0이면 그 노드의 61678이 보안 그룹에 막혀 있는지 본다
+
 ### Kueue 지표 수집 (11/17)
 
 Agent의 `kueue` 잡(`monitoring-cluster/storage/prometheus-agent/prometheus.yml`)이 `kueue-system`의 Kueue 컨트롤러 Pod `:8443/metrics`를 긁는다. base에 있어서 Kueue가 있는 클러스터면 그대로 붙고, 없으면 타깃이 0개다.
