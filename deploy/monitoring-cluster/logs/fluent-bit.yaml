@@ -27,6 +27,7 @@ pipeline:
       multiline.parser: cri
       db: /var/lib/monitoring-agents/fluent-bit/tail-containers.db
       db.sync: normal
+      read_from_head: on             # 책갈피에 없는 파일은 처음부터(노드가 뜰 때 먼저 찍힌 줄, GPU-421). base와 같음
       skip_long_lines: on
       refresh_interval: 10
       mem_buf_limit: 16MB

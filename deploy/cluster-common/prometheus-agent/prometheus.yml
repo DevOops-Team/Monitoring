@@ -137,6 +137,33 @@ scrape_configs:
       - {source_labels: [__meta_kubernetes_pod_name], target_label: pod}
       - {source_labels: [__meta_kubernetes_pod_node_name], target_label: node}
 
+  # EKS 네트워크 플러그인(aws-node, 노드마다 하나, hostNetwork :61678): 남은 IP · ENI 수, IP 할당 요청 · 실패 · 걸린 시간(awscni_*).
+  # Pod가 뜰 때 네트워크가 늦게 붙는 문제를 볼 자료다(GPU-421). aws-node가 없는 클러스터(온프레)에서는 타깃이 0개일 뿐이다.
+  # 같은 Pod의 다른 컨테이너(aws-eks-nodeagent, 포트 이름 agentmetrics)는 긁지 않는다
+  - job_name: aws-node
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces: {names: [kube-system]}
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_k8s_app, __meta_kubernetes_pod_container_port_name]
+        regex: aws-node;metrics
+        action: keep
+      - {source_labels: [__meta_kubernetes_pod_name], target_label: pod}
+      - {source_labels: [__meta_kubernetes_pod_node_name], target_label: node}
+
+  # CoreDNS(:9153): 조회 수 · 응답 코드 · 걸린 시간 · 위쪽 DNS로 넘긴 요청(coredns_dns_* · coredns_forward_*). 조회 한 건씩의 기록은 안 찍으므로 지표로 본다.
+  # EKS · kind · Kubespray 모두 라벨이 k8s-app=kube-dns, 포트 이름이 metrics다(nodelocaldns는 라벨이 달라 안 잡힌다)
+  - job_name: coredns
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces: {names: [kube-system]}
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_k8s_app, __meta_kubernetes_pod_container_port_name]
+        regex: kube-dns;metrics
+        action: keep
+      - {source_labels: [__meta_kubernetes_pod_name], target_label: pod}
+      - {source_labels: [__meta_kubernetes_pod_node_name], target_label: node}
+
   # 어노테이션으로 노출을 선언한 Pod(prometheus.io/scrape · port · path). 학습 Job trainer :8000(training-metrics.md) 등.
   # 포트는 어노테이션 값으로 바꿔 끼운다(컨테이너가 여러 포트를 열어도 하나만 긁는다)
   - job_name: annotated-pods
