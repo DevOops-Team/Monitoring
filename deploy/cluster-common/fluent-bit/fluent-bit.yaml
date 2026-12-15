@@ -26,6 +26,10 @@ pipeline:
       multiline.parser: cri
       db: /var/lib/monitoring-agents/fluent-bit/tail-containers.db   # 책갈피: 파일마다 읽은 위치
       db.sync: normal
+      # 책갈피에 없는 파일은 처음부터 읽는다. 기본값(끝에서부터)이면 노드가 뜰 때 Fluent Bit보다 먼저 찍힌 줄이 빠진다
+      # (12/15 새 EKS 노드에서 node-exporter 57줄 · kube-proxy 107줄 · aws-node 6줄이 Loki에 0줄, GPU-421).
+      # 책갈피(db)에 있는 파일은 읽던 자리부터 이어 읽으므로 돌고 있는 노드에서 다시 쏟아지지 않는다
+      read_from_head: on
       skip_long_lines: on
       refresh_interval: 10
       mem_buf_limit: 16MB
