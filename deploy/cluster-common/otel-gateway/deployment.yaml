@@ -19,8 +19,9 @@ spec:
       labels:
         app.kubernetes.io/name: otel-gateway
     spec:
+      serviceAccountName: otel-gateway   # 이벤트를 읽는 권한(rbac.yaml)
       securityContext:
-        runAsUser: 10001          # otel/opentelemetry-collector-contrib 이미지의 기본 사용자
+        runAsUser: 10001         # otel/opentelemetry-collector-contrib 이미지의 기본 사용자
         runAsGroup: 10001
         runAsNonRoot: true
         seccompProfile: {type: RuntimeDefault}
