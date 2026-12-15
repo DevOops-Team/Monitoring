@@ -45,6 +45,11 @@ processors:
           # 노드 서비스(etcd · kubelet · containerd). 유닛 이름은 _SYSTEMD_UNIT 구조화 메타데이터로 남는다
           - set(resource.attributes["k8s.node.name"], attributes["_HOSTNAME"]) where attributes["_SYSTEMD_UNIT"] != nil and attributes["_TRANSPORT"] != "kernel"
           - set(resource.attributes["service.name"], "journal") where attributes["_SYSTEMD_UNIT"] != nil and attributes["_TRANSPORT"] != "kernel"
+          # EKS 네트워크 플러그인 파일 로그(Fluent Bit host.cni 입력). 파일 이름은 log_file 구조화 메타데이터로 남는다
+          - set(resource.attributes["k8s.node.name"], attributes["node_name"]) where attributes["log_source"] == "aws-cni"
+          - set(resource.attributes["service.name"], "aws-cni") where attributes["log_source"] == "aws-cni"
+          - delete_key(attributes, "node_name") where attributes["log_source"] == "aws-cni"
+          - delete_key(attributes, "log_source") where attributes["log_source"] == "aws-cni"
   batch:
     timeout: 5s
     send_batch_size: 1024

@@ -397,6 +397,8 @@ curl -sG "http://$V:9009/prometheus/api/v1/query" --data-urlencode 'query=up{clu
 
 노드 서비스 로그(11/20 추가, GPU-139): etcd(Kubespray가 Pod가 아니라 systemd로 띄움) · kubelet · containerd는 `/var/log/containers`에 없어 Pod 로그로는 안 잡힌다. 세 클러스터 모두 저널에서 이 셋만 골라 `service_name="journal"`로 보낸다(Proxmox 호스트와 같은 값, 유닛은 `_SYSTEMD_UNIT`). EKS는 etcd가 AWS 관리라 kubelet · containerd만. 실행 명령줄(`_CMDLINE` · `_EXE`)은 보내지 않는다. 관리 클러스터 · EKS 조회는 `{k8s_cluster_name="onprem-manager", service_name="journal"} | _SYSTEMD_UNIT="etcd.service"`
 
+EKS 네트워크 플러그인 파일 로그(12/15 추가, GPU-421): `aws-node`의 상세 로그는 컨테이너 로그가 아니라 노드 파일 `/var/log/aws-routed-eni/ipamd.log`(IP · ENI 할당) · `plugin.log`(Pod 네트워크 붙이기)에 있다. 둘을 `service_name="aws-cni"`로 보낸다. 조회는 `{k8s_cluster_name="eks-a", service_name="aws-cni"} | k8s_node_name="ip-…" | log_file=~".*plugin.log"`. 줄 시각은 Fluent Bit이 읽은 시각이라 노드가 뜬 직후 구간은 본문 JSON의 `ts`로 본다
+
 겪은 것 (11/10, kind):
 
 | 증상 | 원인 | 해결 |
