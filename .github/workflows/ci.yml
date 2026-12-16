@@ -131,6 +131,8 @@ jobs:
             grep -q "mimir/rules/$(basename "$f")" deploy/monitoring-cluster/storage/kustomization.yaml || { echo "::error file=$f::deploy/monitoring-cluster/storage/kustomization.yaml의 mimir-rules에 없다 — 클러스터에 실리지 않는다"; missing=1; }
           done
           exit $missing
+      - name: hold-explainer 테스트 (룰의 HOLD 사유가 설명 표에 다 있는지 포함)
+        run: python3 -m unittest discover -s deploy/monitoring-cluster/storage/hold-explainer
       # Loki 룰은 promtool로 못 본다 → 로컬 Loki에 올려 합성 줄로 알람 모양과 분류기 파싱까지 본다 (GPU-218)
       - name: Loki 룰 (로컬 Loki에 올려 확인)
         run: scripts/loki-rules-e2e.sh
