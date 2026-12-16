@@ -102,6 +102,11 @@ config:
           title: '{{ if eq .CommonLabels.alertname "RecoveryRejected" }}자동 복구 거절{{ else if eq .CommonLabels.alertname "CollectorEventRejects" }}수집기 사건 거부{{ else }}자동 복구 보류{{ end }}'
           text: >-
             {{ range .Alerts }}• {{ .Annotations.summary }}{{ "\n" }}{{ end }}
+      # 같은 알람을 설명 봇에도 보낸다(GPU-432). 봇은 RecoveryHold만 골라 위 Slack 알림의 스레드에 답글을 단다.
+      # 봇이 죽어도 위 Slack 전송은 따로 나간다
+      webhook_configs:
+        - url: http://hold-explainer.monitoring.svc:8080/alerts
+          send_resolved: false
     - name: deadman
       webhook_configs:
         - url_file: /run/secrets/healthchecks_ping_url

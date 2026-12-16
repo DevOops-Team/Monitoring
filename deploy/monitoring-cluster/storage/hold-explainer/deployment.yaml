@@ -1,0 +1,86 @@
+# RecoveryHold 알림에 한글 설명 · 확인 명령을 스레드 답글로 다는 봇 (GPU-432). 스크립트(bot.py · reasons.py)는 ConfigMap
+# 복구 경로 밖이다: 죽어 있으면 답글만 없고, 원래 알림과 복구는 그대로다 → 1개만 둔다
+# Slack 봇 토큰 = Secret alertmanager-secrets의 키 slack_bot_token (Vault onprem/monitoring/alertmanager-secrets에서 동기화).
+#   키가 아직 없어도 Pod는 뜨고(optional) 답글만 reply.failed 로그로 남는다
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hold-explainer
+  labels:
+    app.kubernetes.io/name: hold-explainer
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hold-explainer
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: hold-explainer
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: hold-explainer
+          image: python:3.12.15-alpine3.23
+          command: [python, -u, /app/bot.py]
+          env:
+            - {name: SLACK_CHANNEL_ID, value: C0CBNRZ1F7W}   # #alerts-gpu
+            - {name: LOKI_URL, value: "http://loki.monitoring.svc:3100"}
+          ports:
+            - {name: http, containerPort: 8080}
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 64Mi}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: app, mountPath: /app, readOnly: true}
+            - {name: secrets, mountPath: /run/secrets, readOnly: true}
+      volumes:
+        - name: app
+          configMap: {name: hold-explainer}
+        - name: secrets
+          secret:
+            secretName: alertmanager-secrets
+            optional: true
+            items:
+              - {key: slack_bot_token, path: slack_bot_token}   # 이 키만 본다(웹훅 주소 등은 안 실린다)
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hold-explainer
+  labels:
+    app.kubernetes.io/name: hold-explainer
+spec:
+  selector:
+    app.kubernetes.io/name: hold-explainer
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+# 웹훅에 인증이 없으므로 Alertmanager Pod만 들어오게 한다(Calico가 적용). 아무 Pod나 가짜 알람을 넣어 채널에 글을 쓰지 못하게
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hold-explainer
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: hold-explainer
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: alertmanager
+      ports:
+        - {port: http}

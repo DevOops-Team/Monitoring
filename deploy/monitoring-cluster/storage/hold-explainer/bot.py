@@ -123,12 +123,13 @@ class Bot:
         reason = safe(SAFE_REASON, labels.get("reason")) or "other"
         # 걸러 내기 전 값으로(서로 다른 알람이 한 칸에 겹치지 않게), 문자열로 바꿔서(문자열이 아닌 값이 와도 되게)
         key = json.dumps([labels.get("job_id"), labels.get("reason"), alert.get("startsAt")], default=str)
+        annotations = alert.get("annotations") if isinstance(alert.get("annotations"), dict) else {}
+        summary = annotations.get("summary").strip() if isinstance(annotations.get("summary"), str) else ""
         if key in self.seen:
             return
         self.seen[key] = time.time()
         if len(self.seen) > 1000:
             self.seen.pop(min(self.seen, key=self.seen.get))
-        summary = alert.get("annotations", {}).get("summary", "").strip()
         event_id = self.find_event_id(job_id, reason)
         try:
             parent = self.find_parent(summary) if summary else None

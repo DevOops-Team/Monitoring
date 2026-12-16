@@ -45,6 +45,8 @@ lint() {
   echo "== promtool test rules (룰 단위 테스트)"
   docker run --rm -v "$D/monitoring-cluster/storage/mimir:/mimir:ro" --entrypoint promtool "$PROMETHEUS_IMAGE" \
     test rules /mimir/tests/recovery_test.yml /mimir/tests/infra_test.yml /mimir/tests/failover_test.yml /mimir/tests/classifier_test.yml /mimir/tests/self_test.yml /mimir/tests/training_test.yml /mimir/tests/workloads_test.yml
+  echo "== hold-explainer 테스트 (룰의 HOLD 사유가 설명 표에 다 있는지 포함)"
+  python3 -m unittest discover -s "$D/monitoring-cluster/storage/hold-explainer"
   echo "== promtool check config --agent (Prometheus Agent)"
   # promtool은 credentials_file 존재까지 본다. Pod 안에만 있는 ServiceAccount 토큰 자리에 빈 파일을 마운트
   : > "$tmp/token"

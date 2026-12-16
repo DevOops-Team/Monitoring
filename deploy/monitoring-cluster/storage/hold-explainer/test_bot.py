@@ -193,6 +193,13 @@ class BotTest(unittest.TestCase):
         self.bot.handle(a)
         self.assertEqual(len(self.server.posts), 1)
 
+    def test_bad_annotations_do_not_block_the_real_alert(self):
+        bad = alert()
+        bad["annotations"] = ["not a dict"]
+        self.bot.handle(bad)   # 문구가 없어 원글을 못 찾고 일반 메시지로 나간다
+        self.assertEqual(len(self.server.posts), 1)
+        self.assertNotIn("thread_ts", self.server.posts[0])
+
 
 if __name__ == "__main__":
     unittest.main()
