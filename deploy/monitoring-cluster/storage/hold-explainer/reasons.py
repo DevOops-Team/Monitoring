@@ -60,6 +60,11 @@ CHECKS = {
     "straggler": [
         ("랭크별 계산 시간", "PromQL", 'train_rank_compute_seconds{job_id="$job_id"}'),
     ],
+    "relocation": [
+        ("기존 재배치 요청의 조치 (spec.action)", "관리 클러스터",
+         "kubectl get relocationrequests.scheduling.devoops.site -A "
+         "-o custom-columns=NAME:.metadata.name,JOB:.spec.jobRef,ACTION:.spec.action | grep $job_id"),
+    ],
     "holds": [
         ("이 작업의 HOLD 누적", "PromQL", 'recovery_hold_total{job_id="$job_id"}'),
     ],
@@ -77,7 +82,7 @@ REASONS = {
     "checkpoint_corrupt": ("복원에 쓰려던 체크포인트가 손상으로 격리됐습니다. 이전 체크포인트로 이어 갈지 사람이 정해야 합니다.", ["init"]),
     "checkpoint_identity_missing": ("체크포인트 문제 보고에 세대 · step 정보가 없어 어느 체크포인트인지 알 수 없습니다.", ["init"]),
     "restore_baseline_mismatch": ("문제가 보고된 체크포인트가 검증된 복원 기준과 다릅니다.", ["init"]),
-    "retry_limit_reached": ("이 작업의 자동 복구가 연속 한도(3회)에 닿았습니다. 같은 장애가 되풀이되는 것이므로 직전 사건들의 원인이 같은지 봅니다.", ["holds", "trainer", "pods"]),
+    "retry_limit_reached": ("이 작업의 자동 복구가 연속 한도(3회)에 닿아 시도 횟수를 다 썼습니다. 직전 복구 사건들의 원인과 실행 상태를 확인해 주세요.", ["holds", "trainer", "pods"]),
     # 초기화(ckpt-init) 실패
     "init_non_transient_failure": ("체크포인트 내려받기(ckpt-init)가 재시도로 풀리지 않는 오류(S3 403 · 인증 · 대상 없음 등)로 실패했습니다. 권한 · 설정을 고친 뒤 재검토해야 이어집니다.", ["init", "pods"]),
     "config_mismatch": ("학습 초기화 설정이 등록된 값과 달라 시작할 수 없습니다(종료 코드 5). 작업 설정을 고쳐야 합니다.", ["init"]),
@@ -111,7 +116,7 @@ REASONS = {
     "observe_mode_cancel": ("컨트롤러가 관찰 모드로 바뀌어 진행 중이던 복구를 멈췄습니다. 설정(mode)을 확인합니다.", []),
     # 재배치 · 배치
     "invalid_relocation_owner": ("새 실행이 뜬 자리가 요청한 재배치 조치와 맞지 않습니다(예: 예비 노드로 가야 하는데 다른 노드).", ["pods", "fencing"]),
-    "relocation_action_unresolved": ("이미 있는 재배치 요청의 조치를 확인할 수 없습니다.", ["pods"]),
+    "relocation_action_unresolved": ("이미 있는 재배치 요청의 조치를 확인할 수 없습니다.", ["relocation", "pods"]),
     "original_jobset_missing": ("제출 원본 JobSet의 주소나 해시가 등록돼 있지 않아 새 세대를 만들 수 없습니다.", ["fencing"]),
     "original_jobset_invalid": ("제출 원본 JobSet이 크기 · 해시 검증에 실패했거나 JobSet이 아닙니다.", ["fencing"]),
     "old_placement_incomplete": ("이전 세대의 배치 정보(어느 노드에 있었는지)가 부족해 재배치를 정할 수 없습니다.", ["pods"]),
@@ -120,7 +125,7 @@ REASONS = {
     # 스트래글러
     "straggler_identity_unresolved": ("느린 노드나 작업을 확인할 수 없습니다.", ["straggler", "classifier"]),
     "straggler_auto_migration_disabled": ("느린 노드 자동 이전이 컨트롤러 설정에서 꺼져 있습니다. 학습은 그대로 돕니다.", ["straggler"]),
-    "straggler_migration_limit": ("이 작업의 느린 노드 이전 횟수가 한도(2회)에 닿았습니다. 학습은 그대로 돕니다.", ["straggler", "holds"]),
+    "straggler_migration_limit": ("이 작업의 느린 노드 자동 이전 횟수가 한도(작업당 1회)에 닿았습니다. 학습은 그대로 돕니다.", ["straggler", "holds"]),
     "straggler_evidence_incomplete": ("느려진 정도를 판단할 자료(지속 시간 · 원인 노드 · 예상 이득)가 부족합니다.", ["straggler", "classifier"]),
     "straggler_capacity_unknown": ("옮길 자리(GPU 수)를 확인하지 못했습니다. 학습은 그대로 돕니다.", ["straggler", "pods"]),
     "straggler_capacity_insufficient": ("옮길 예비 GPU가 모자랍니다. 학습은 그대로 돌고, 다음 스트래글러 사건 때 다시 봅니다.", ["straggler", "pods"]),
