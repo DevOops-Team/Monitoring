@@ -163,6 +163,17 @@ class BotTest(unittest.TestCase):
         self.assertEqual(self.server.loki_queries, [])
         self.assertEqual(len(self.server.posts), 1)
 
+    def test_unsafe_label_values_never_reach_commands_or_loki(self):
+        a = alert()
+        a["labels"]["job_id"] = 'x"; rm -rf ~ #'
+        a["labels"]["reason"] = "`curl evil`"
+        self.bot.handle(a)
+        (post,) = self.server.posts
+        self.assertNotIn("rm -rf", post["text"])
+        self.assertNotIn("curl evil", post["text"])
+        self.assertIn("사유 `other`", post["text"])
+        self.assertEqual(self.server.loki_queries, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ Alertmanager 웹훅(POST /alerts) → Loki에서 컨트롤러의 HOLD 전이 로
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -17,6 +18,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import reasons
 
 TRANSITION_QUERY = '{k8s_cluster_name="onprem-manager", service_name="controller"} |= "recovery-transition" |= "%s"'
+# 라벨 값은 사람이 복사해 돌릴 명령과 LogQL에 들어간다 → 이 모양이 아니면 없는 값으로 본다
+SAFE_ID = re.compile(r"[A-Za-z0-9_:-]{1,80}")
+SAFE_REASON = re.compile(r"[a-z_]{1,64}")
+
+
+def safe(pattern, value):
+    return value if isinstance(value, str) and pattern.fullmatch(value) else None
 
 
 def log(event, **fields):
@@ -89,7 +97,7 @@ class Bot:
                 except ValueError:
                     continue
                 if (record.get("job_id"), record.get("reason_code"), record.get("state")) == (job_id, reason, "HOLD"):
-                    return record.get("event_id")
+                    return safe(SAFE_ID, record.get("event_id"))
         except Exception as e:  # Loki가 안 되면 사건 ID 없이 답글을 단다
             log("loki.failed", job_id=job_id, error=str(e))
         return None
@@ -111,7 +119,8 @@ class Bot:
 
     def handle(self, alert):
         labels = alert.get("labels", {})
-        job_id, reason = labels.get("job_id", ""), labels.get("reason", "other")
+        job_id = safe(SAFE_ID, labels.get("job_id")) or ""
+        reason = safe(SAFE_REASON, labels.get("reason")) or "other"
         key = (job_id, reason, alert.get("startsAt"))
         if key in self.seen:
             return
