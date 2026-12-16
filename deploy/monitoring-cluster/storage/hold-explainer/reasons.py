@@ -46,11 +46,13 @@ CHECKS = {
          'kubectl get --raw "/api/v1/namespaces/monitoring/services/'
          'tempo-query-frontend:3200/proxy/api/traces/$event_id"'),
     ],
+    # 두 값을 따로 본다: 나누면 VPN이 없을 때(EKS를 내린 상태) 0/0 = NaN이라 단절과 구분이 안 되고,
+    # `a or b`는 라벨이 같은 쪽을 버려 한 값만 나온다
     "site": [
-        ("VPN 터널 (올라온 수 / 전체)", "PromQL",
-         "site_evidence_vpn_tunnels_up / site_evidence_vpn_tunnels_total"),
+        ("VPN 터널 (올라온 수 · 전체)", "PromQL",
+         '{__name__=~"site_evidence_vpn_tunnels_(up|total)"}'),
         ("EKS 인스턴스 (실행 중 · 이상)", "PromQL",
-         "site_evidence_instances_running or site_evidence_instances_impaired"),
+         '{__name__=~"site_evidence_instances_(running|impaired)"}'),
     ],
     "collector": [
         ("수집 Agent 생존", "PromQL", 'up{job="prometheus-agent"}'),
