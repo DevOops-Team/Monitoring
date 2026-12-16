@@ -174,6 +174,19 @@ class BotTest(unittest.TestCase):
         self.assertIn("사유 `other`", post["text"])
         self.assertEqual(self.server.loki_queries, [])
 
+    def test_leading_hyphen_job_id_is_dropped(self):
+        a = alert()
+        a["labels"]["job_id"] = "--all-namespaces"
+        self.bot.handle(a)
+        self.assertNotIn("--all-namespaces", self.server.posts[0]["text"])
+
+    def test_two_unsafe_alerts_are_not_merged(self):
+        a, b = alert(), alert()
+        a["labels"]["job_id"], b["labels"]["job_id"] = "bad one", "bad two"
+        self.bot.handle(a)
+        self.bot.handle(b)
+        self.assertEqual(len(self.server.posts), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
