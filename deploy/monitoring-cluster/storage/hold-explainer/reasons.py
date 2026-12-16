@@ -2,7 +2,8 @@
 
 사유 코드의 원본은 복구 컨트롤러 recovery/hold_reason.py다(K8s 레포). 거기에 코드가 생기면 여기에도 넣는다.
 룰 recovery.yml의 RecoveryHold 문구에 있는 코드가 여기 없으면 test_bot.py가 실패한다.
-명령 틀의 빈칸: $job_id · $cluster · $event_id. 값이 없는 빈칸이 든 명령은 답글에서 뺀다.
+명령 틀의 빈칸: $job_id · $event_id. 값이 없는 빈칸이 든 명령은 답글에서 뺀다.
+알람의 cluster 라벨은 컨트롤러가 있는 관리 클러스터라 작업이 도는 EKS를 알 수 없다 → 틀에 클러스터 빈칸을 두지 않는다.
 """
 from string import Template
 
@@ -21,15 +22,15 @@ COMMON = [
 CHECKS = {
     "init": [
         ("체크포인트 내려받기 로그", "LogQL",
-         '{k8s_cluster_name="$cluster", service_name="ckpt-init"} | k8s_pod_name=~"job-$job_id.*"'),
+         '{k8s_cluster_name=~"eks-.+", service_name="ckpt-init"} | k8s_pod_name=~"job-$job_id.*"'),
     ],
     "trainer": [
         ("학습 로그", "LogQL",
-         '{k8s_cluster_name="$cluster", service_name="trainer"} | k8s_pod_name=~"job-$job_id.*"'),
+         '{k8s_cluster_name=~"eks-.+", service_name="trainer"} | k8s_pod_name=~"job-$job_id.*"'),
         ("학습 진행", "PromQL", 'train_step_seconds{job_id="$job_id"}'),
     ],
     "pods": [
-        ("Pod 상태 · 노드", "$cluster", "kubectl -n training get pods -o wide | grep $job_id"),
+        ("Pod 상태 · 노드", "작업이 도는 EKS", "kubectl -n training get pods -o wide | grep $job_id"),
     ],
     "fencing": [
         ("펜싱 기록 (세대 · 소유자 · 하트비트)", "AWS CLI",
@@ -52,7 +53,7 @@ CHECKS = {
          "site_evidence_instances_running or site_evidence_instances_impaired"),
     ],
     "collector": [
-        ("수집 Agent 생존", "PromQL", 'up{job="prometheus-agent", cluster="$cluster"}'),
+        ("수집 Agent 생존", "PromQL", 'up{job="prometheus-agent"}'),
     ],
     "straggler": [
         ("랭크별 계산 시간", "PromQL", 'train_rank_compute_seconds{job_id="$job_id"}'),
