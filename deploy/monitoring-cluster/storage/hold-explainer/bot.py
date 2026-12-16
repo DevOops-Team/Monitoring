@@ -118,10 +118,11 @@ class Bot:
         return None
 
     def handle(self, alert):
-        labels = alert.get("labels", {})
+        labels = alert.get("labels") if isinstance(alert.get("labels"), dict) else {}
         job_id = safe(SAFE_ID, labels.get("job_id")) or ""
         reason = safe(SAFE_REASON, labels.get("reason")) or "other"
-        key = (labels.get("job_id"), labels.get("reason"), alert.get("startsAt"))  # 걸러 내기 전 값으로: 서로 다른 알람이 한 칸에 겹치지 않게
+        # 걸러 내기 전 값으로(서로 다른 알람이 한 칸에 겹치지 않게), 문자열로 바꿔서(문자열이 아닌 값이 와도 되게)
+        key = json.dumps([labels.get("job_id"), labels.get("reason"), alert.get("startsAt")], default=str)
         if key in self.seen:
             return
         self.seen[key] = time.time()
@@ -145,7 +146,10 @@ def serve(bot, port):
 
     def work():
         while True:
-            bot.handle(alerts.get())
+            try:
+                bot.handle(alerts.get())
+            except Exception as e:  # 한 건이 잘못돼도 처리 스레드는 살아 있어야 한다
+                log("handle.failed", error=str(e))
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):

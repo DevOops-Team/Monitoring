@@ -187,6 +187,12 @@ class BotTest(unittest.TestCase):
         self.bot.handle(b)
         self.assertEqual(len(self.server.posts), 2)
 
+    def test_non_string_label_values_do_not_raise(self):
+        a = alert()
+        a["labels"]["job_id"] = ["list"]
+        self.bot.handle(a)
+        self.assertEqual(len(self.server.posts), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
