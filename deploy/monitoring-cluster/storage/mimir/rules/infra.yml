@@ -61,3 +61,21 @@ groups:
         annotations:
           summary: '{{ $labels.host }} 루트 디스크 90% 초과. Kafka 로그 보존 · PostgreSQL 데이터 확인'
           standard: MON-STD-26
+
+      # 웹 서비스(Traefik 뒤 platform-*)가 5xx를 계속 낸다 (MON-STD-40, GPU-421). 사람용(Slack)이다.
+      # 12/16 14:05 ~ 12/17 09:25 약 19시간 동안 작업 목록(/api/jobs)이 502였는데 아무 알람이 없어 부하 시험 때에야 알았다
+      # (Backend 1.37.2가 필요로 하는 DynamoDB 권한이 적용 안 됨). Pod는 Ready라 다른 알람에 안 걸린다.
+      #  · 건수로 본다(비율 아님): 평소 요청이 초당 0.02건이라 비율은 한두 건에 크게 흔들린다
+      #  · 10분에 5건 이상이 10분 이어짐 = 최근 7일 이력에 대입하면 위 19시간과 12/14 10:35의 503 40분만 걸린다. 한 건씩 튄 502(3번)는 안 걸린다
+      #  · 한계: 아무도 그 화면을 안 열면 5xx도 없다(요청이 있어야 보인다) · 5와 10분은 가설
+      - alert: ServiceHttp5xx
+        expr: >
+          sum by (cluster, service) (
+            increase(traefik_service_requests_total{service=~"platform-.*", code=~"5.."}[10m])
+          ) >= 5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.service }} 가 5xx 응답을 20분째 내고 있다 (최근 10분 {{ $value | printf "%.0f" }}건) — 화면 일부가 안 열릴 수 있다. Backend 로그와 최근 배포를 확인'
+          standard: MON-STD-40

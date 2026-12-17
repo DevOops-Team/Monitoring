@@ -745,13 +745,250 @@
     },
     {
       "type": "row",
+      "title": "자원 (컨테이너)",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "x": 0,
+        "y": 23,
+        "w": 24,
+        "h": 1
+      },
+      "id": 20
+    },
+    {
+      "type": "timeseries",
+      "title": "메모리 ÷ 한도 (상위 15)",
+      "description": "컨테이너가 쓰는 메모리를 그 컨테이너의 메모리 한도로 나눈 값. 1에 닿으면 OOMKilled로 재시작된다. 점선 = 0.8. 한도가 없는 컨테이너는 안 나온다. 12/16 부하 시험 때 Tempo backend-worker · Mimir가 여기서 먼저 찼다 (GPU-421)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "topk(15, max by (cluster, namespace, pod, container) (container_memory_working_set_bytes{cluster=~\"$cluster\", namespace=~\"$namespace\", container!=\"\", container!=\"POD\"}) / on (cluster, namespace, pod, container) max by (cluster, namespace, pod, container) (kube_pod_container_resource_limits{cluster=~\"$cluster\", namespace=~\"$namespace\", resource=\"memory\"}))",
+          "legendFormat": "{{namespace}}/{{pod}} · {{container}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "dashed"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "transparent",
+                "value": null
+              },
+              {
+                "color": "#F2495C",
+                "value": 0.8
+              }
+            ]
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 21,
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 9
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "CPU 사용 (코어, 상위 15)",
+      "description": "Pod가 쓰는 CPU(코어 수, 5분 평균). 1 = 코어 하나를 다 씀",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "topk(15, sum by (cluster, namespace, pod) (rate(container_cpu_usage_seconds_total{cluster=~\"$cluster\", namespace=~\"$namespace\", container!=\"\", container!=\"POD\"}[5m])))",
+          "legendFormat": "{{namespace}}/{{pod}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "transparent",
+                "value": null
+              }
+            ]
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 22,
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 9
+      }
+    },
+    {
+      "type": "table",
+      "title": "메모리 한도에 가까운 컨테이너",
+      "description": "지금 메모리 ÷ 한도가 0.6 이상인 컨테이너. 비율이 큰 순. 조회 범위 끝 시각 기준",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sort_desc(max by (cluster, namespace, pod, container) (container_memory_working_set_bytes{cluster=~\"$cluster\", namespace=~\"$namespace\", container!=\"\", container!=\"POD\"}) / on (cluster, namespace, pod, container) max by (cluster, namespace, pod, container) (kube_pod_container_resource_limits{cluster=~\"$cluster\", namespace=~\"$namespace\", resource=\"memory\"}) >= 0.6)",
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "renameByName": {
+              "Value": "메모리 ÷ 한도"
+            },
+            "indexByName": {
+              "cluster": 0,
+              "namespace": 1,
+              "pod": 2,
+              "container": 3,
+              "Value": 4
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto"
+          },
+          "noValue": "-"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "메모리 ÷ 한도"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 33,
+        "w": 24,
+        "h": 7
+      },
+      "id": 23
+    },
+    {
+      "type": "row",
       "title": "문제 컨테이너 (MON-STD-20)",
       "collapsed": false,
       "panels": [],
       "id": 12,
       "gridPos": {
         "x": 0,
-        "y": 23,
+        "y": 40,
         "w": 24,
         "h": 1
       }
@@ -811,7 +1048,7 @@
       "id": 13,
       "gridPos": {
         "x": 0,
-        "y": 24,
+        "y": 41,
         "w": 12,
         "h": 8
       }
@@ -900,7 +1137,7 @@
       "id": 14,
       "gridPos": {
         "x": 12,
-        "y": 24,
+        "y": 41,
         "w": 12,
         "h": 8
       }
@@ -913,7 +1150,7 @@
       "id": 15,
       "gridPos": {
         "x": 0,
-        "y": 32,
+        "y": 49,
         "w": 24,
         "h": 1
       }
@@ -990,7 +1227,7 @@
       "id": 16,
       "gridPos": {
         "x": 0,
-        "y": 33,
+        "y": 50,
         "w": 24,
         "h": 10
       }
@@ -1003,7 +1240,7 @@
       "id": 17,
       "gridPos": {
         "x": 0,
-        "y": 43,
+        "y": 60,
         "w": 24,
         "h": 1
       }
@@ -1066,7 +1303,7 @@
       "id": 18,
       "gridPos": {
         "x": 0,
-        "y": 44,
+        "y": 61,
         "w": 24,
         "h": 6
       }
@@ -1138,7 +1375,7 @@
       "id": 19,
       "gridPos": {
         "x": 0,
-        "y": 50,
+        "y": 67,
         "w": 24,
         "h": 7
       }
