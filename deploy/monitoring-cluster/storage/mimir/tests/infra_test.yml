@@ -119,3 +119,27 @@ tests:
             exp_annotations:
               summary: 'Kafka 브로커 kafka2 1분째 응답 없음 — 한 대 더 죽으면 gpu.fault · job.lifecycle 흐름이 멈춘다'
               standard: MON-STD-23
+
+  # 12/16과 같은 모양: 1분에 1건씩 502(10분에 약 10건) → 10분 창이 5건을 넘긴 뒤 10분. 한 건만 튄 서비스 · platform이 아닌 서비스는 안 울린다
+  - name: 웹 서비스가 5xx를 계속 내면 울린다
+    interval: 1m
+    input_series:
+      - series: 'traefik_service_requests_total{cluster="onprem-manager", service="platform-frontend-3000@kubernetes", code="502"}'
+        values: '0+1x40'
+      - series: 'traefik_service_requests_total{cluster="onprem-manager", service="platform-frontend-3000@kubernetes", code="200"}'
+        values: '0+5x40'
+      - series: 'traefik_service_requests_total{cluster="onprem-manager", service="platform-other-80@kubernetes", code="502"}'
+        values: '0x10 1x30'
+      - series: 'traefik_service_requests_total{cluster="onprem-manager", service="argocd-argocd-server-http@kubernetes", code="503"}'
+        values: '0+3x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ServiceHttp5xx
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: ServiceHttp5xx
+        exp_alerts:
+          - exp_labels: {severity: warning, cluster: onprem-manager, service: platform-frontend-3000@kubernetes}
+            exp_annotations:
+              summary: 'platform-frontend-3000@kubernetes 가 5xx 응답을 20분째 내고 있다 (최근 10분 10건) — 화면 일부가 안 열릴 수 있다. Backend 로그와 최근 배포를 확인'
+              standard: MON-STD-40
