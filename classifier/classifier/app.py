@@ -302,8 +302,10 @@ def create_app(pipeline: p.Pipeline | None = None, lease_api=None) -> FastAPI:
             raise HTTPException(status_code=503, detail=counts)
         return counts
 
+    # async라서 스레드 풀을 쓰지 않는다. 알람이 풀(40개)보다 많이 줄 서 있어도 바로 답해야 한다:
+    # 못 답하면 kubelet이 liveness 실패로 대장을 재시작하고, 기다리던 Pod 종료 알람이 사라진다 (GPU-421)
     @app.get("/healthz")
-    def healthz() -> dict[str, str]:
+    async def healthz() -> dict[str, str]:
         return {"status": "ok"}
 
     @app.get("/metrics")

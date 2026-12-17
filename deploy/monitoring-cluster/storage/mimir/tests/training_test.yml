@@ -28,6 +28,19 @@ tests:
               summary: '학습이 안 나아간다: job job-a · 세대 2 (eks-a) — trainer는 떠 있는데 step이 5분째 그대로이거나 지표가 없다'
               standard: MON-STD-30
 
+  # kind 검증(분류기 E2E · 폭주 시험)의 가짜 Pod는 step 지표가 없다 → 사람용 Slack에 100건씩 울렸다(12/16 · 12/17, GPU-421)
+  - name: EKS가 아닌 클러스터(kind-test)는 울리지 않는다
+    interval: 15s
+    input_series:
+      - series: 'kube_pod_labels{cluster="kind-test", namespace="training", pod="job-a-g0002-0", uid="u0", label_devoops_job_id="job-a", label_devoops_generation="2"}'
+        values: '1x60'
+      - series: 'kube_pod_container_status_running{cluster="kind-test", namespace="training", pod="job-a-g0002-0", uid="u0", container="trainer"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 5m30s
+        alertname: TrainingStalled
+        exp_alerts: []
+
   # 도중에 멈춤: 5분까지 step이 늘다가 그대로 → 멈춘 뒤 약 7분(2분 창 + 5분)에 울린다
   - name: step이 늘다가 멈추면 울린다
     interval: 15s

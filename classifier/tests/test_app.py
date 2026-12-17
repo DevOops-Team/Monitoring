@@ -408,3 +408,32 @@ def test_recheck_from_env_wires_lookup_publish_and_counter(monkeypatch):
     assert handler.handle(request, now) == recheck.NO_EVIDENCE      # 가짜 Mimir는 아무것도 모른다
     assert [(t, e["payload"]["result_code"]) for t, e in sent] == [("res", "no_evidence")]
     assert b'classifier_recheck_requests_total{outcome="no_evidence"} 1.0' in generate_latest(pipeline.registry)
+
+
+def test_healthz_answers_while_alerts_queue_fills_the_thread_pool():
+    """알람이 스레드 풀(40개)보다 많이 줄 서 있어도 상태 확인은 바로 답한다.
+    못 답하면 kubelet이 liveness 실패로 대장을 재시작하고, 기다리던 Pod 종료 알람이 사라진다(12/16 부하 시험, GPU-421)."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as Timeout
+
+    gate = threading.Event()
+    healthy = Context(az="us-east-2a", collector_healthy=True, job_id="3f9a1c2e", generation=3)
+
+    def slow(_signal):              # 첫 알람이 조회에서 멈춘다 → 나머지는 같은 잠금 앞에 줄을 선다
+        gate.wait(20)
+        return healthy
+
+    pipeline = Pipeline(Rules.load(), Publisher(FakeProducer(), "abc1234"), slow)
+    with TestClient(create_app(pipeline)) as client, ThreadPoolExecutor(50) as ex:
+        try:
+            queued = [ex.submit(post, client, alert(ts(30), node=f"ip-10-0-9-{i}", gpu_uuid=f"GPU-{i:08d}-d5ea-c752-ddf3-c4453e44d3f7"))
+                      for i in range(45)]
+            time.sleep(1.0)         # 45개가 스레드를 다 차지할 시간
+            try:
+                r = ex.submit(client.get, "/healthz").result(timeout=3)
+            except Timeout:
+                pytest.fail("/healthz가 3초 안에 답하지 못했다 (스레드 풀이 알람 요청으로 꽉 참)")
+            assert r.status_code == 200
+        finally:
+            gate.set()
+        assert all(f.result(timeout=30).status_code == 200 for f in queued)
