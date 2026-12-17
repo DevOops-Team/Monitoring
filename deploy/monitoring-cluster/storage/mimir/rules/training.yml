@@ -16,7 +16,7 @@ groups:
           group by (cluster, job_id, generation) (
             label_replace(
               label_replace(
-                  kube_pod_labels{namespace="training", label_devoops_job_id!=""}
+                  kube_pod_labels{cluster!="kind-test", namespace="training", label_devoops_job_id!=""}
                 and on (cluster, namespace, pod)
                   (kube_pod_container_status_running{container="trainer"} == 1),
                 "job_id", "$1", "label_devoops_job_id", "(.+)"),
