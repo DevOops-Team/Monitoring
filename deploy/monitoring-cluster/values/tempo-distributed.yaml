@@ -130,6 +130,11 @@ backendScheduler:
   extraVolumeMounts: *s3_mounts
   extraVolumes: *s3_volumes
 backendWorker:
+  # 블록 합치기(compaction)는 합칠 블록 크기만큼 메모리를 쓴다. 기본 512Mi로는 12/16 부하 시험이 남긴
+  # 블록(하나 약 54MB · 트레이스 6만 개)을 합치다 OOMKilled를 반복했다(17시간 동안 124회). 실제로 얼마를 쓰는지는 올린 뒤 실측
+  resources:
+    requests: {cpu: 20m, memory: 128Mi}
+    limits: {memory: 2Gi}
   initContainers: *s3_init
   extraEnv: *s3_env
   extraVolumeMounts: *s3_mounts
