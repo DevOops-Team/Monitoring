@@ -15,6 +15,31 @@ remote_write:
       # Mimir가 수신 한도로 거절(429)하면 기본 동작은 그 샘플을 버리는 것이다. 버리지 않고 WAL에 둔 채 다시 보낸다
       # (11/16 Mimir 재시작 직후 밀린 전송이 한도에 걸려 8.8만 샘플을 잃었다). 한도를 넘는 동안은 도착이 늦어질 뿐이다
       retry_on_http_429: true
+    # 어디서도 쓰지 않는 「내부 동작 통계」는 Mimir로 보내지 않는다 (GPU-421).
+    # 12/17 기준 EKS 1개가 내는 시계열 3만 개 중 룰 · 대시보드 · 분류기 · Backend가 쓰는 이름은 8%였다. Mimir는 시계열을 메모리에 3벌 들고 있어
+    # (실측 한계 약 43.5만 = Pod 메모리 3Gi) 이 낭비가 곧 받을 수 있는 클러스터 수다. 버리는 것은 장애 판단에 쓰지 않는 것만:
+    #   Go 런타임 세부 · 기능 스위치 목록 · API 클라이언트/작업 큐/컨테이너 런타임 호출의 시간 분포 · 컨테이너 사양 사본 · 수집기 자체 소요 시간
+    # 남기는 것: 오류 · 재시작 · 건수 카운터, Pod 시작 · 이미지 받기 시간, 인증서 만료, go_goroutines · go_memstats_* · go_gc_duration_seconds
+    # 목록에 없는 새 지표는 그대로 간다(이름을 지정해 버리는 방식). 다시 받으려면 해당 줄을 지운다 — 버린 기간의 값은 남지 않는다
+    write_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'go_(godebug|sched|cpu_classes|memory_classes|sync|cgo)_.*|go_gc_(cleanups|cycles|finalizers|gogc|gomemlimit|heap|limiter|pauses|scan|stack)_.*'
+        action: drop
+      - source_labels: [__name__]
+        regex: 'kubernetes_feature_enabled|rest_client_(request_duration_seconds|request_size_bytes|response_size_bytes|rate_limiter_duration_seconds)_(bucket|sum|count)|workqueue_(queue|work)_duration_seconds_bucket|controller_runtime_(reconcile_time_seconds|webhook_latency_seconds)_bucket'
+        action: drop
+      - source_labels: [job, __name__]
+        regex: 'kubelet;(kubelet_runtime_operations_duration_seconds|storage_operation_duration_seconds|volume_operation_total_seconds|kubelet_http_requests_duration_seconds|kubelet_cgroup_manager_duration_seconds|csi_operations_seconds|kubelet_topology_manager_admission_duration_ms)_bucket'
+        action: drop
+      - source_labels: [job, __name__]
+        regex: 'cadvisor;container_(tasks_state|spec_.*|blkio_device_usage_total|ulimits_soft|last_seen)'
+        action: drop
+      - source_labels: [job, __name__]
+        regex: 'kube-state-metrics;kube_pod_tolerations|node-exporter;node_scrape_collector_duration_seconds'
+        action: drop
+      - source_labels: [job, __name__]
+        regex: 'grafana;(grafana_(apiserver|plugin)_.*|grafana_http_request_duration_seconds_bucket)'
+        action: drop
 
 scrape_configs:
   # Agent 자신. localhost로 긁으면 뽑힌 쪽 것만 남으므로, 두 Agent가 서로를 포함해 Pod마다 긁는다
