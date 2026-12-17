@@ -891,8 +891,8 @@
     },
     {
       "type": "timeseries",
-      "title": "Mimir 활성 시계열",
-      "description": "Mimir가 지금 메모리에 들고 있는 시계열 수. 수집 대상 · 라벨이 늘면 같이 는다",
+      "title": "Mimir 시계열 (활성 · 메모리)",
+      "description": "활성 = 지금 샘플이 들어오는 시계열. 메모리 = Mimir가 실제로 들고 있는 시계열(Pod · 노드가 바뀌면 옛 시계열이 약 2시간 더 남는다 → 장애 복구가 잦으면 활성보다 훨씬 크다). Pod 메모리를 채우는 것은 메모리 쪽이다. 점선 43.5만 = 12/16 부하 시험에서 Pod 메모리(3Gi)가 91%까지 찬 지점 (GPU-421). Pod 메모리를 바꾸면 이 선도 다시 잰다",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -905,7 +905,91 @@
             "uid": "prometheus"
           },
           "expr": "max(cortex_ingester_active_series)",
-          "legendFormat": "시계열"
+          "legendFormat": "활성"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max(cortex_ingester_memory_series)",
+          "legendFormat": "메모리"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "dashed"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "transparent",
+                "value": null
+              },
+              {
+                "color": "#F2495C",
+                "value": 435000
+              }
+            ]
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 15,
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Mimir가 거절한 샘플 (초당)",
+      "description": "Mimir가 받지 않고 버린 샘플, 이유별. rate_limited · per_user_series_limit이 보이면 한도에 닿은 것이다. sample-timestamp-too-old · out-of-order는 보내는 쪽 시각 문제(12/16 밤: 지우지 않은 kind 클러스터). 평소 0",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (reason) (rate(cortex_discarded_samples_total[5m])) > 0",
+          "legendFormat": "{{reason}}"
         }
       ],
       "fieldConfig": {
@@ -952,11 +1036,153 @@
           "sort": "desc"
         }
       },
-      "id": 15,
+      "id": 28,
       "gridPos": {
-        "x": 12,
-        "y": 24,
-        "w": 12,
+        "x": 0,
+        "y": 32,
+        "w": 8,
+        "h": 8
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Loki가 버린 로그 (초당)",
+      "description": "Loki가 받지 않고 버린 로그 바이트, 이유별. rate_limited = 수신 한도(4MB/s)에 닿음. 평소 0",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (reason) (rate(loki_discarded_bytes_total[5m])) > 0",
+          "legendFormat": "{{reason}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "transparent",
+                "value": null
+              }
+            ]
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 29,
+      "gridPos": {
+        "x": 8,
+        "y": 32,
+        "w": 8,
+        "h": 8
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Tempo Kafka 밀림",
+      "description": "Tempo가 Kafka(tempo.ingest)에서 아직 못 읽은 메시지 수, 읽는 쪽별. 수신이 처리보다 빠르면 계속 는다. 12/16 부하 시험: 초당 5,500 span에서 약 2.7만",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (consumergroup) (kafka_consumergroup_lag{topic=\"tempo.ingest\"} >= 0)",
+          "legendFormat": "{{consumergroup}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "transparent",
+                "value": null
+              }
+            ]
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 30,
+      "gridPos": {
+        "x": 16,
+        "y": 32,
+        "w": 8,
         "h": 8
       }
     },
@@ -968,7 +1194,7 @@
       "id": 22,
       "gridPos": {
         "x": 0,
-        "y": 32,
+        "y": 40,
         "w": 24,
         "h": 1
       }
@@ -1048,7 +1274,7 @@
       "id": 23,
       "gridPos": {
         "x": 0,
-        "y": 33,
+        "y": 41,
         "w": 8,
         "h": 8
       }
@@ -1128,7 +1354,7 @@
       "id": 24,
       "gridPos": {
         "x": 8,
-        "y": 33,
+        "y": 41,
         "w": 8,
         "h": 8
       }
@@ -1208,7 +1434,7 @@
       "id": 25,
       "gridPos": {
         "x": 16,
-        "y": 33,
+        "y": 41,
         "w": 8,
         "h": 8
       }
@@ -1288,7 +1514,7 @@
       "id": 26,
       "gridPos": {
         "x": 0,
-        "y": 41,
+        "y": 49,
         "w": 12,
         "h": 8
       }
@@ -1359,7 +1585,7 @@
       "id": 27,
       "gridPos": {
         "x": 12,
-        "y": 41,
+        "y": 49,
         "w": 12,
         "h": 8
       }
@@ -1372,7 +1598,7 @@
       "id": 16,
       "gridPos": {
         "x": 0,
-        "y": 49,
+        "y": 57,
         "w": 24,
         "h": 1
       }
@@ -1452,7 +1678,7 @@
       "id": 17,
       "gridPos": {
         "x": 0,
-        "y": 50,
+        "y": 58,
         "w": 12,
         "h": 8
       }
@@ -1523,7 +1749,7 @@
       "id": 18,
       "gridPos": {
         "x": 12,
-        "y": 50,
+        "y": 58,
         "w": 12,
         "h": 8
       }
@@ -1536,7 +1762,7 @@
       "id": 19,
       "gridPos": {
         "x": 0,
-        "y": 58,
+        "y": 66,
         "w": 24,
         "h": 1
       }
@@ -1614,7 +1840,7 @@
       "id": 20,
       "gridPos": {
         "x": 0,
-        "y": 59,
+        "y": 67,
         "w": 12,
         "h": 8
       }
@@ -1685,7 +1911,7 @@
       "id": 21,
       "gridPos": {
         "x": 12,
-        "y": 59,
+        "y": 67,
         "w": 12,
         "h": 8
       }
