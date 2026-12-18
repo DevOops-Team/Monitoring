@@ -112,4 +112,59 @@
 | 28 | 정상 열에 분포, 경고는 주입 3/3으로 확인. 세대 시작 직후 1건은 한계로 적는다 |
 | SLO-2 | 실측과 식의 문제 |
 
-경고 · 위험 값 자체는 주입 실험 결과가 있는 항목만 「확정」으로 옮긴다. 이력만 있는 항목은 정상 열과 근거만 채우고 상태를 「측정 중」으로 둔다.
+경고 · 위험 값 자체는 주입 실험 결과가 있는 항목만 「확정」으로 옮긴다. 이력만 있는 항목은 정상 열과 근거만 채우고 상태를 「측정 중」으로 둔다. → 같은 날 저녁에 기준을 바꿨다(7절).
+
+## 7. 알람이 실제로 울린 날 (2026-11-21 ~ 12-18, 28일)
+
+기준을 바꿨다(사용자 결정, 12/18 저녁): 주입이든 운영 이력이든 **실제 지표로 확인된 경고 · 위험 값은 표준의 값 칸에 「확정」으로 적고**, 지표로 확인하지 못한 값은 「운영하며 추가」로 둔다. 그 근거로 알람별 firing 기록을 하루씩 조회했다.
+
+식: `sum by (alertname) (count_over_time(ALERTS{alertstate="firing"}[1d]))`를 KST 자정 기준으로 28번. `ALERTS` 시계열은 하루 17개 안팎이라 부담이 없다.
+
+| 알람 | 표준 번호 | 울린 날 수 | 날짜 |
+|---|---|---|---|
+| `FailoverXidDcgm` | 04 | 8 | 11/23 · 11/30 · 12/01 · 12/04 · 12/09 · 12/14 · 12/15 · 12/16 |
+| `FailoverStraggler` | 08 | 7 | 12/01 · 12/02 · 12/03 · 12/04 · 12/10 · 12/14 · 12/15 |
+| `FailoverSiteDown` | 18 | 10 | 11/23 · 11/24 · 11/30 … 12/16 |
+| `FailoverSiteRecovered` | 18 | 5 | 12/09 · 12/10 · 12/11 · 12/15 · 12/16 |
+| `FailoverSpotNotice` | 19 | 11 | 12/01 · 12/02 · 12/07 … 12/16 |
+| `Watchdog` | 22 | 28 | 매일 |
+| `MonitoringTargetDown` | 22 · 24 · 26 | 14 | 11/23 · 11/24 · 11/25 … 12/17 |
+| `KafkaBrokerDown` | 23 | 3 | 11/30 · 12/04 · 12/10 |
+| `RecoveryHold` | 25 | 16 | 11/24 · 11/25 · 11/26 … 12/16 |
+| `RecoveryRejected` | 25 | 6 | 11/30 · 12/01 · 12/04 · 12/08 · 12/09 · 12/15 |
+| `RecoveryHeartbeatReadFailing` | 28 | 1 | 12/07 |
+| `RecoveryHeartbeatStale` | 28 | 6 | 11/30 · 12/07 · 12/08 · 12/11 · 12/15 · 12/16 |
+| `RecoveryControllerDown` | 29 | 2 | 12/02 · 12/08 |
+| `RecoveryControllerRestarting` | 29 | 3 | 12/02 · 12/07 · 12/15 |
+| `RecoveryControllerStuck` | 29 | 1 | 12/07 |
+| `TrainingStalled` | 30 | 7 | 11/26 · 11/30 · 12/02 · 12/11 · 12/15 · 12/16 · 12/17 |
+| `EksWorkloadDown` | 31 | 5 | 12/01 · 12/02 · 12/09 · 12/10 · 12/13 |
+| `WorkloadDown` | 31 | 3 | 12/02 · 12/07 · 12/08 |
+| `WorkloadReplicasDegraded` | 31 | 3 | 12/02 · 12/07 · 12/08 |
+| `LogShippingStopped` | 32 | 4 | 12/02 · 12/09 · 12/10 · 12/13 |
+| `EksGpuNodesShort` | 33 | 7 | 12/01 · 12/02 · 12/08 · 12/09 · 12/10 · 12/12 · 12/13 |
+| `TrainingSlow` | 35 | 1 | 12/04 |
+| `TrainingNetworkSuspect` | 36 | 2 | 12/08 · 12/10 |
+| `FailoverTrainingStalled` | 37 | 3 | 12/10 · 12/11 · 12/14 |
+| `FailoverGpuNodeLost` | – | 16 | 11/26 · 11/27 · 11/30 … 12/16 |
+| `FailoverJobFailed` | – | 13 | 11/25 · 11/26 · 11/30 … 12/16 |
+| `FailoverPodExit` | – | 15 | 11/23 · 11/24 · 11/25 … 12/16 |
+| `MonitoringReplicasAllDown` | – | 4 | 12/07 · 12/08 · 12/16 · 12/17 |
+| `MonitoringReplicasDegraded` | – | 2 | 12/07 · 12/08 |
+
+- **28일 동안 한 번도 안 울린 룰**: `PostgresDown` · `CollectorLagHigh` · `HostDiskWarning` · `HostDiskCritical` · `MonitoringNodeDiskWarning` · `MonitoringNodeDiskCritical` · `ClassifierDown` · `ClassifierLifecycleUnhealthy` · `SiteEvidenceStale` · `MonitoringAgentAbsent` · `MonitoringKsmAbsent` · `LogShippingDropping` · `LokiIngestStopped` · `EksGpuNodeQuarantinedLong` · `ServiceHttp5xx`(12/17에 만듦) · `TrainingStageLong`. 이 값들은 표준에서 「운영하며 확인」으로 둔다
+- Loki 룰 `FailoverXidKernel`과 Grafana 알림 `CollectorEventRejects`는 Mimir `ALERTS`에 없어 이 표에 없다
+- 울린 날이 곧 「맞게 울린 날」은 아니다. 주입 · 시험 · EKS를 켜고 끈 날이 섞여 있고, 날마다 원인을 대조하지는 않았다. `LogShippingStopped`는 GPU가 0대인 EKS에서도 울리는 것을 알고 있다
+
+### 7.1 Proxmox 호스트 온도 (MON-STD-24)
+
+호스트별 센서의 5분 평균 최고값을 하루씩 28일.
+
+| | devoops | pve1 | pve2 | pve3 | pve4 |
+|---|---|---|---|---|---|
+| CPU 5분 평균 최고 | 57.2°C | 79.7°C | 47.2°C | **84.8°C** | 46.3°C |
+| NVMe 5분 평균 최고 | **76.7°C** | 46.7°C | **70.9°C** | 47.4°C | 55.1°C |
+
+- CPU 80°C를 넘은 것은 12/18 pve3에서 3분뿐. 90°C는 넘은 적이 없다
+- NVMe 70°C를 넘은 것은 12/17(Kafka · PostgreSQL 부하 테스트 날) devoops 23분 · pve2 1분뿐
+- 경고선 80°C · 70°C는 평소에는 닿지 않고 부하가 몰린 날에만 넘는다
