@@ -5,7 +5,7 @@
 fullnameOverride: postgres-exporter
 config:
   datasource:
-    host: 172.30.0.50
+    host: 172.30.0.49      # DB VIP: Patroni 리더를 따라감 (GPU-436)
     port: "5432"
     database: gpuf_data
     user: postgres_exporter
